@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { spawn, type ChildProcess } from "node:child_process";
+import { Database, SQLiteError } from "bun:sqlite";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -46,6 +47,24 @@ function failure(fn: () => unknown, code: StoreError["code"]) {
     return error as StoreError;
   }
 }
+
+test("closing a SQLite writer releases its lock even with a retained statement", () => {
+  const file = path.join(root(), "close.db");
+  const writer = openSqliteSync(file);
+  try {
+    writer.exec("CREATE TABLE entries (value TEXT); BEGIN IMMEDIATE");
+    const insert = writer.prepare("INSERT INTO entries VALUES (?)");
+    insert.run("uncommitted");
+    writer.close();
+
+    const next = openSqliteSync(file, { setWal: false });
+    try {
+      next.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
+      expect(next.prepare("SELECT * FROM entries").all()).toEqual([]);
+    } finally { next.close(); }
+    expect(() => insert.run("after close")).toThrow();
+  } finally { writer.close(); }
+});
 
 test("public reader pages exact large records and blobs at a pinned head without writes", async () => {
   const dir = root(), store = new PitakoStore(dir);
@@ -383,6 +402,97 @@ function nodeChild(source: string): ChildRun {
 async function settle(child: ChildProcess, exited: Promise<unknown>) {
   if (child.exitCode === null && child.signalCode === null) child.kill();
   await exited;
+}
+
+async function coldNodeStore() {
+  const dir = root(), store = new PitakoStore(dir);
+  const created = await nodeChild(`
+    import { PitakoStore } from ${JSON.stringify(storeUrl)};
+    new PitakoStore(${JSON.stringify(dir)}).activate(${JSON.stringify(scope)});
+    process.disconnect();
+  `).exited;
+  expect(created.code).toBe(0);
+  expect(existsSync(store.file + "-wal")).toBe(false);
+  expect(existsSync(store.file + "-shm")).toBe(false);
+  return { dir, store, before: readFileSync(store.file) };
+}
+
+test.skipIf(process.platform !== "darwin")("public reader opens a cold Node WAL store without changing its main file", async () => {
+  const { dir, store, before } = await coldNodeStore();
+  expect(readStorePage(dir, { op: "head", scope })).toMatchObject({ status: "ok", head: null });
+  expect(readFileSync(store.file)).toEqual(before);
+});
+
+for (const mode of ["read succeeds", "SQLite source unavailable", "read-only handoff fails"] as const) {
+  test.skipIf(process.platform !== "darwin")(`public reader does not checkpoint a concurrent WAL-only commit: ${mode}`, async () => {
+    const nodePath = node;
+    if (!nodePath) throw new Error("Store tests require Node >=22.19");
+    const { dir, store, before } = await coldNodeStore();
+    const bytes = Buffer.from("committed blob that must remain in the WAL");
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const probe = "PRAGMA schema_version";
+    let coldError: SQLiteError | undefined, faultInjected = false;
+    const commitAfterColdRead = (error: unknown): never => {
+      if (!(error instanceof SQLiteError) || error.code !== "SQLITE_CANTOPEN") throw error;
+      // Interleave after the genuine read-only failure, before any fallback opens the file.
+      // Exit without a SQLite close so the committed blob stays in the WAL.
+      const writer = spawnSync(nodePath, ["-e", `
+        const { DatabaseSync } = require("node:sqlite");
+        const [file, digest, hex] = process.argv.slice(1);
+        const db = new DatabaseSync(file);
+        const bytes = Buffer.from(hex, "hex");
+        db.prepare("INSERT INTO blobs VALUES (?,?,?,?,?)").run(digest, bytes.length, bytes.length, 0, bytes);
+        process.exit(0);
+      `, store.file, digest, bytes.toString("hex")], { encoding: "utf8", timeout: 5000 });
+      if (writer.status !== 0) throw writer.error ?? new Error(writer.stderr);
+      expect(statSync(store.file + "-wal").size).toBeGreaterThan(0);
+      expect(readFileSync(store.file)).toEqual(before);
+      coldError = error;
+      throw error;
+    };
+
+    let tool: any;
+    pitakoStoreTool({ registerTool(value: unknown) { tool = value; } } as ExtensionAPI);
+    const prepare = Database.prototype.prepare;
+    Database.prototype.prepare = new Proxy(prepare, {
+      apply(target, db, args: [sql: string]) {
+        if (coldError && mode === "SQLite source unavailable" && args[0] === "SELECT sqlite_source_id() AS id") {
+          faultInjected = true;
+          throw new Error("SQLite source ID unavailable");
+        }
+        if (args[0] !== probe) return Reflect.apply(target, db, args);
+        if (coldError) {
+          if (mode === "read-only handoff fails") {
+            faultInjected = true;
+            throw coldError;
+          }
+          return Reflect.apply(target, db, args);
+        }
+        let statement: ReturnType<typeof prepare>;
+        try { statement = Reflect.apply(target, db, args); }
+        catch (error) { return commitAfterColdRead(error); }
+        const get = statement.get.bind(statement);
+        statement.get = (...params) => {
+          try { return get(...params); }
+          catch (error) { return commitAfterColdRead(error); }
+        };
+        return statement;
+      },
+    });
+    try {
+      const result = await tool.execute("read", { op: "blob", digest }, undefined, undefined, { cwd: dir });
+      expect(coldError?.code).toBe("SQLITE_CANTOPEN");
+      expect(readFileSync(store.file)).toEqual(before);
+      if (mode === "read succeeds") {
+        expect(result.isError).toBe(false);
+        expect(result.structuredContent).toMatchObject({ status: "ok", digest, items: [{ data: bytes.toString("base64") }] });
+      } else {
+        expect(faultInjected).toBe(true);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({ status: "unavailable", code: "store-unavailable" });
+      }
+    } finally { Database.prototype.prepare = prepare; }
+  });
 }
 
 test("writers share initialization when another creator has opened an empty database", async () => {

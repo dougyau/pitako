@@ -4,23 +4,30 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { apply, prepare, readBacklog, readTaskGateWire, topicOwner, type Task } from "../skills/execute/loop.ts";
-import { openBoard } from "../extensions/board/store.ts";
+import { apply, cancelledScope, planBacklogApply, prepare, readBacklog, readTaskGateWire, topicOwner, type Task } from "../skills/execute/loop.ts";
+import { ACCEPTANCE_HISTORY_ENTRIES_MAX, ACCEPTANCE_HISTORY_MAX, ADVANCE_DRAIN_MAX, A_max, CANCELLED_SCOPE_MAX, COMPLETED_TASKS_MAX, EXECUTE_TRANSPORT_MAX,
+  FINAL_ACCEPTANCE_COUNT_MAX, FINAL_ACCEPTANCE_ID_BYTES_MAX, FINAL_ACCEPTANCE_MAX, GATE_TASK_MAX, GROUPED_BOARD_VIEW_MAX, LOOP_SUMMARIES_MAX, LOOP_SUMMARY_TEXT_MAX, REQUEST_OBSERVATION_MAX,
+  REQUEST_PAGE_MAX, SELECTED_TASK_MAX, SETTLEMENT_REMAINING_UNITS, continuationBytes,
+  selectedTaskProjection, unpackSelectedTask } from "../skills/execute/budget.ts";
+import { BOARD_VIEW_AUTHORITY, openBoard } from "../extensions/board/store.ts";
 import { repositoryIdentity } from "../extensions/board/workspace.ts";
 import { canonicalDigest, canonicalJSON, sha256 } from "../extensions/canonical.mjs";
 import { appendExecuteTodoRecords } from "../extensions/execute-todo-projection.ts";
 import { PitakoStore } from "../extensions/pitako-store.ts";
 import { openSqliteSync } from "../extensions/board/sqlite.ts";
 import { EXECUTE_STATE_VERSION, executionStatePath } from "../extensions/execute-state.ts";
-import { validateExecuteCursor } from "../extensions/execute-cursor.ts";
-import { applyCheckpoint, beginHookEffect, captureCheckpoint, checkpointDirectory, recordContextPeak, restoreCheckpoint, type CheckpointIntent } from "../extensions/execute-checkpoint.ts";
+import { EXECUTE_TASK_GATES_MAX, validateExecuteCursor } from "../extensions/execute-cursor.ts";
+import { applyCheckpoint, beginHookEffect, captureBaseline, captureCheckpoint, checkpointDirectory, recordContextPeak, restoreCheckpoint, type CheckpointIntent } from "../extensions/execute-checkpoint.ts";
 import { childResponse, realCheckoutCompositionFixture, nativeCheckpointFixture } from "./fixtures/plan-execute-composition.ts";
+import { continuationCodec, executeControllerFixture, nativeRunId } from "./fixtures/execute-workflow.ts";
+import { closeContinuation, transportOutput } from "../skills/execute/loop-io.mjs";
 
 const entry = path.resolve("skills/execute/loop-io.mjs");
-const { verifyLedger, executeProjection } = await import(path.resolve("skills/execute/ledger.mjs"));
+const { admitExecuteRoot, appendLedger, verifyLedger, executeProjection } = await import(path.resolve("skills/execute/ledger.mjs"));
 const composition = realCheckoutCompositionFixture();
 const { roots } = composition;
 const runtime = nativeCheckpointFixture(composition);
+const { fixture: controllerFixture } = executeControllerFixture(composition.fake);
 beforeAll(() => runtime.startNativeCheckpoint({ extension: false }));
 const invocation = "drain-fixture";
 const authority = { specDigest: "a".repeat(64), amendmentDigests: [] };
@@ -80,30 +87,34 @@ async function fixture() {
   return { root, dbPath, request: { operation: "drain", key: "finish", invocation, intentions } };
 }
 
-function launch(f: Awaited<ReturnType<typeof fixture>>, request: any = f.request, interruption?: { key: string; phase: string }) {
+function launch(f: { root: string; request: any }, request: any = f.request, interruption?: { key: string; phase: string }) {
   const result = launchCase(f, request, interruption);
   composition.workflowSettlements.push(result.then(() => {}, () => {}));
   return result;
 }
 
-async function launchCase(f: Awaited<ReturnType<typeof fixture>>, request: any, interruption?: { key: string; phase: string }) {
+async function launchCase(f: { root: string }, request: any, interruption?: { key: string; phase: string }) {
   // Reuse the file-owned loader, not operation state: every replay re-reads disk.
   // The fixture joins cancelled cases and the child before releasing owned roots.
   // loop-io loads its own Node hooks; these harnesses do not use the Pi SDK.
   if (!runtime.nativeCheckpoint) await runtime.startNativeCheckpoint({ sdk: false, executable: "node" });
   const result = await runtime.nativeCheckpointCase({ ...runtime.nativeCheckpointInput(),
     sdk: false, root: f.root, request, interruption }, `async ({request,interruption}) => {
-    const {drain,grouped,receiptTransport}=await import(${JSON.stringify(pathToFileURL(entry).href)});
+    const {drain,grouped,transportOutput}=await import(${JSON.stringify(pathToFileURL(entry).href)});
+    const {withExecuteStore}=await import(${JSON.stringify(new URL("ledger.mjs", pathToFileURL(entry)).href)});
     const {operation,...input}=request;
     input.root=process.cwd();
     const stop=interruption;
     const hooks=stop ? {[stop.phase]: key => {
       if(key===stop.key) throw new Error("injected interruption");
     }} : {};
-    try { const result=await (operation==="drain" ? drain(input,hooks) : grouped(operation,input,hooks));
-      return {exit:0,stdout:JSON.stringify(receiptTransport(result))+"\\n",stderr:""}; }
+    // Match the CLI's operation-local session, but leave input validation to
+    // the grouped entry points below, which these cases exercise directly.
+    try { const result=await withExecuteStore(input.root,input.invocation,
+      () => operation==="drain" ? drain(input,hooks) : grouped(operation,input,hooks));
+      return {exit:0,stdout:transportOutput(operation,result)+"\\n",stderr:""}; }
     catch(error) {
-      return {exit:1,stdout:stop ? "" : JSON.stringify({error:"loop-io",reason:error.message})+"\\n",
+      return {exit:1,stdout:stop ? "" : JSON.stringify({error:"loop-io",reason:error.message,code:error.code})+"\\n",
         stderr:stop ? error.message+"\\n" : ""};
     }
   }`);
@@ -176,12 +187,75 @@ test("drains in persisted order and returns an immutable receipt by reference, i
   return work;
 });
 
-async function groupedFixture(operation: "advance" | "close", workerStatus = "complete", initialRequest = true) {
+function maximalRequestPage(root: string) {
+  const requests = Array.from({ length: 16 }, (_, index) => ({ v: 1, invocation,
+    requestId: `request-${index}`, taskId: `other${index}`, kind: "cancel", origin: "main", at: "1" }));
+  const page = { version: 1, ok: true, invocation, requests, next: null };
+  let room = REQUEST_PAGE_MAX - Buffer.byteLength(JSON.stringify(page));
+  for (const record of requests) {
+    const padding = Math.min(room, 256 - record.requestId.length);
+    record.requestId += "x".repeat(padding); room -= padding;
+  }
+  expect(Buffer.byteLength(JSON.stringify(page))).toBe(REQUEST_PAGE_MAX);
+  appendExecuteTodoRecords(root, invocation, "request", requests);
+  return page;
+}
+
+test("advance accepts a full drain and request page, but rejects an additional step before any effect", async () => {
+  const f = await fixture();
+  const base = `invoke-${invocation}.l1`;
+  const request = { ...f.request, operation: "advance", key: `${base}.nextAdvance`, requests: { cursor: 0 },
+    transition: { taskId: "one", tasks: { one: { completed: false, cancel: null } }, requestObservation: 0 },
+    prepare: { specId: "example", dbPath: f.dbPath, previousConfirmedUnit: null, loop: 2 } };
+  const backlog = readBacklog(f.root, "example");
+  const store = new PitakoStore(f.root);
+  expect(request.intentions).toHaveLength(ADVANCE_DRAIN_MAX);
+  const over = await launch(f, { ...request, intentions: [...request.intentions,
+    { ...request.intentions.at(-1), key: "extra-loop" }] });
+  expect(JSON.parse(over.stdout)).toMatchObject({ code: "execute-continuation-budget:advance" });
+  expect(existsSync(store.file)).toBe(false);
+  expect(readBacklog(f.root, "example")).toEqual(backlog);
+  const page = maximalRequestPage(f.root);
+  const accepted = await launch(f, request);
+  expect(accepted.exit, accepted.stdout + accepted.stderr).toBe(0);
+  const { steps } = JSON.parse(accepted.stdout).projection;
+  expect(steps.find((step: any) => step.operation === "requests").result).toEqual(page);
+  expect(steps[0].result.projection.steps.map((step: any) => step.key)).toEqual(request.intentions.map(step => step.key));
+  expect((await launch(f, request)).stdout).toBe(accepted.stdout);
+
+  const cancellationDrain = `${base}.cancellationDrain1`, key = `${base}.cancel-1`;
+  const cancellation = await launch(f, { operation: "drain", invocation, key: cancellationDrain,
+    intentions: [{ operation: "apply", key, input: { ...f.request.intentions[1]!.input, key,
+      expectedDigest: readBacklog(f.root, "example").digest } }] });
+  expect(cancellation.exit, cancellation.stdout + cancellation.stderr).toBe(0);
+  const retained = receipt(cancellation.stdout).steps[0].result;
+  const beforeReplay = stored(f.root);
+  const replayInput = storedOperation(f.root, "advance", request.key);
+  const replay = await launch(f, { ...replayInput, refs: { ...replayInput.refs, cancellationDrain } });
+  expect(replay.exit, replay.stdout + replay.stderr).toBe(0);
+  const wire = JSON.parse(replay.stdout);
+  expect(wire.P.prompt.transition.drained).toEqual({
+    digest: retained.digest,
+    cancelledScope: { same: ["projection", "steps", "prepare", "result", "cancelledScope"],
+      digest: canonicalDigest(retained.cancelledScope) },
+  });
+  const { decodeLoopIOOutput } = continuationCodec();
+  const changed = structuredClone(wire);
+  changed.P.prompt.transition.drained.cancelledScope.digest = "0".repeat(64);
+  expect(() => decodeLoopIOOutput(changed)).toThrow(expect.objectContaining({ code: "execute-continuation-integrity" }));
+  const restored = decodeLoopIOOutput(wire);
+  const restoredScope = restored.P.prompt.transition.drained.cancelledScope;
+  expect(restoredScope).toEqual(retained.cancelledScope);
+  expect(restoredScope).not.toBe(restored.projection.steps.find((step: any) => step.operation === "prepare").result.cancelledScope);
+  expect(stored(f.root)).toEqual(beforeReplay);
+});
+
+async function groupedFixture(operation: "advance" | "close", workerStatus = "complete", initialRequest = true, attempt = 1) {
   const f = await fixture();
   const intent: CheckpointIntent = { version: 2, association: { root: f.root,
     commonDir: path.join(f.root, ".git"), missionId: "mission", missionPath: path.join(f.root, "mission.json"),
     invocation, source: path.join(f.root, "spec.md"), digest: authority.specDigest, maxCycles: 15, sourceRefs: [] },
-    key: "worker.a1", taskId: "one", attempt: 1, loop: 1, cursor: 0, phase: "implementation", planRef: {},
+    key: `worker.a${attempt}`, taskId: "one", attempt, loop: 1, cursor: 0, phase: "implementation", planRef: {},
     progress: { consumedLoops: 1, admitted: {}, previous: null } };
   const store = new PitakoStore(f.root), identity = store.activate(scope);
   const saved = store.commit(scope, store.read(scope).head, "fixture:intent", canonicalDigest(intent),
@@ -193,7 +267,7 @@ async function groupedFixture(operation: "advance" | "close", workerStatus = "co
     associationDigest: canonicalDigest(intent.association), admissionBinding: "b".repeat(64), head: saved.head,
     action: { kind: "launched", key: intent.key, runId: null, role: "worker", input, gateTimeoutMs: 1000 },
     loop: { number: 1, phase: "implementation", cursor: 0, taskId: "one", outcome: null,
-      attempt: { number: 1, stage: "launched", intent: input, revival: null } },
+      attempt: { number: attempt, stage: "launched", intent: input, revival: null } },
     inFlight: [], halt: null, hostHalt: null,
     timeouts: { reviewerMs: 1000, workerMs: 1000, gateFloorMs: 0 },
     models: { taskReviewer: "fixture/reviewer", taskSynthesis: "fixture/synthesis",
@@ -215,7 +289,7 @@ async function groupedFixture(operation: "advance" | "close", workerStatus = "co
       knowledge: { findings: ["Grouped finding"], handoff: "Grouped handoff" } });
   const request: any = { ...f.request, operation, key: operation, requests: { cursor: 0 } };
   request.prepare = { specId: "example", dbPath: f.dbPath, previousConfirmedUnit: null, loop: 1 };
-  request.gate = { specId: "example", dbPath: f.dbPath, key: "worker.a1.gate", loop: 1, attempt: 1,
+  request.gate = { specId: "example", dbPath: f.dbPath, key: `${intent.key}.gate`, loop: 1, attempt,
     task: { id: "one", gates: [{ id: "focused", command: "printf run >> .pi/gate-count", cwd: ".", timeoutMs: 1000 }],
       metric: null, progress: { nonImproving: 0, last5: [] } },
     workerStatus, writerSettled: true, checkpoint: intent, revival: { decision: "resume" },
@@ -352,10 +426,11 @@ for (const operation of ["selection", "close"] as const) for (const phase of ["a
   });
 }
 
-test.each(["sealed", "observed", "unit", "mismatch", "open", "blocked", "cancelled"])(
+test.each(["sealed", "observed", "unit", "mismatch", "open", "blocked", "cancelled", "attempt-limit"])(
   "next baseline selects only the workflow-prepared progress for %s evidence", async outcome => {
-    const f = await groupedFixture("close", outcome === "unit" ? "complete" : outcome === "blocked" ? "blocked" : "continue", false);
-    const next = { ...f.intent, key: "worker.a2", attempt: 2,
+    const attempt = outcome === "attempt-limit" ? A_max : 1;
+    const f = await groupedFixture("close", outcome === "unit" ? "complete" : outcome === "blocked" ? "blocked" : "continue", false, attempt);
+    const next = { ...f.intent, key: `worker.a${attempt + 1}`, attempt: attempt + 1,
       progress: { consumedLoops: 1, admitted: { one: ["continue"] }, previous: null } };
     const previous = { taskId: "previous", attempt: 1, resultRef: { key: "previous" },
       checkpointRef: path.join(f.root, ".pi/subagents/checkpoints/previous/unit.json"), digest: "b".repeat(64) };
@@ -409,6 +484,11 @@ test.each(["sealed", "observed", "unit", "mismatch", "open", "blocked", "cancell
       expect(result.steps.find((step: any) => step.operation === "requests").result.requests).toEqual([]);
       expect(result.steps.find((step: any) => step.operation === "nextRequests").result.requests).toMatchObject([{ requestId: "late" }]);
     }
+    if (outcome === "attempt-limit") {
+      expect(result.steps.find((step: any) => step.operation === "seal").result.receipt)
+        .toMatchObject({ outcome: "sealed", kind: "pause" });
+      expect(stored(f.root).some(row => row.opKey === `intent:${next.key}`)).toBe(false);
+    }
     const capture = ["sealed", "observed"].includes(outcome);
     expect(baseline.captured).toBe(capture);
     expect(baseline.variant).toBe(capture ? outcome : null);
@@ -422,6 +502,107 @@ test.each(["sealed", "observed", "unit", "mismatch", "open", "blocked", "cancell
       expect(baseline.reason).toBe(outcome);
     }
   });
+
+test.each(["matching", "tampered"])("a3 close replay binds the %s pre-cap a4 capture", async capture => {
+  const host = controllerFixture(undefined, { realCheckout: true });
+  const previous = "invoke-human-1.l1.t1.a2.close", close = "invoke-human-1.l1.t1.a3.close";
+  const successor = close.replace(".a3.close", ".a4");
+  const scope = "exec:human-1.e0", store = new PitakoStore(host.root, executeProjection);
+  const gateLog = path.join(host.root, ".pi/replay-gate-count");
+  host.setTaskGatePass(() => true);
+  host.setRespond((request, normal) => {
+    if (request.agent === "pitako.worker")
+      return host.result(request, { status: "continue", work: "Make progress", remaining: ["Finish implementation"] });
+    const result = normal();
+    if (request.agent === "pitako.execution-director")
+      result.structuredOutput.changes[0].task.gates[0].command = "printf run >> .pi/replay-gate-count";
+    return result;
+  });
+  let closeInput: any;
+  let closeHead: ReturnType<typeof store.readRecords>["head"];
+  host.setLaunchRespond(async (request, normal) => {
+    if (request.key !== close) return normal();
+    closeInput = JSON.parse(request.task);
+    const interrupted = await launch({ root: host.root, request: closeInput }, undefined,
+      { phase: "afterStep", key: `${close}.nextRequests` });
+    expect(interrupted.stderr).toBe("injected interruption\n");
+    const { records } = store.readRecords(scope);
+    const steps = ["drain", "requests", "gate", "seal", "nextRequests"].map(operation => {
+      const key = `${close}.${operation}`;
+      const marker = records.find(row => row.opKey === markerKey(key))!.body as { result: any };
+      return { key, operation, result: marker.result };
+    });
+    const variant = steps[3]!.result.receipt.outcome;
+    expect(["sealed", "observed"]).toContain(variant);
+    const intent: CheckpointIntent = closeInput.nextBaseline[variant];
+    expect(intent.key).toBe(successor);
+    const { candidate } = captureBaseline({ intent });
+    // Seed history with the pre-cap writer's committed rows, not a fabricated
+    // replay response. Current append-time admission still prohibits this intent.
+    let head = store.readRecords(scope).head;
+    const append = (opKey: string, kind: string, body: unknown, requestDigest = canonicalDigest(body)) => {
+      const saved = store.commit(scope, head, opKey, requestDigest, () => ({ kind, body }));
+      if (saved.outcome !== "appended" || !saved.head) throw Error(`Could not seed ${opKey}`);
+      head = saved.head;
+      return { seq: head.seq, digest: head.hash };
+    };
+    const ref = append(`intent:${intent.key}`, "intent", { ...intent, baseline: candidate });
+    const key = `${close}.nextBaseline`, operation = "nextBaseline";
+    const details = { variant, sealOutcome: variant };
+    const input = { intent, capture: true, reason: variant, details };
+    const result = { captured: true, candidate, intent: ref, ...details };
+    const requestDigest = canonicalDigest(input);
+    append(markerKey(key), "marker", { seq: 0, key, operation, request: input, context: null, attempt: null,
+      requestDigest, resultDigest: canonicalDigest(result), result }, requestDigest);
+    steps.push({ key, operation, result: capture === "tampered" ? { ...result,
+      candidate: { ...candidate, fingerprint: "f".repeat(64) } } : result });
+    const continuation = closeContinuation(closeInput, steps);
+    const op = records.find(row => row.opKey === `operation:${close}`)!;
+    const value = { invocation: closeInput.invocation, operation: "close", steps, contextPeak: steps[2]!.result.contextPeak };
+    const body = { seq: 0, key: close, requestDigest: op.requestDigest, resultDigest: canonicalDigest(value), result: value, continuation };
+    const relative = `loop-io/receipts/${sha256(close)}/000000.json`;
+    append(`loop-io:${relative}`, "receipt", body, op.requestDigest);
+    const saved = store.read(scope, head);
+    const output = transportOutput("close", { path: path.join(host.root, ".pi/subagents/execute/human-1", relative),
+      digest: canonicalDigest(body), head, storeId: saved.identity.storeId, P: saved.P });
+    closeHead = head;
+    return { ...host.native.get(previous)!, key: close, runId: nativeRunId(close), output };
+  });
+  host.setFailSave(() => closeHead !== undefined);
+  const cut = await host.execute();
+  expect(cut.reason).toContain("Essential persistence failed");
+  expect(host.current().action).toMatchObject({ kind: "pending", opKey: close });
+  const before = store.readRecords(scope);
+  expect(before.head).toEqual(closeHead!);
+  expect(before.records.some(row => row.opKey === `intent:${successor}`)).toBe(true);
+  expect(readFileSync(gateLog, "utf8")).toBe("run");
+
+  host.setFailSave();
+  host.setStatus(ref => ({ ...host.native.get(ref)!, state: "complete" }));
+  const outcome = await host.execute();
+  if (capture === "matching") {
+    expect(outcome).toMatchObject({ status: "blocked", code: "execute-continuation-budget:baseline" });
+    expect(outcome.reason).toContain("Attempt 4 exceeds the slot maximum");
+  } else {
+    expect(outcome.status).toBe("blocked");
+    expect(outcome.reason).toContain("Committed close next-baseline capture differs from its evidence");
+  }
+  expect(host.launches.filter(call => call.agent === "pitako.worker").map(call => call.key))
+    .toEqual([1, 2, 3].map(attempt => `invoke-human-1.l1.t1.a${attempt}`));
+  expect(host.launches.some(call => call.key.startsWith(successor))).toBe(false);
+  expect(store.readRecords(scope)).toEqual(before);
+
+  const replay = await launch({ root: host.root, request: closeInput });
+  if (capture === "matching") {
+    expect(replay.exit, replay.stdout).toBe(0);
+    expect(JSON.parse(replay.stdout).head).toEqual(closeHead!);
+  } else {
+    expect(replay.exit).toBe(1);
+    expect(JSON.parse(replay.stdout).code).toBe("execute-continuation-integrity");
+  }
+  expect(readFileSync(gateLog, "utf8")).toBe("run");
+  expect(store.readRecords(scope)).toEqual(before);
+});
 
 test.each(["truncate", "replace"])("nextRequests rejects %s of an earlier sticky request snapshot", async damage => {
   const f = await groupedFixture("close", "continue");
@@ -500,7 +681,7 @@ test.each(["selection", "close"] as const)("%s transports a near-48 KiB request 
     root: f.root, specId: "example", dbPath: f.dbPath, invocation,
     key: "more-tasks", loop: 1, authority, expectedDigest: current.digest,
     director: { select: "one", reason: "Full admitted task page", changes: [{
-      kind: "update" as const, id: "one", patch: { goal: "Complete selected task ".repeat(30) },
+      kind: "update" as const, id: "one", patch: { goal: "Complete selected task ".padEnd(2048, "g") },
       reason: "Full current prompt, not a display preview",
     }, ...[2, 3, 4].map(index => ({
       kind: "add" as const, reason: "Full page",
@@ -520,8 +701,11 @@ test.each(["selection", "close"] as const)("%s transports a near-48 KiB request 
     intentions: f.request.intentions.filter((intention: any) => intention.operation === "ledger") });
   expect(history.exit, history.stdout + history.stderr).toBe(0);
   f.request.intentions = f.request.intentions.filter((intention: any) => intention.operation !== "ledger");
-  const requests = Array.from({ length: 1000 }, (_, index) => ({ v: 1, invocation,
-    requestId: "r".repeat(250) + index, taskId: `task${index}`, kind: "cancel", origin: "main", at: 1 }));
+  const requestRecord = (index: number) => ({ v: 1, invocation,
+    requestId: "r".repeat(250) + index, taskId: `task${index}`, kind: "cancel", origin: "main", at: 1 });
+  // One full observer page and a follow-on suffice for exact reconstruction.
+  const count = Math.floor(REQUEST_OBSERVATION_MAX / continuationBytes(requestRecord(0))) + 1;
+  const requests = Array.from({ length: count }, (_, index) => requestRecord(index));
   // A valid identifier can exceed the text-preview budget when JSON-escaped.
   requests[0]!.requestId = "\\".repeat(256);
   const sourceStore = new PitakoStore(f.root, () => null);
@@ -553,17 +737,20 @@ test.each(["selection", "close"] as const)("%s transports a near-48 KiB request 
   const transport = JSON.parse(output.stdout), P = transport.P.preview;
   expect(Buffer.byteLength(JSON.stringify(P))).toBeLessThanOrEqual(8192);
   expect(transport.storeId).toBe(new PitakoStore(f.root).read(scope).identity.storeId);
-  expect(transport.P.prompt.selectedTask).toEqual(readBacklog(f.root, "example").backlog!.tasks.find(task => task.id === "one"));
-  expect(transport.P.control.selectedTask).toMatchObject({ id: "one", gates: transport.P.prompt.selectedTask.gates });
+  const { history: _history, ...selected } = readBacklog(f.root, "example").backlog!.tasks.find(task => task.id === "one")!;
+  expect(unpackSelectedTask(transport.P.prompt.selectedTask)).toEqual(selected);
+  expect(transport.P.control.selectedTask).toMatchObject({ id: "one" });
   expect(transport.projection.steps[0].result).not.toHaveProperty("P");
   expect(receipt(output.stdout).steps[0].result).not.toHaveProperty("P");
   const requestStep = operation === "close" ? "nextRequests" : "requests";
   const page = transport.projection.steps.find((step: any) => step.operation === requestStep).result;
   const retainedPage = receipt(output.stdout).steps.find((step: any) => step.operation === requestStep).result;
-  expect(Buffer.byteLength(JSON.stringify(retainedPage.requests))).toBeGreaterThan(47 * 1024);
+  expect(Buffer.byteLength(JSON.stringify(retainedPage.requests))).toBeGreaterThan(REQUEST_OBSERVATION_MAX - 1024);
+  expect(retainedPage.next).toBe(retainedPage.requests.length);
+  expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(REQUEST_PAGE_MAX);
+  expect(page.requests.length).toBeLessThan(retainedPage.requests.length);
   expect(page.requests.length).toBeGreaterThan(0);
   if (operation === "close") {
-    expect(page.requests.length).toBeLessThan(retainedPage.requests.length);
     expect(page.observed).toEqual({ count: retainedPage.requests.length, next: retainedPage.next,
       taskId: "one", requested: false });
     expect(transport.projection.steps.find((step: any) => step.operation === "requests").result.count)
@@ -687,49 +874,307 @@ test("advance replay rejects changed prepared backlog evidence", async () => {
   expect(JSON.parse(resumed.stdout).reason).toMatch(/backlog-conflict|integrity/);
 });
 
-test("oversize admission projections fail closed with a bounded JSON error, never truncation", async () => {
-  const f = await groupedFixture("advance");
+test.each(["acceptance command", "task goal", "director task update"])("selection rejects an oversized %s without publishing", async field => {
+  const f = await groupedFixture("advance", "complete", false);
   const current = readBacklog(f.root, "example");
-  current.backlog!.tasks[0]!.status = "obsolete";
-  current.backlog!.acceptance[0]!.command = "x".repeat(70 * 1024);
+  const final = field === "acceptance command";
+  if (final) {
+    current.backlog!.tasks[0]!.status = "obsolete";
+    const acceptance = current.backlog!.acceptance;
+    acceptance[0]!.command += " ".repeat(FINAL_ACCEPTANCE_MAX + 1 - continuationBytes(acceptance));
+  } else if (field === "task goal") {
+    current.backlog!.tasks[0]!.goal = "x".repeat(SELECTED_TASK_MAX);
+  }
   current.backlog!.lastApplied = null;
-  writeFileSync(current.path, JSON.stringify(current.backlog));
+  const bytes = JSON.stringify(current.backlog);
+  writeFileSync(current.path, bytes);
+  const observedRequest = { v: 1, invocation,
+    requestId: "not-selected", taskId: "other", kind: "cancel", origin: "main", at: 1 };
+  appendExecuteTodoRecords(f.root, invocation, "request", [observedRequest]);
+  const store = new PitakoStore(f.root);
+  const before = store.readRecords(scope);
+  const todo = store.readRecords(`todo:${invocation}`);
   const request = { operation: "selection", key: "oversize", invocation, intentions: [], requests: { cursor: 0 },
+    admission: { association: f.intent.association, admissionBinding: "a".repeat(64), amendments: [] },
+    ...(!final ? { baseline: f.intent, plan: { stage: "published" } } : {}),
     apply: { specId: "example", dbPath: f.dbPath, key: "oversize-apply", invocation, loop: 1, authority,
-      expectedDigest: readBacklog(f.root, "example").digest,
-      director: { select: null, changes: [], reason: "No pending tasks" } } };
+      expectedDigest: sha256(bytes),
+      director: { select: final ? null : "one", reason: "Select next work",
+        changes: field === "director task update"
+          ? [{ kind: "update", id: "one", patch: { goal: "x".repeat(SELECTED_TASK_MAX), title: "Updated task" }, reason: "Revised scope" }] : [] } } };
   const output = await launch(f, request);
   expect(output.exit).toBe(1);
-  expect(JSON.parse(output.stdout)).toMatchObject({ error: "loop-io", reason: "loop-io admission projection exceeds 61440 bytes" });
+  expect(JSON.parse(output.stdout)).toMatchObject({ error: "loop-io", code: "execute-continuation-budget:backlog" });
   expect(Buffer.byteLength(output.stdout)).toBeLessThan(1024);
+  // Includes the execute head, all prior rows, and their request observations.
+  expect(store.readRecords(scope)).toEqual(before);
+  expect(store.readRecords(`todo:${invocation}`)).toEqual(todo);
+  expect(readFileSync(current.path, "utf8")).toBe(bytes);
 });
 
-test("a finished long backlog crosses the final-phase selection as a bounded projection", async () => {
+test("selection rejects oversized final acceptance definitions without publishing or running commands", async () => {
+  const f = await fixture(), current = readBacklog(f.root, "example");
+  const store = new PitakoStore(f.root);
+  const command = "printf ran >> .pi/acceptance-runs";
+  const overCount = Array.from({ length: FINAL_ACCEPTANCE_COUNT_MAX + 1 }, (_, i) => ({ id: `a${i}`, command, cwd: "." }));
+  // One byte over once JSON's quotes and escaping are counted.
+  const overId = [{ id: "\x01" + "x".repeat(FINAL_ACCEPTANCE_ID_BYTES_MAX - 7), command, cwd: "." }];
+  current.backlog!.tasks = [];
+  current.backlog!.lastApplied = null;
+  const bytes = JSON.stringify(current.backlog);
+  writeFileSync(current.path, bytes);
+  const replacement = { root: f.root, specId: "example", dbPath: f.dbPath, key: "replace-acceptance", invocation,
+    loop: 1, authority, expectedDigest: sha256(bytes),
+    director: { select: null, reason: "Final candidate", changes: [], acceptance: overCount } };
+  const failure = { code: "execute-continuation-budget:backlog" };
+  expect(() => apply(replacement)).toThrow(expect.objectContaining(failure));
+  const { acceptance, ...director } = replacement.director;
+  const init = { ...replacement, specId: "new-spec", expectedDigest: null, acceptance, director };
+  expect(() => apply(init)).toThrow(expect.objectContaining(failure));
+  expect(readBacklog(f.root, init.specId).backlog).toBeNull();
+  const select = async () => {
+    const output = await launch(f, { operation: "selection", key: "final-selection", invocation, intentions: [],
+      requests: { cursor: 0 }, apply: replacement });
+    expect(output.exit, output.stdout + output.stderr).toBe(1);
+    expect(JSON.parse(output.stdout)).toMatchObject(failure);
+    expect(existsSync(store.file)).toBe(false);
+    expect(existsSync(path.join(f.root, ".pi/acceptance-runs"))).toBe(false);
+  };
+  await select();
+  expect(readFileSync(current.path, "utf8")).toBe(bytes);
+
+  const overDefinitions = [{ id: "suite", command, cwd: "." }];
+  overDefinitions[0]!.command += " ".repeat(FINAL_ACCEPTANCE_MAX + 1 - continuationBytes(overDefinitions));
+  replacement.director.acceptance = overDefinitions;
+  expect(() => apply(replacement)).toThrow(expect.objectContaining(failure));
+  expect(() => apply({ ...init, acceptance: overDefinitions })).toThrow(expect.objectContaining(failure));
+  expect(readBacklog(f.root, init.specId).backlog).toBeNull();
+  await select();
+  expect(readFileSync(current.path, "utf8")).toBe(bytes);
+
+  const edited = JSON.stringify({ ...current.backlog, acceptance: overId });
+  writeFileSync(current.path, edited);
+  replacement.expectedDigest = sha256(edited);
+  replacement.director.acceptance = current.backlog!.acceptance;
+  await select();
+  expect(readFileSync(current.path, "utf8")).toBe(edited);
+});
+
+test("standalone and grouped drains reject oversized cancelled scope before publishing", async () => {
   const f = await groupedFixture("advance");
+  const current = readBacklog(f.root, "example");
+  // Keep each selectable task in budget; the combined cancellation scope
+  // from the explicit request and its dependent must still be rejected.
+  const task = current.backlog!.tasks[0]!;
+  task.goal = "x".repeat(CANCELLED_SCOPE_MAX / 2);
+  current.backlog!.tasks.push({ ...task, id: "dependent", dependsOn: [task.id] });
+  current.backlog!.lastApplied = null;
+  const bytes = JSON.stringify(current.backlog);
+  writeFileSync(current.path, bytes);
+  f.request.intentions[1].input.expectedDigest = readBacklog(f.root, "example").digest;
+  const store = new PitakoStore(f.root);
+  const before = store.readRecords(scope);
+  const standalone = { operation: "drain", invocation, key: `invoke-${invocation}.l1.finishDrain`,
+    finalDrain: true, intentions: f.request.intentions };
+  for (const request of [standalone, f.request]) {
+    const output = await launch(f, request);
+    expect(output.exit).toBe(1);
+    expect(JSON.parse(output.stdout)).toMatchObject({ error: "loop-io", code: "execute-continuation-budget:advance",
+      reason: expect.stringContaining(`Cancelled scope exceeds ${CANCELLED_SCOPE_MAX} UTF-8 bytes.`) });
+    expect(store.readRecords(scope)).toEqual(before);
+    expect(readFileSync(current.path, "utf8")).toBe(bytes);
+  }
+});
+
+async function maximalSelectionContext(f: Awaited<ReturnType<typeof fixture>>) {
+  const page = maximalRequestPage(f.root);
+  const board = await openBoard(f.dbPath);
+  try {
+    const workspace = repositoryIdentity(f.root), topicId = board.findTopicOwnedByPlan(workspace, topicOwner(f.root, "example"))!;
+    const prior = board.readTopic(workspace, topicId);
+    expect(prior.posts).toHaveLength(1);
+    const post = { id: prior.posts[0]!.id + 1, type: "FINDING", content: "Maximal view ", metadata: null };
+    const view = { topicId, authority: BOARD_VIEW_AUTHORITY, posts: [post], omitted: 1 };
+    post.content += "v".repeat(GROUPED_BOARD_VIEW_MAX - continuationBytes(view));
+    board.post(workspace, { topicId, type: "FINDING", content: post.content });
+  } finally { board.close(); }
+  const text = "x".repeat(LOOP_SUMMARY_TEXT_MAX);
+  const content = "# Frozen spec";
+  let anchor: { count: number; head: string | null } = { count: 0, head: null };
+  for (let loop = 1; loop <= LOOP_SUMMARIES_MAX; loop++)
+    anchor = appendLedger(f.root, invocation, {
+      expected: anchor, ...(loop === 1 ? { spec: { content, digest: sha256(content) } } : {}),
+      record: { kind: "loop", loop, body: {
+        results: [{ taskId: "one", remaining: [text] }], review: { reason: text }, compliance: { reason: text },
+        plan: { rejection: { diagnostic: text } },
+      } },
+    });
+  return { page, loop: LOOP_SUMMARIES_MAX + 1 };
+}
+
+function expectMaximalSelection(output: Awaited<ReturnType<typeof launch>>, page: ReturnType<typeof maximalRequestPage>) {
+  expect(output.exit, output.stdout + output.stderr).toBe(0);
+  expect(Buffer.byteLength(output.stdout.trimEnd())).toBeLessThanOrEqual(EXECUTE_TRANSPORT_MAX);
+  const wire = JSON.parse(output.stdout);
+  const applied = wire.projection.steps.find((step: any) => step.operation === "apply").result;
+  expect(continuationBytes(applied.view)).toBe(GROUPED_BOARD_VIEW_MAX);
+  expect(continuationBytes(applied.cancelledScope)).toBe(CANCELLED_SCOPE_MAX);
+  expect(continuationBytes(applied.acceptanceHistory)).toBe(ACCEPTANCE_HISTORY_MAX);
+  expect(wire.projection.steps.find((step: any) => step.operation === "requests").result).toEqual(page);
+  const summaries = wire.P.prompt.loopSummaries;
+  expect(summaries).toHaveLength(LOOP_SUMMARIES_MAX);
+  for (const { gaps, review, compliance, rejection } of summaries)
+    for (const field of [gaps, review, compliance, rejection]) expect(continuationBytes(field)).toBe(LOOP_SUMMARY_TEXT_MAX);
+  return wire;
+}
+
+function addMaximalCancellation(backlog: NonNullable<ReturnType<typeof readBacklog>["backlog"]>, template: Task) {
+  const id = "cancelled";
+  const cancelled = { ...template, id, status: "obsolete" as const, goal: "Cancelled work",
+    history: [{ invocation, loop: 1, event: "cancel", reason: JSON.stringify({
+      taskId: id, requestId: "cancel", kind: "cancel", origin: "main", reason: "Cancelled",
+    }) }] };
+  backlog.tasks.push(cancelled);
+  cancelled.goal += "c".repeat(CANCELLED_SCOPE_MAX - continuationBytes(cancelledScope(backlog)));
+  return cancelled;
+}
+
+test("grouped task selection captures the maximal baseline and rejects an oversized cancellation before effects", async () => {
+  const f = await groupedFixture("advance", "complete", false);
+  const { page, loop } = await maximalSelectionContext(f);
+  const current = readBacklog(f.root, "example");
+  const backlog = current.backlog!;
+  const task = backlog.tasks[0]!;
+  task.progress.last5 = Array.from({ length: 5 }, (_, i) =>
+    ({ value: null, best: 0, fingerprint: canonicalDigest(i), gatesPassed: 0, gatesTotal: EXECUTE_TASK_GATES_MAX }));
+  task.gates = Array.from({ length: EXECUTE_TASK_GATES_MAX }, (_, i) => ({ ...task.gates[0]!, id: `gate-${i}` }));
+  task.gates[0]!.command += " ".repeat(GATE_TASK_MAX - continuationBytes(task.gates));
+  task.remaining = "\x01".repeat(SETTLEMENT_REMAINING_UNITS);
+  task.goal += "g".repeat(SELECTED_TASK_MAX - continuationBytes(selectedTaskProjection(task)));
+  backlog.acceptance[0]!.command += " ".repeat(FINAL_ACCEPTANCE_MAX - continuationBytes(backlog.acceptance));
+  const audit = backlog.acceptanceHistory[0]!;
+  audit.digest = canonicalDigest(backlog.acceptance);
+  backlog.acceptanceHistory.unshift(...Array.from({ length: ACCEPTANCE_HISTORY_ENTRIES_MAX - 1 }, (_, i) =>
+    ({ ...audit, kind: "replace" as const, digest: canonicalDigest(i) })));
+  audit.reason += "h".repeat(ACCEPTANCE_HISTORY_MAX - continuationBytes(backlog.acceptanceHistory));
+  const earlier = addMaximalCancellation(backlog, task);
+  backlog.lastApplied = null;
+  writeFileSync(current.path, JSON.stringify(backlog));
+  admitExecuteRoot(f.root, invocation, { association: f.intent.association, admissionBinding: "a".repeat(64), startedAt: 1,
+    amendments: [], revivalContextPeak: 85, timeouts: { workerMs: 1000, reviewerMs: 1000, gateFloorMs: 0 },
+    models: { taskReviewer: "fixture/reviewer", taskSynthesis: "fixture/synthesis",
+      r1: { model: "fixture/r1" }, r2: { model: "fixture/r2" }, synthesis: { model: "fixture/synthesis" } } });
+  const base = `invoke-${invocation}.l${loop}`;
+  const request = { operation: "selection", key: `${base}.selectionIO`, invocation, intentions: [], requests: { cursor: 0 },
+    plan: { stage: "published", ref: { key: "director", path: path.join(f.root, "director.json") } },
+    baseline: { ...f.intent, key: "maximal.a1", loop },
+    apply: { specId: "example", dbPath: f.dbPath, key: "select-maximal-task", invocation, loop, authority,
+      expectedDigest: readBacklog(f.root, "example").digest, director: { select: task.id, changes: [], reason: "Select task" } } };
+  const output = await launch(f, request);
+  const wire = expectMaximalSelection(output, page);
+  const applied = receipt(output.stdout).steps.find((step: any) => step.operation === "apply").result;
+  expect(continuationBytes(wire.P.prompt.selectedTask)).toBe(SELECTED_TASK_MAX);
+  expect(continuationBytes(applied.selected.gates)).toBe(GATE_TASK_MAX);
+  expect(applied.selected.gates).toHaveLength(EXECUTE_TASK_GATES_MAX);
+  expect(applied.acceptanceHistory).toHaveLength(ACCEPTANCE_HISTORY_ENTRIES_MAX);
+  const { history: _history, ...definition } = applied.selected;
+  expect(unpackSelectedTask(wire.P.prompt.selectedTask)).toEqual(definition);
+  expect(wire.projection.steps.find((step: any) => step.operation === "apply").result.selected)
+    .toEqual({ same: ["P", "prompt", "selectedTask"], digest: canonicalDigest(wire.P.prompt.selectedTask) });
+  expect(wire.projection.steps.at(-1).result.captured).toBe(true);
+
+  const before = stored(f.root), selected = readBacklog(f.root, "example");
+  const key = `${base}.cancel-1`;
+  const rejected = await launch(f, { operation: "drain", invocation, key: `${base}.cancellationDrain1`,
+    intentions: [{ operation: "apply", key, input: { ...request.apply, key, expectedDigest: selected.digest,
+      director: { select: null, changes: [], reason: "Cancel selected work" },
+      cancellations: [{ taskId: task.id, requestId: "cancel-selected", kind: "cancel", origin: "main" }] } }] });
+  expect(rejected.exit, rejected.stdout + rejected.stderr).toBe(1);
+  expect(JSON.parse(rejected.stdout)).toMatchObject({ code: "execute-continuation-budget:selection" });
+  expect(stored(f.root)).toEqual(before);
+  expect(readBacklog(f.root, "example")).toEqual(selected);
+
+  // The next selection fits on its own, and its cancellation fits the
+  // scope cap; carrying both differing scopes in the replay does not fit.
+  const later = `invoke-${invocation}.l${loop + 1}`;
+  const cancellation = { ...request.apply, root: f.root, loop: loop + 1, key: `${later}.cancel-1`,
+    expectedDigest: selected.digest, director: { select: null, changes: [], reason: "Cancel selected work" },
+    cancellations: [{ taskId: task.id, requestId: "cancel-selected", kind: "cancel" as const, origin: "main" }] };
+  const earlierInBacklog = selected.backlog!.tasks.find(task => task.id === earlier.id)!;
+  earlierInBacklog.goal = "c";
+  const fitted = planBacklogApply(cancellation, selected, "selection");
+  earlierInBacklog.goal += "c".repeat(CANCELLED_SCOPE_MAX - continuationBytes(fitted.cancelledScope));
+  writeFileSync(selected.path, JSON.stringify(selected.backlog));
+  const reselected = await launch(f, { ...request, key: `${later}.selectionIO`,
+    baseline: { ...request.baseline, key: "later.a1", loop: loop + 1 },
+    apply: { ...request.apply, key: "select-later", loop: loop + 1, expectedDigest: readBacklog(f.root, "example").digest } });
+  expect(reselected.exit, reselected.stdout + reselected.stderr).toBe(0);
+  const pinned = stored(f.root), reselectedBacklog = readBacklog(f.root, "example");
+  cancellation.expectedDigest = reselectedBacklog.digest;
+  expect(continuationBytes(planBacklogApply(cancellation, reselectedBacklog, "selection").cancelledScope)).toBe(CANCELLED_SCOPE_MAX);
+  const overflow = await launch(f, { operation: "drain", invocation, key: `${later}.cancellationDrain1`,
+    intentions: [{ operation: "apply", key: cancellation.key, input: cancellation }] });
+  expect(overflow.exit, overflow.stdout + overflow.stderr).toBe(1);
+  expect(JSON.parse(overflow.stdout)).toMatchObject({ code: "execute-continuation-budget:selection",
+    reason: expect.stringContaining(`loop-io admission projection exceeds ${EXECUTE_TRANSPORT_MAX} bytes`) });
+  expect(stored(f.root)).toEqual(pinned);
+  expect(readBacklog(f.root, "example")).toEqual(reselectedBacklog);
+});
+
+test("grouped final selection fits maximal producers and rejects an oversized replacement before effects", async () => {
+  const f = await fixture();
+  const { page, loop } = await maximalSelectionContext(f);
   const current = readBacklog(f.root, "example");
   const { title: _title, ...template } = current.backlog!.tasks[0]!;
   current.backlog!.tasks = Array.from({ length: 30 }, (_, index) => ({ ...structuredClone(template), id: `done-${index}`,
-    ...(index % 2 ? { title: `Done task ${index}` } : {}), status: "done" as const, goal: `Goal ${index} ${"g".repeat(4096)}`,
+    ...(index % 2 ? { title: `Done task ${index}` } : {}), status: "done" as const,
+    goal: index === 0 ? `Goal ${index} ${"g".repeat(4096)}` : `Goal ${index}`,
     history: Array.from({ length: 8 }, (_, entry) => ({ invocation, loop: 1, event: "update",
       reason: `Reason ${index}.${entry} ${"r".repeat(2048)}` })) }));
+  // Twelve full rows leave room for one more with an 89-byte reason.
+  current.backlog!.tasks[12]!.history.at(-1)!.reason = "Reason 12.7 ".padEnd(89, "r");
+  addMaximalCancellation(current.backlog!, template);
+  const audit = current.backlog!.acceptanceHistory[0]!;
+  current.backlog!.acceptanceHistory.unshift(...Array.from({ length: ACCEPTANCE_HISTORY_ENTRIES_MAX - 2 }, (_, i) =>
+    ({ ...audit, kind: "replace" as const, digest: canonicalDigest(i) })));
   current.backlog!.lastApplied = null;
   writeFileSync(current.path, JSON.stringify(current.backlog));
   const request = { operation: "selection", key: "finished", invocation, intentions: [], requests: { cursor: 0 },
-    apply: { specId: "example", dbPath: f.dbPath, key: "finished-apply", invocation, loop: 1, authority,
+    apply: { specId: "example", dbPath: f.dbPath, key: "finished-apply", invocation, loop, authority,
       expectedDigest: readBacklog(f.root, "example").digest,
-      director: { select: null, changes: [], reason: "No pending tasks" } } };
+      director: { select: null, changes: [], reason: "No pending tasks",
+        acceptance: [{ id: "full", command: "true # updated", cwd: "." }] } } };
+  const acceptance = request.apply.director.acceptance;
+  acceptance[0]!.command += " ".repeat(FINAL_ACCEPTANCE_MAX - continuationBytes(acceptance));
+  const replacement = { invocation, loop, kind: "replace", reason: request.apply.director.reason,
+    digest: canonicalDigest(request.apply.director.acceptance) };
+  const history = [...current.backlog!.acceptanceHistory, replacement];
+  replacement.reason += "x".repeat(ACCEPTANCE_HISTORY_MAX - Buffer.byteLength(JSON.stringify(history)));
+  const store = new PitakoStore(f.root);
+  const before = store.readRecords(scope);
+  request.apply.director.reason = replacement.reason + "x";
+  const rejected = await launch(f, request);
+  expect(JSON.parse(rejected.stdout)).toMatchObject({ code: "execute-continuation-budget:backlog" });
+  expect(store.readRecords(scope)).toEqual(before);
+  expect(readBacklog(f.root, "example").digest).toBe(request.apply.expectedDigest);
+
+  request.apply.director.reason = replacement.reason;
   const output = await launch(f, request);
-  expect(output.exit, output.stdout + output.stderr).toBe(0);
-  expect(Buffer.byteLength(output.stdout)).toBeLessThan(61440);
+  const wire = expectMaximalSelection(output, page);
   const applied = receipt(output.stdout).steps.find((step: any) => step.operation === "apply").result;
-  const projected = JSON.parse(output.stdout).projection.steps.find((step: any) => step.operation === "apply").result;
+  const projected = wire.projection.steps.find((step: any) => step.operation === "apply").result;
   for (const field of ["acceptance", "acceptanceHistory", "view"])
     expect(projected[field]).toEqual(applied[field]);
+  expect(continuationBytes(projected.acceptance)).toBe(FINAL_ACCEPTANCE_MAX);
+  expect(projected.acceptanceHistory).toEqual(history);
+  expect(Buffer.byteLength(JSON.stringify(projected.acceptanceHistory))).toBe(ACCEPTANCE_HISTORY_MAX);
+  expect(projected.acceptanceHistory).toHaveLength(ACCEPTANCE_HISTORY_ENTRIES_MAX);
   expect(applied.selected).toBeNull();
   const { tasks, omitted } = applied.completedTasks;
   expect(tasks.length).toBeGreaterThan(0);
-  expect(tasks.length + omitted).toBe(30);
-  expect(Buffer.byteLength(JSON.stringify(applied.completedTasks))).toBeLessThanOrEqual(16384);
+  expect(tasks.length + omitted).toBe(31);
+  expect(continuationBytes(applied.completedTasks)).toBeLessThanOrEqual(COMPLETED_TASKS_MAX);
+  expect(continuationBytes({ tasks, omitted: Number.MAX_SAFE_INTEGER })).toBe(COMPLETED_TASKS_MAX);
   expect(tasks.map((task: any) => task.id)).toEqual(Array.from({ length: tasks.length }, (_, index) => `done-${index}`));
   expect(tasks[0]).toMatchObject({ id: "done-0", status: "done", summary: expect.stringMatching(/^Goal 0 g+…$/),
     reason: expect.stringMatching(/^Reason 0\.7 r+…$/) });

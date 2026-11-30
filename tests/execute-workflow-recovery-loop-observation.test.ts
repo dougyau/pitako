@@ -113,15 +113,16 @@ describe("workflow-owned execute controller", () => {
 
   test("repeated worker handoffs cannot bypass measured stall detection", async () => {
     const host = fixture(); host.setLimit(1);
+    host.setTaskGatePass(() => false);
     host.setRespond((request, normal) => request.agent === "pitako.worker" && request.key.includes(".l1.t1.") ?
       host.result(request, { ...host.worker(request, "pause"), status: "continue",
         remaining: ["Same pending defect"], diagnosis: "The same defect is still present",
         continuation: { mode: "fresh", reason: "Fix the same branch" }, usefulProgress: true }) : normal());
     expect((await host.execute()).status).toBe("partial");
     const workers = host.calls.filter(call => call.agent === "pitako.worker");
-    expect(workers.map(call => call.key)).toEqual([1, 2, 3, 4].map(attempt => `invoke-human-1.l1.t1.a${attempt}`));
+    expect(workers.map(call => call.key)).toEqual([1, 2, 3].map(attempt => `invoke-human-1.l1.t1.a${attempt}`));
     const pauses = host.records().filter((record: any) => record.loop === 1 && record.kind === "unit");
-    expect(pauses).toHaveLength(4);
+    expect(pauses).toHaveLength(3);
     expect(pauses.every((record: any) => record.body.result.checkpoint.confirmation.kind === "pause")).toBe(true);
     const task = readBacklog(host.root, "spec").backlog!.tasks.find(task => task.id === "change1")!;
     expect(task.progress.nonImproving).toBe(3);
@@ -131,6 +132,7 @@ describe("workflow-owned execute controller", () => {
 
   test.each(["gaps", "continue"])("a closed loop's %s pause cannot block the next loop's checkpoint recovery", async status => {
     const host = fixture(undefined, { realCheckout: true }); host.setLimit(2);
+    host.setTaskGatePass(key => !key.includes(".l1."));
     host.setRespond((request, normal) => {
       if (request.agent === "pitako.checkpoint-sealer" ||
           pitakoAgentFamily(request.agent) === "loop-io" && JSON.parse(request.task).operation === "taskDelta")
@@ -416,6 +418,7 @@ describe("workflow-owned execute controller", () => {
   test("a pause with gaps exhausts the ordinary budget without inventing a human impediment", async () => {
     const host = fixture();
     host.setLimit(1);
+    host.setTaskGatePass(() => false);
     host.setRespond((request, normal) => request.agent === "pitako.worker" ? host.result(request, {
       ...host.worker(request, "pause"), status: "gaps", usefulProgress: false,
       remaining: ["Replan the remaining implementation"], continuation: { mode: "fresh", reason: "Replan the remaining implementation" },
@@ -425,7 +428,7 @@ describe("workflow-owned execute controller", () => {
     expect(host.history()[0]).toMatchObject({ outcome: "gaps", cursor: 0 });
     expect(host.current().halt).toBeNull();
     expect(lastConfirmed(host)).toMatchObject({ kind: "pause" });
-    expect(host.calls.filter(call => call.agent === "pitako.worker")).toHaveLength(4);
+    expect(host.calls.filter(call => call.agent === "pitako.worker")).toHaveLength(3);
     expect(host.calls.some(call => call.key.endsWith(".compliance"))).toBe(false);
   });
 
@@ -1451,9 +1454,9 @@ describe("workflow-owned execute controller", () => {
     for (const [index, call] of workers.entries()) {
       const selected = JSON.parse(call.task.split("COMPLETE SELECTED TASK:\n")[1]!.split("\nTASK CONTINUATION")[0]!);
       expect(selected.id).toBe(published[index].select);
-      const definition = definitions.find((task: any) => task.id === selected.id);
-      expect(selected).toMatchObject({ ...definition,
-        history: [{ event: "add", reason: "From complete spec" }] });
+      const { history: _history, ...definition } = definitions.find((task: any) => task.id === selected.id);
+      expect(selected).toMatchObject(definition);
+      expect(selected).not.toHaveProperty("history");
       expect(call.task).toContain("DIRECT PREREQUISITE COMPLETED RESULTS (historical references, not current check evidence):\n[]");
       expect(call.task).not.toContain("FROZEN ATTEMPT");
     }
@@ -1553,6 +1556,7 @@ describe("workflow-owned execute controller", () => {
 
   test.each(["continue", "gaps"])("a %s worker result never satisfies a backlog prerequisite", async status => {
     const host = fixture(undefined, { taskCount: 2 }); host.setLimit(2);
+    host.setTaskGatePass(() => false);
     host.setRespond((request, normal) => {
       const result = normal();
       if (request.key === "invoke-human-1.l1.director")
@@ -3789,6 +3793,7 @@ describe("native closing observations", () => {
   test("four host-free final closes interleaved with repair tasks preserve singleton implicit waiting and distinct evidence", async () => {
     // Closing evidence is the subject; real checkpoint sealing is covered by the sealer and recovery suites.
     const host = fixture(undefined, { readOnly: true }); host.setLimit(10);
+    host.setTaskGatePass(key => !/\.l[12]\./.test(key));
     const observations: { loop: number; ref: Result }[] = [];
     host.setRespond((request, normal) => {
       const result = normal();

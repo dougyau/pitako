@@ -134,28 +134,42 @@ test.each(["unit", "pause"] as const)("%s seals journaled bytes and identical pu
   expect(first.value.digest).toBe(sha(bytes));
   expect(observeTaskReviewSeal(f.intent)).toEqual(first.value);
   expect(readFileSync(first.value.checkpointRef, "utf8")).toBe(bytes);
-  expect(f.run(kind).value).toEqual(first.value);
+  const replay = f.run(kind); expect(replay.status, replay.stderr).toBe(0);
+  expect(replay.value).toEqual(first.value);
   // Unrelated checkout drift after sealing does not change the sealed content:
   // replay identifies the same seal with its sealing candidate.
   writeFileSync(path.join(f.root, "unrelated"), "drift");
   expect(() => observeTaskReviewSeal(f.intent)).toThrow("checkout differs");
-  expect(f.run(kind).value).toEqual(first.value);
-  expect(readFileSync(first.value.checkpointRef, "utf8")).toBe(bytes);
-  expect(f.run(kind === "unit" ? "pause" : "unit").value.outcome).toBe("mismatch");
-  writeFileSync(path.join(f.root, "owned"), "foreign");
-  const conflict = f.run(kind).value;
-  expect(conflict).toMatchObject({ outcome: "mismatch", paths: [{ path: "owned", journaled: sha("after"), actual: sha("foreign"), partiallyApplied: false }] });
+  const drift = f.run(kind); expect(drift.status, drift.stderr).toBe(0);
+  expect(drift.value).toEqual(first.value);
   expect(readFileSync(first.value.checkpointRef, "utf8")).toBe(bytes);
 });
 
-test("null verifies without seal; all modes explain mismatches and partial application", () => {
+test.each(["unit", "pause"] as const)("retained %s seal rejects a different kind or conflicting journaled bytes", kind => {
+  const f = fixture(); f.capture(); f.change("after");
+  const first = f.run(kind); expect(first.status, first.stderr).toBe(0);
+  const bytes = readFileSync(first.value.checkpointRef, "utf8");
+  const wrongKind = f.run(kind === "unit" ? "pause" : "unit");
+  expect(wrongKind.status, wrongKind.stderr).toBe(0);
+  expect(wrongKind.value.outcome).toBe("mismatch");
+  writeFileSync(path.join(f.root, "owned"), "foreign");
+  const conflict = f.run(kind); expect(conflict.status, conflict.stderr).toBe(0);
+  expect(conflict.value).toMatchObject({ outcome: "mismatch", paths: [{ path: "owned", journaled: sha("after"), actual: sha("foreign"), partiallyApplied: false }] });
+  expect(readFileSync(first.value.checkpointRef, "utf8")).toBe(bytes);
+});
+
+test("null verifies without publishing a seal", () => {
   const f = fixture(); f.capture();
-  expect(f.run(null).value.outcome).toBe("observed");
+  const result = f.run(null); expect(result.status, result.stderr).toBe(0);
+  expect(result.value.outcome).toBe("observed");
   expect(existsSync(path.join(f.directory, "unit.json"))).toBe(false);
+});
+
+test.each([null, "unit", "pause"] as const)("%s explains a partially applied journal mismatch", kind => {
+  const f = fixture(); f.capture();
   prepareCheckpoint(f.intent, [{ path: "owned", image: { bytes: Buffer.from("after").toString("base64"), mode: 0o644 } }]);
-  for (const kind of [null, "unit", "pause"] as const) {
-    expect(f.run(kind).value).toMatchObject({ outcome: "mismatch", paths: [{ path: "owned", journaled: sha("after"), actual: sha("before"), partiallyApplied: true }] });
-  }
+  const result = f.run(kind); expect(result.status, result.stderr).toBe(0);
+  expect(result.value).toMatchObject({ outcome: "mismatch", paths: [{ path: "owned", journaled: sha("after"), actual: sha("before"), partiallyApplied: true }] });
 });
 
 test("mismatch reports absence and caps differing paths at ten", () => {
@@ -197,13 +211,23 @@ test.each(["unit", "pause", null] as const)("restored workers can journal new ef
   });
 });
 
-test("wrong cwd reports a store outcome; invalid input, corrupt artifacts and oversized output fail nonzero", () => {
+test("sealer rejects an invalid request version", () => {
   const f = fixture();
   expect(f.run(null, { v: 2 }).status).not.toBe(0);
+});
+
+test("sealer reports the wrong cwd as a store outcome", () => {
+  const f = fixture();
   expect(f.run(null, {}, tmpdir()).value).toMatchObject({ code: "wrong-cwd" });
-  f.capture();
+});
+
+test("sealer rejects corrupt checkpoint artifacts", () => {
+  const f = fixture(); f.capture();
   writeFileSync(path.join(f.directory, "manifest.json"), "{}");
   expect(f.run(null).status).not.toBe(0);
+});
+
+test("sealer rejects oversized output before writing stdout", () => {
   const long = fixture(); long.capture();
   restoreCheckpoint(long.intent, { pending: true, stop: false, permissionDenied: false, activeWriter: null, references: ["unknown"] });
   const receipt = path.join(long.directory, "restored.json");
@@ -273,7 +297,11 @@ test.each([
     return normal();
   });
   const output = await host.execute();
-  expect(output.status, output.reason).toBe("partial"); // One slot completes the task, not the separate final phase.
+  if (status === "complete") expect(output.status, output.reason).toBe("partial"); // Final phase is separate.
+  else {
+    // Passing gates improve a1, so the pause cases reach the actual a4 launch guard.
+    expect(output).toMatchObject({ status: "blocked", code: "execute-continuation-budget:baseline" });
+  }
   const unit = host.records().find((record: any) => record.kind === "unit" && record.body.taskId === "change1");
   expect(unit, output.reason).toBeDefined();
   const receipt = unit.body.result.checkpoint.confirmation;

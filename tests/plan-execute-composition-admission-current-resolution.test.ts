@@ -40,8 +40,8 @@ const deterministicScripts = composition.scripts;
 const { roots, disposers, workflowSettlements, checkpointCancellations, settleWorkflows, checkpointLifecycle, repository } = composition;
 const native = composition.runtime;
 const nodeNative = nativeCheckpointFixture(composition);
-// Load actual Node/SDK wiring once; case deadlines cover behavior rather than cold imports.
-beforeAll(() => nodeNative.startNativeCheckpoint({ native: true }));
+// The retained review replay has no worker and does not load a checkpoint tool.
+beforeAll(() => nodeNative.startNativeCheckpoint({ native: true, extension: false }));
 const { startNativeCheckpoint, nativeCheckpointCase, nativeCheckpointInput } = native;
 
 function linkedWorktrees(main: string, siblings: string[]) {
@@ -379,13 +379,11 @@ describe("plan/execute packaged composition", () => {
     };
   }
 
-  test("settings admission preserves startup A relative agent dir when execute runs in B", () => {
-    const operation = runSettingsAdmission();
-    workflowSettlements.push(operation.then(() => {}, () => {}));
-    return operation;
-  });
+  test.each(["wrong B present", "project override", "invalid global"])(
+    "settings admission preserves startup A relative agent dir when execute runs in B: %s",
+    mode => composition.ownWorkflow(() => runSettingsAdmission(mode)));
 
-  async function runSettingsAdmission() {
+  async function runSettingsAdmission(mode: string) {
     const startup = repository(), root = repository();
     const relative = "agent config ' & %PATH% ! 雪";
     const global = path.join(startup, relative), wrongGlobal = path.join(root, relative);
@@ -397,76 +395,67 @@ describe("plan/execute packaged composition", () => {
     mkdirSync(path.join(root, ".pitako/plans"), { recursive: true });
     writeFileSync(path.join(root, ".pitako/plans/assignment.md"), content);
     writeFileSync(globalFile, '\uFEFF{"pitako":{"execute":{"maxCycles":2}}}');
-    // Real resource creation in startup cwd A, with resolution and host execution in B.
-    const setup = `
-      import ${JSON.stringify(new URL("./fixtures/git-fake-bootstrap.mjs", import.meta.url).href)};
-      import { executionResource } from ${JSON.stringify(path.resolve("extensions/plan-execute.ts"))};
-      const resources = ["linux", "win32"].map(platform => executionResource(platform));
-      process.chdir(${JSON.stringify(root)});
-      const args = ${JSON.stringify({ root, id: "assignment" })};
-      console.log(JSON.stringify([1, 2, 3].map(n => resources.map(resource => resource.resolve({
-        ...args, invocation: "human-" + n, missionId: "native.mission-" + n,
-        missionPath: ${JSON.stringify(startup)} + "/native.mission-" + n + ".json",
-      })))));
-    `;
-    const admissions = JSON.parse(execFileSync("bun", ["-e", setup], { cwd: startup,
-      env: { ...process.env, PI_CODING_AGENT_DIR: relative }, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }));
-    for (const resource of admissions.flat()) expect(resource.hostCommands).toHaveLength(3);
-    const windowsCommand = admissions[0][1].hostCommands.find((grant: any) => grant.key === "inspect-initial").command;
-    const payload = windowsCommand.match(/Buffer.from\('([A-Za-z0-9+/=]+)','base64'\)/)![1]!;
-    const inspectCommand = (admission: any) => admission.hostCommands.find((grant: any) => grant.key === "inspect-initial").command as string;
-    const inspectArgv = (command: string) => [...command.matchAll(/'((?:[^']|'\\'')*)'/g)].map(match => match[1]!.replaceAll("'\\''", "'"));
-    const command = inspectCommand(admissions[0][0]), argv = inspectArgv(command);
+    // Use the file-owned runtime to create the resource in A and inspect in B.
+    const result = await nativeCheckpointCase({ ...nativeCheckpointInput(), root, startup, relative, mode,
+      globalFile, wrongFile, projectFile,
+      resourceModule: new URL("../extensions/plan-execute.ts", import.meta.url).href,
+      inspector: new URL("../skills/execute/inspect.ts", import.meta.url).href }, String.raw`
+      async (input, _, _respond, io) => {
+        const { executionResource } = await import(input.resourceModule);
+        process.chdir(input.startup);
+        process.env.PI_CODING_AGENT_DIR = input.relative;
+        const resource = executionResource("linux");
+        const windows = input.mode === "wrong B present" ? executionResource("win32") : null;
+        process.chdir(input.root);
+        const args = { root: input.root, id: "assignment", invocation: "human-1",
+          missionId: "native.mission-1", missionPath: input.startup + "/native.mission-1.json" };
+        const admission = resource.resolve(args);
+        const windowsGrants = windows?.resolve(args).hostCommands;
+        const command = admission.hostCommands.find(grant => grant.key === "inspect-initial").command;
+        const argv = [...command.matchAll(/'((?:[^']|'\\'')*)'/g)].map(match => match[1].replaceAll("'\\''", "'"));
+        io.writeFileSync(input.wrongFile, '{"pitako":{"execute":{"maxCycles":99}}}');
+        if (input.mode === "project override") io.writeFileSync(input.projectFile, '{"pitako":{"execute":{"maxCycles":4}}}');
+        if (input.mode === "invalid global") io.writeFileSync(input.globalFile, '{"pitako":{"execute":{"maxCycles":false}}}');
+        const stdout = await (await import(input.inspector)).inspect(argv.slice(2));
+        return { admission, windowsGrants, command, argv, stdout };
+      }`);
+    expect(result?.[0], result?.[2]).toBe(0);
+    const { admission, windowsGrants, command, argv, stdout } = JSON.parse(result![1]);
+    expect(admission.hostCommands).toHaveLength(3);
     expect(argv[0]).toBe(process.execPath);
     expect(argv[1]).toBe(path.resolve("skills/execute/inspect.mjs"));
-    expect(argv.map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" ")).toBe(command);
-    expect(JSON.parse(Buffer.from(payload, "base64").toString("utf8"))).toEqual(argv.slice(1));
-    writeFileSync(wrongFile, '{"pitako":{"execute":{"maxCycles":99}}}');
-    for (const [index, mode] of ["wrong B present", "project override", "invalid global"].entries()) {
-      // Each settings check is a new admission, not a replay of a committed advance.
-      const admission = admissions[index][0];
-      if (mode === "project override") writeFileSync(projectFile, '{"pitako":{"execute":{"maxCycles":4}}}');
-      if (mode === "invalid global") {
-        rmSync(projectFile);
-        writeFileSync(globalFile, '{"pitako":{"execute":{"maxCycles":false}}}');
-      }
-      const storage = new Map<string, any>(), calls: string[] = [];
-      const observed = await runWorkflowScript({ script: admission.script,
-        state: { get: key => storage.get(key), set: (key, value) => { storage.set(key, value); } },
-        launch: async (key, request) => { if (pitakoAgentFamily(request.agent) === "loop-io") return childResponse(key, request, { ...deterministicScripts, root, loopOperations }, checkout); calls.push(key); throw Error("Controlled stop at first director"); },
-        status: async () => { throw Error("No recovery expected"); },
-        host: async key => {
-          // Dedicated Windows/POSIX cases own real CLI transport; reuse the owned
-          // inspector here for settings admission with the exact emitted arguments.
-          const inspect = async () => {
-            const result = await nativeCheckpointCase({ ...nativeCheckpointInput(), root,
-              inspector: new URL("../skills/execute/inspect.ts", import.meta.url).href, argv: inspectArgv(inspectCommand(admission)).slice(2), relative },
-              `async (input) => {
-                process.env.PI_CODING_AGENT_DIR = input.relative;
-                return (await import(input.inspector)).inspect(input.argv);
-              }`);
-            expect(result?.[0], result?.[2]).toBe(0);
-            return JSON.parse(result![1]) as string;
-          };
-          const stdout = key === "inspect-initial" ? await inspect() :
-            key.startsWith("input-") ? JSON.stringify({ digest: snapshotDigest, content }) :
-            JSON.stringify({ root, commonDir: root, selected: { source: "/complete.md", digest: snapshotDigest, chunks: 1 }, checkout });
-          return { key, kind: "command", state: "passed", ok: true, exitCode: 0,
-            stdout, stderr: "", outputPath: `/native/${key}.log`, durationMs: 0 };
-        },
-      });
-      if (mode === "invalid global") {
-        expect(observed.value).toMatchObject({ status: "blocked", phase: "admission", loopsConsumed: 0 });
-        expect((observed.value as any).reason).toContain(globalFile);
-        expect((observed.value as any).reason).toContain("pitako.execute.maxCycles");
-        expect(calls).toEqual([]); expect(storage.size).toBe(0);
-      } else {
-        expect(storage.get("pitako-execute")?.budget.maxCycles).toBe(mode === "project override" ? 4 : 2);
-        expect([...storage.keys()]).toEqual(["pitako-execute"]);
-        expect(calls).toHaveLength(1); expect(calls[0]).toEndWith(".director");
-      }
+    expect(argv.map((value: string) => `'${value.replaceAll("'", "'\\''")}'`).join(" ")).toBe(command);
+    expect(JSON.parse(argv.at(-1)).admission.agentDir).toBe(global);
+    if (mode === "wrong B present") {
+      expect(windowsGrants).toHaveLength(3);
+      const windowsCommand = windowsGrants.find((grant: any) => grant.key === "inspect-initial").command;
+      const payload = windowsCommand.match(/Buffer.from\('([A-Za-z0-9+/=]+)','base64'\)/)![1]!;
+      expect(JSON.parse(Buffer.from(payload, "base64").toString("utf8"))).toEqual(argv.slice(1));
     }
-    expect(JSON.parse(JSON.parse(Buffer.from(payload, "base64").toString("utf8")).at(-1)).admission.agentDir).toBe(global);
+    const storage = new Map<string, any>(), calls: string[] = [];
+    const observed = await runWorkflowScript({ script: admission.script,
+      state: { get: key => storage.get(key), set: (key, value) => { storage.set(key, value); } },
+      launch: async (key, request) => { if (pitakoAgentFamily(request.agent) === "loop-io") return childResponse(key, request, { ...deterministicScripts, root, loopOperations }, checkout); calls.push(key); throw Error("Controlled stop at first director"); },
+      status: async () => { throw Error("No recovery expected"); },
+      host: async (key, request) => {
+        if (key === "inspect-initial") expect(request.command).toBe(command);
+        return { key, kind: "command", state: "passed", ok: true, exitCode: 0,
+          stdout: key === "inspect-initial" ? stdout :
+            key.startsWith("input-") ? JSON.stringify({ digest: snapshotDigest, content }) :
+            JSON.stringify({ root, commonDir: root, selected: { source: "/complete.md", digest: snapshotDigest, chunks: 1 }, checkout }),
+          stderr: "", outputPath: `/native/${key}.log`, durationMs: 0 };
+      },
+    });
+    if (mode === "invalid global") {
+      expect(observed.value).toMatchObject({ status: "blocked", phase: "admission", loopsConsumed: 0 });
+      expect((observed.value as any).reason).toContain(globalFile);
+      expect((observed.value as any).reason).toContain("pitako.execute.maxCycles");
+      expect(calls).toEqual([]); expect(storage.size).toBe(0);
+    } else {
+      expect(storage.get("pitako-execute")?.budget.maxCycles).toBe(mode === "project override" ? 4 : 2);
+      expect([...storage.keys()]).toEqual(["pitako-execute"]);
+      expect(calls).toHaveLength(1); expect(calls[0]).toEndWith(".director");
+    }
     composition.expectProcessBudget(35);
   }
 
@@ -1333,7 +1322,11 @@ describe("plan/execute packaged composition", () => {
         } },
         launch: async (key, request) => {
           calls.push(key);
-          const response = await childResponse(key, request, { ...metadata, loopOperations }, checkout);
+          const response = await childResponse(key, request, { ...metadata, loopOperations }, checkout, 1,
+            request.agent === "pitako.worker" ? { status: "complete", work: "Scoped behavior implemented", remaining: [],
+              knowledge: mode === "unknown" || mode === "uncaptured" ? { findings: [null], handoff: 42 }
+                : { findings: [], handoff: "Current scoped source implements the required behavior." },
+            } : undefined);
           if (request.agent === "pitako.execution-director" && resumes)
             for (const change of response.structuredOutput.changes)
               if (change.kind === "add" && change.task.id === "change")
@@ -1355,7 +1348,6 @@ describe("plan/execute packaged composition", () => {
             expect((request.outputSchema as any).properties).not.toHaveProperty("checkpointReceipt");
             // Historical or malformed worker check echoes have no gate authority.
             response.structuredOutput.checks = [{ id: mode, result: "passed", before: null, after: { head: "invalid" } }];
-            if (mode === "unknown" || mode === "uncaptured") response.structuredOutput.knowledge = { findings: [null], handoff: 42 };
             if (mode === "producer-conflict") response.agent = "pitako.reviewer";
             if (mode === "binding-conflict") response.output = JSON.stringify({ ...response.structuredOutput, work: "Conflicting binding" });
             originals.push({ response, original: structuredClone(response) });

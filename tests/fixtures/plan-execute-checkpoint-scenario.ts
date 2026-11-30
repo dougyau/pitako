@@ -8,6 +8,7 @@ import { consumeWorkflowResourcePermit } from "../../node_modules/pi-subagents/s
 import { runWorkflowScript } from "../../node_modules/pi-subagents/src/workflows/scripted-workflow.js";
 import { digest, SPEC_SECTIONS } from "../../extensions/spec-plans.ts";
 import { planExecute, missionFiles, childResponse, registeredCheckpoint, type CompositionFixture, type NativeCheckpointFixture } from "./plan-execute-composition.ts";
+import { gitFakeBootstrap } from "./git-fake-env.ts";
 
 import { EXECUTE_CURSOR_KEY, type ExecuteCursor } from "../../extensions/execute-cursor.ts";
 import { EXECUTE_STATE_VERSION } from "../../extensions/execute-state.ts";
@@ -69,7 +70,8 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
       if (mode === "abrupt-continue" && preparedNative && !prepareNative) {
         observation = await nativeCheckpointCase(preparedNative.input, preparedNative.harness);
         preparedNative = undefined;
-      } else if (["pause-status-continue", "pause-corrupt", "pause-twice"].includes(mode) && !preparePause) {
+      } else if ((["pause-status-continue", "pause-corrupt", "pause-twice"].includes(mode) ||
+          mode.startsWith("pause-status-") && mode.endsWith("-admission-cut")) && !preparePause) {
         expect(preparedPauseInput?.mode).toBe(mode);
         observation = await nativeCheckpointCase(preparedPauseInput, `async () => {
           const finish = globalThis.finishPreparedPause;
@@ -92,8 +94,9 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
       const hooks = new Map<string, any>();
       planExecute({ on: (name: string, hook: any) => hooks.set(name, hook) } as unknown as ExtensionAPI);
       const ctx = { cwd: root, sessionManager: { getSessionId: () => sessionId } };
+      const agentDir = path.join(nativeRoot, "private-agent");
       const prior = process.env.PI_CODING_AGENT_DIR;
-      process.env.PI_CODING_AGENT_DIR = path.join(nativeRoot, "private-agent");
+      process.env.PI_CODING_AGENT_DIR = agentDir;
       try { hooks.get("session_start")({}, ctx); }
       finally { if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = prior; }
       disposers.push(() => hooks.get("session_shutdown")({}, ctx));
@@ -103,13 +106,13 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
       if (!resource.ok) throw Error(resource.error);
       const permit = consumeWorkflowResourcePermit(resource.resource.permit, resource.resource.script);
       if (typeof permit === "string") throw Error(permit);
-      const input = { mode, root, missionPath, statePath, script: resource.resource.script, preparePause,
+      const input = { mode, root, missionPath, statePath, args, agentDir, script: resource.resource.script, preparePause,
         metadata: { inlineLoopIO: true, withTask: true, root, workflowRunId: sessionId, commonDir: path.join(root, ".git"), selected: { source: path.join(root, ".pitako/plans/assignment.md"), digest: digest(content) } },
         module: new URL("../../extensions/execute-checkpoint.ts", import.meta.url).href,
         progressModule: new URL("../../extensions/execute-progress.ts", import.meta.url).href,
         ledgerModule: new URL("../../skills/execute/ledger.mjs", import.meta.url).href,
         toolModule: path.resolve("extensions/checkpoint-create.ts"),
-        sealer: path.resolve("skills/execute/checkpoint.mjs"),
+        sealer: path.resolve("skills/execute/checkpoint.mjs"), gitFakeBootstrap,
         loaderModule: new URL("../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js", import.meta.url).href,
         evidence: new URL("../../extensions/spec-plans.ts", import.meta.url).href,
         inspectionExecutable: process.execPath, inspectorEntry: path.resolve("skills/execute/inspect.mjs"),
@@ -117,7 +120,7 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
         validator: import.meta.resolve("@earendil-works/pi-ai") };
       const harness = async (input: any, run: typeof runWorkflowScript, response: typeof childResponse, io: any, loadCheckpoint: typeof registeredCheckpoint) => {
         const { readExecuteAdmission } = await import(input.progressModule);
-        const { executeProjection, commitExecute } = await import(input.ledgerModule);
+        const { executeProjection, commitExecute, resolveRestoreIntents, resolveSealerIntents } = await import(input.ledgerModule);
         const storage = new Map<string, any>(), originals = new Map<string, any>(), calls: string[] = [], snapshots: any[] = [], points: any[] = [];
         // Fixture observations use committed originals at the saved head, not a second state key.
         function progress(value = storage.get("pitako-execute")) {
@@ -205,9 +208,8 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
             output: "No current writer observation", artifactPaths: [] });
           },
           host: async (key: string, request: any) => {
-            // Run the granted inspector in this Node: the exact POSIX argument vector
-            // must round-trip. Shell quoting and the Node transport are covered by the
-            // fallback and settings admission tests, which spawn the real command.
+            // Run the granted inspector here: its exact POSIX argument vector
+            // must round-trip. The composition transport tests spawn the command.
             const argv = [...request.command.matchAll(/'((?:[^']|'\\'')*)'/g)].map(match => match[1].replaceAll("'\\''", "'"));
             if (argv[0] !== input.inspectionExecutable || argv[1] !== input.inspectorEntry ||
                 argv.map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" ") !== request.command)
@@ -255,12 +257,12 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
               const stateBeforeSeal = io.readFileSync(input.statePath, "utf8");
               let observed;
               const cli = input.mode === "complete" && !second && seal.kind !== null;
-              try {
-                // One unit and its replay cover CLI transport; remaining observations reuse the sealer.
-                observed = cli ? JSON.parse(io.execFileSync("node", [input.sealer, "--seal-stdin"], {
+              const sealRequest = () => cli
+                ? JSON.parse(io.execFileSync(input.inspectionExecutable, ["--preload", input.gitFakeBootstrap, input.sealer, "--seal-stdin"], {
                   cwd: input.root, input: request.task, encoding: "utf8",
-                })) : io.sealCheckpointRequest(seal);
-              } catch (error) { sealError = String(error); throw error; }
+                })) : io.sealCheckpointRequest(resolveSealerIntents(seal));
+              try { observed = sealRequest(); }
+              catch (error) { sealError = String(error); throw error; }
               if (io.readFileSync(input.statePath, "utf8") !== stateBeforeSeal) throw Error("Sealer changed admission/cursor state");
               if (observed.outcome === "sealed") {
                 const receipt = { kind: observed.kind, checkpointRef: observed.checkpointRef, digest: observed.digest,
@@ -271,7 +273,7 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
                   points.push({ receipt, before, point: JSON.parse(JSON.parse(io.readFileSync(receipt.checkpointRef, "utf8")).data) });
                 }
                 if (["complete", "pause"].includes(input.mode)) {
-                  const replay = cli ? JSON.parse(io.execFileSync("node", [input.sealer, "--seal-stdin"], { cwd: input.root, input: request.task, encoding: "utf8" })) : io.sealCheckpointRequest(seal);
+                  const replay = sealRequest();
                   if (JSON.stringify(replay) !== JSON.stringify(observed)) throw Error("Non-idempotent root seal replay");
                 }
                 if (second && input.mode === "seal-cut") throw Error("Abrupt cut after seal before admission");
@@ -324,7 +326,7 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
                 continuing = true;
                 baseline = io.readFileSync(input.root + "/owned", "utf8");
               }
-              if (input.mode === "pause-status-continue" && second && [3, 6].includes(intent.attempt))
+              if (input.mode === "pause-status-continue" && second && intent.attempt === 3)
                 throw Error("Successor disappeared before pre-capture");
               const checkpoint = await loadCheckpoint(request, input.root, io.loadExtensions, input.toolModule, key).catch((error: unknown) => { console.error(error); throw error; });
               let restoreReceipt: any;
@@ -359,8 +361,8 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
                 }
                 const restore = loop.attempt.restore;
                 let receipt;
-                try { receipt = io.restoreCheckpoint(restore.sourceKeys.map((key: string) =>
-                  invocation.taskFrame.intents[key]), restore.authority); }
+                const fallback = JSON.parse(request.task.split("CHECKPOINT FALLBACK (same pending task, not a metadata repair):\n")[1].split("\n")[0]);
+                try { receipt = io.restoreCheckpoint(resolveRestoreIntents(fallback.checkpoint), restore.authority); }
                 catch (error) {
                   // A real worker reports its concrete helper impediment, not a
                   // transport disappearance that would invite checkpoint replay.
@@ -391,10 +393,8 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
               }
               if (!(input.mode === "pause-status-continue" && second && intent.attempt === 2))
                 await checkpoint("pre", unitMode && !second ? ["owned", "created"] : ["owned"]);
-              if (input.mode === "pause-status-continue" && second && [2, 4, 5].includes(intent.attempt)) {
-                if (intent.attempt === 5)
-                  io.applyCheckpoint(intent, [{ path: "owned", image: { bytes: Buffer.from("journaled pending WIP").toString("base64"), mode: 420 } }]);
-                const current = intent.attempt === 5 ? candidate() : restoreReceipt?.candidate ?? intent.baseline;
+              if (input.mode === "pause-status-continue" && second && intent.attempt === 2) {
+                const current = restoreReceipt?.candidate ?? intent.baseline;
                 Object.assign(result.structuredOutput, { taskId: intent.taskId, attempt: intent.attempt,
                   status: "continue", usefulProgress: true, diagnosis: `Further work ${intent.attempt} requires a fresh capture for another path`,
                   remaining: ["Finish the diagnosed pending work"], continuation: { mode: "fresh", reason: "Complete the newly diagnosed work" },
@@ -496,12 +496,12 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
         const finish = async () => {
         if (input.mode.includes("status-")) {
           recoveryReplay = true;
-          const replayed = await run(options as any);
+          const { executionResource } = await import(new URL("./plan-execute.ts", input.progressModule).href);
+          // Native reentry resolves the resource against the saved cursor and its committed evidence.
+          const reenter = () => run({ ...options, script: executionResource().resolve(input.args).script } as any);
+          const replayed = await reenter();
           noInputReplay = { result: replayed.value, calls: [...calls], cursor: storage.get("pitako-execute").loop.cursor };
-        }
-        if (input.mode === "pause-status-continue") {
-          const again = await run(options as any);
-          noInputReplay = { ...noInputReplay, again: again.value };
+          if (input.mode === "pause-status-continue") noInputReplay.again = (await reenter()).value;
         }
         let resumed: any;
         const collect = () => ({ launchErrors, archives, originalArchives, secondPause, restorationAdmissions, unitReplay: unitReplay?.value, created: unitMode ? io.readFileSync(input.root + "/created", "utf8") : null, noInputReplay, callsAtYield, hostObservations, resumed: resumed?.value, original, baseline, partialRef, result: result.value, retained: progress(), calls, snapshots, points, sealError,
@@ -608,75 +608,49 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
           const originalLoop = actual.original.loop;
           originalLoop.results = history(actual.originalArchives, originalLoop.results, actual.original.tasks);
           if (mode.startsWith("pause-status-")) {
-            const finalBudget = mode.includes("status-continue");
+            const finalBudget = mode === "pause-status-continue-admission-cut";
             expect(originalLoop.results[1], JSON.stringify({ reason: actual.result.reason, errors: actual.launchErrors })).toBeDefined();
             const paused = originalLoop.results[1], pause = paused.checkpoint.confirmation;
             expect(paused.status).toBe("continue");
             expect(pause).toMatchObject({ kind: "pause", position: { loop: 2, cursor: 0 } });
             expect(createHash("sha256").update(readFileSync(pause.checkpointRef)).digest("hex")).toBe(pause.digest);
             if (mode.endsWith("admission-cut") || mode === "pause-status-continue") expect(actual.result.status).not.toBe("complete");
-            else expect(actual.result.status).toBe(finalBudget ? "complete" : "partial");
-            if (mode === "pause-status-continue") {
-              expect(actual.noInputReplay.result.reason).toContain("no new checkpoint evidence");
-              expect(actual.noInputReplay.calls.some((key: string) => key.endsWith(".l2.t1.a7"))).toBe(false);
-              expect(actual.noInputReplay.again.status, JSON.stringify(actual.noInputReplay.again)).toBe("complete");
-            } else expect(actual.noInputReplay.result.status, JSON.stringify(actual.noInputReplay.result)).toBe(finalBudget ? "complete" : "partial");
+            else expect(actual.result.status).toBe("partial");
             expect(actual.retained.association).toEqual(actual.original.association);
             expect(actual.retained.consumedLoops).toBe(finalBudget ? 3 : 2);
-            expect(loop.halt).toBeUndefined();
             expect(loop.results[1]).toEqual(paused);
             expect(actual.unrelated).toBe("unrelated WIP");
             if (mode === "pause-status-continue") {
-              expect(actual.restorationAdmissions).toHaveLength(2);
-              expect(actual.restorationAdmissions[0].restore.authority.confirmedPause).toEqual(pause);
-              expect(loop.results[3].restore.receipt.confirmedPause).toEqual({ checkpointRef: pause.checkpointRef, digest: pause.digest });
-              expect(actual.restorationAdmissions[1].restore.sourceKeys).toEqual([
-                "invoke-human-1.l2.t1.a6", "invoke-human-1.l2.t1.a5", "invoke-human-1.l2.t1.a4",
-                "invoke-human-1.l2.t1.a3", "invoke-human-1.l2.t1.a2", "invoke-human-1.l2.t1.a1",
-              ]);
-              // The root pause-sealed a5's journaled pending work: that newer
-              // confirmed pause, not a1's, is the second restoration baseline.
-              const later = actual.restorationAdmissions[1].restore.authority.confirmedPause;
-              expect(later).toMatchObject({ kind: "pause", position: { loop: 2, cursor: 0, phase: "implementation" },
-                progress: { admitted: { second: ["continue"] } } });
-              expect(later.checkpointRef).toEndWith(".l2.t1.a5/pause.json");
-              expect(createHash("sha256").update(readFileSync(later.checkpointRef)).digest("hex")).toBe(later.digest);
-              expect(actual.archives.filter((record: any) => record.kind === "unit" && record.loop === 2).at(-1).body.frame.operations.map((item: any) => Number(item.key.match(/a(\d+)$/)[1]))).toEqual([4, 7]);
-              expect(actual.restorationAdmissions[1].restore.evidence).toBeTruthy();
-              expect(actual.restorationAdmissions[1].restore.evidence).not.toBe(actual.restorationAdmissions[0].restore.evidence);
-              expect(loop.results[5].restore.receipt.checkpointRef).toEndWith(".l2.t1.a5/manifest.json");
-              const partial = JSON.parse(JSON.parse(readFileSync(loop.results[5].restore.receipt.partialRef, "utf8")).data);
-              expect(Buffer.from(partial.partial[0].image.bytes, "base64").toString()).toBe("journaled pending WIP");
-              expect(actual.hostObservations.some((o: any) => o.replay && o.checkpoint?.evidence)).toBe(true);
-              expect(loop.results[2]).toMatchObject({ attempt: 2, status: "continue", usefulContinuation: true });
-              expect(loop.results[2].checkpoint.confirmation).toBeUndefined();
+              // The retained pause remains authoritative, but restoring after
+              // the lost a3 would require dispatching a fourth worker.
+              const halt = { status: "blocked", code: "execute-continuation-budget:baseline" };
+              expect(actual.noInputReplay.result).toMatchObject(halt);
+              expect(actual.noInputReplay.again).toMatchObject(halt);
+              expect(actual.calls).toEqual(actual.noInputReplay.calls);
+              expect(actual.restorationAdmissions).toEqual([]);
+              expect(loop.cursor).toBe(0);
+              expect(actual.retained.lastConfirmed).toMatchObject(pause);
+              expect(actual.owned).toBe("partial next-unit WIP");
+              expect(actual.calls.filter((key: string) => key.endsWith(".l2.t1.a2"))).toHaveLength(1);
               expect(existsSync(pause.checkpointRef.replace(/a1\/pause\.json$/, "a2/manifest.json"))).toBe(false);
               expect(existsSync(pause.checkpointRef.replace(/a1\/pause\.json$/, "a3/manifest.json"))).toBe(false);
               expect(actual.calls.filter((key: string) => key.endsWith(".l2.t1.a3"))).toHaveLength(1);
-              expect(actual.calls.filter((key: string) => key.endsWith(".l2.t1.a4"))).toHaveLength(1);
-            } else expect(actual.restorationAdmissions).toEqual([]);
+              expect(actual.calls.some((key: string) => key.includes(".l2.t1.a4"))).toBe(false);
+              return;
+            }
+            expect(actual.noInputReplay.result.status, JSON.stringify(actual.noInputReplay.result)).toBe(finalBudget ? "complete" : "partial");
+            expect(loop.halt).toBeUndefined();
+            expect(actual.restorationAdmissions).toEqual([]);
             expect(actual.calls.filter((key: string) => key.endsWith(".director"))).toHaveLength(finalBudget ? 3 : 2);
             expect(actual.calls.filter((key: string) => key.endsWith(".l1.t1.a1"))).toHaveLength(1);
             expect(actual.calls.filter((key: string) => key.endsWith(".l2.t1.a1"))).toHaveLength(1);
-            if (finalBudget) {
-              expect(loop.cursor).toBe(1);
-              expect(loop.results.map((r: any) => r.status)).toEqual(mode === "pause-status-continue"
-                ? ["complete", "continue", "continue", "continue", "continue", "complete"]
-                : ["complete", "continue", "complete"]);
-              expect(actual.retained.association.maxCycles).toBe(3);
-              expect(actual.baseline).toBe(mode === "pause-status-continue" ? "journaled pending WIP" : "partial next-unit WIP");
-              expect(actual.owned).toBe("completed pending work from pause");
-              expect(actual.calls.filter((key: string) => key.endsWith(".l2.t1.a2"))).toHaveLength(1);
-              expect(actual.calls.filter((key: string) => key.endsWith(".review.director-synthesis"))).toHaveLength(1);
-              expect(actual.calls.filter((key: string) => key.endsWith(".compliance"))).toHaveLength(1);
-            } else {
-              expect(loop.cursor).toBe(1);
-              expect(loop.results.map((r: any) => r.status)).toEqual(["complete", "continue", "complete"]);
-              expect(actual.retained.association.maxCycles).toBe(2);
-              expect(actual.owned).toBe("completed pending work from pause");
-              expect(actual.calls.filter((key: string) => key.endsWith(".l2.t1.a2"))).toHaveLength(1);
-              expect(actual.calls.some((key: string) => key.endsWith(".compliance"))).toBe(false);
-            }
+            expect(loop.cursor).toBe(1);
+            expect(loop.results.map((r: any) => r.status)).toEqual(["complete", "continue", "complete"]);
+            expect(actual.retained.association.maxCycles).toBe(finalBudget ? 3 : 2);
+            if (finalBudget) expect(actual.baseline).toBe("partial next-unit WIP");
+            expect(actual.owned).toBe("completed pending work from pause");
+            expect(actual.calls.filter((key: string) => key.endsWith(".l2.t1.a2"))).toHaveLength(1);
+            expect(actual.calls.filter((key: string) => key.endsWith(".compliance"))).toHaveLength(finalBudget ? 1 : 0);
             return;
           }
           if (mode === "pause-twice") {

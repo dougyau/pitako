@@ -5,7 +5,7 @@ import path from "node:path";
 import { runWorkflowScript, validateWorkflowScript, type WorkflowScriptChildResult } from "../node_modules/pi-subagents/src/workflows/scripted-workflow.js";
 import { normalizeWorkflowArgs } from "../node_modules/pi-subagents/src/workflows/workflow-resources.js";
 import type { WorkflowTerminalOutcome } from "../node_modules/pi-subagents/src/shared/types.js";
-const { appendLedger, verifyLedger } = await import(new URL("../skills/architecture/ledger.mjs", import.meta.url).href);
+const { appendLedger, pinnedArchitectureContext, verifyLedger } = await import(new URL("../skills/architecture/ledger.mjs", import.meta.url).href);
 import { canonicalJSON, canonicalDigest } from "../extensions/canonical.mjs";
 import { checkReceipt, receiptLocation, verifyGate } from "../extensions/access-receipts.mjs";
 import { PitakoStore, type StoreRecordLocation } from "../extensions/pitako-store.ts";
@@ -241,7 +241,7 @@ const fixtureMissions = new WeakMap<Map<string, unknown>, string>();
 function fixture(
   respond: (key: string, request: Request) => Result | Promise<Result> = key => child(key),
   steer: (key: string) => { state: string } | Promise<{ state: string }> = () => ({ state: "missed" }),
-  beforeWrite: (value: DurableConsultation) => void = () => {},
+  beforeWrite: (value: DurableConsultation, saved: unknown) => void = () => {},
   afterWrite: (value: DurableConsultation) => void = () => {},
   clock: Pick<typeof Date, "now"> = Date,
   invocationRoots = false,
@@ -379,17 +379,21 @@ function fixture(
       get: async (key: string) => physical(structuredClone(storage.get(key))),
       set: async (key: string, value: unknown) => {
         expect(key).toBe("pitako-architecture");
-        const merged = { mission: "owned-test-mission", state: { ...Object.fromEntries([...storage].map(([k,v]) => [k,physical(v)])), [key]: value } };
+        const state = Object.fromEntries(Array.from(storage, ([name, stored]) => [name, name === key ? value : physical(stored)]));
+        state[key] = value;
+        const merged = { mission: "owned-test-mission", state };
         const serialized = JSON.stringify(merged, null, 2);
         const write = { bytes: Buffer.byteLength(serialized, "utf8"), persisted: false };
         stateWrites.push(write);
         const cursor = value as any;
         const projectionKey = `${cursor.ledger.identity.storeId}:${cursor.ledger.head}`;
         if (!projections.has(projectionKey)) {
-          const observed = fixtureLedger({ missionPath, consultation: cursor.consultation,
-            expected: {count: cursor.ledger.count, head: cursor.ledger.head}, identity: cursor.ledger.identity,
-            decisionDigest: cursor.currentDecision.digest, observe: true });
-          if (observed.error) throw new Error(observed.reason);
+          // Save inspection needs the pinned context, not another ledger writer/recovery pass.
+          const store = new PitakoStore(ledgerCwd(missionPath), undefined, cursor.ledger.identity);
+          const { identity, records } = store.readRecords(`arch:${cursor.consultation}`,
+            { seq: cursor.ledger.count, hash: cursor.ledger.head }, true);
+          const observed = pinnedArchitectureContext(records, identity, cursor.currentDecision.digest);
+          if (observed.closedRound && cursor.ledger.head) closedRounds.set(cursor.ledger.head, observed.closedRound);
           projections.set(projectionKey, observed);
         }
         const observed = {...projections.get(projectionKey)};
@@ -410,7 +414,7 @@ function fixture(
           return [{entry, dispatch, ...(barrier ? {barrier} : {})}];
         });
         const projection = expandConsultation(cursor, observed);
-        beforeWrite(projection);
+        beforeWrite(projection, value);
         writeFileSync(stateFile, serialized);
         writeFileSync(missionState, serialized);
         storage.set(key, structuredClone(projection));
@@ -2620,8 +2624,9 @@ describe("architecture v4 bounded mission state", () => {
     const host = fixture((key, request) => {
       const round = Number(key.match(/(?:after-r|doubts-r|^r)(\d+)/)?.[1] ?? 0);
       if (round > 1 && ["architecture-perspective", "architecture-doubts", "architecture-factual"].includes(request.phase ?? "")) {
-        expect(evidenceText(request)).toContain("Actual foreground human");
-        expect(evidenceText(request)).toContain("Keep the baseline");
+        const evidence = evidenceText(request);
+        expect(evidence).toContain("Actual foreground human");
+        expect(evidence).toContain("Keep the baseline");
         expect(request.task).not.toContain("Actual foreground human");
       }
       if (request.phase === "architecture-perspective") {
@@ -2651,8 +2656,7 @@ describe("architecture v4 bounded mission state", () => {
         perspectives: Array.from({ length: 4 }, (_, index) => ({ id: `p${round + 1}-${index}`,
           label: "l".repeat(64), focus: "f".repeat(1400) })),
       } };
-    }, undefined, value => {
-      const saved = physical(value);
+    }, undefined, (value, saved) => {
       const bytes = Buffer.byteLength(JSON.stringify({ ["pitako-architecture"]: saved }, null, 2));
       roundPeaks.set(value.rounds, Math.max(roundPeaks.get(value.rounds) ?? 0, bytes));
       expect(bytes).toBeLessThanOrEqual(16384);

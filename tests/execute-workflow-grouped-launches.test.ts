@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { expectProcessBudget } from "./fixtures/process-budget.ts";
 import path from "node:path";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { executeControllerFixture, nativeRunId } from "./fixtures/execute-workflow.ts";
+import { continuationCodec, executeControllerFixture, nativeRunId } from "./fixtures/execute-workflow.ts";
 import { realCheckoutCompositionFixture } from "./fixtures/plan-execute-composition.ts";
 import { executeStore } from "../skills/execute/ledger.mjs";
 import { readExecuteIntentContext } from "../extensions/execute-intent.ts";
@@ -13,6 +13,7 @@ import { pitakoAgentFamily } from "../skills/agent-names.mjs";
 const composition = realCheckoutCompositionFixture();
 const scripts = composition.scripts;
 const { fixture } = executeControllerFixture(composition.fake);
+const { decodeLoopIOOutput } = continuationCodec();
 
 test("an incomplete attempt keeps grouped close and a folded baseline before reviewed completion", async () => {
   const host = fixture();
@@ -178,19 +179,16 @@ async function groupedScenario(continuation: boolean, uninterrupted?: { root: st
       expect(transport.digest).toBe(original.digest);
       expect(transport.head).toEqual(original.head);
       const committed = retained.store.read(retained.scope, original.head);
-      const decoded = structuredClone(transport.P);
-      const folded = decoded.prompt.execution.foldedContinuation;
-      if (folded) {
-        const step = (operation: string) => transport.projection.steps.find((value: any) => value.operation === operation).result;
-        for (const [field, fact, same] of [
-          ["requests", step("nextRequests"), ["projection", "steps", "nextRequests", "result"]],
-          ["seal", step("seal").receipt, ["projection", "steps", "seal", "result", "receipt"]],
-        ] as const) {
-          expect(folded[field]).toEqual({ same, digest: canonicalDigest(fact) });
-          folded[field] = fact;
-        }
-      }
-      expect(canonicalJSON(decoded)).toBe(canonicalJSON(committed.P));
+      const folded = transport.P.prompt.execution.foldedContinuation;
+      const step = (operation: string) => transport.projection.steps.find((value: any) => value.operation === operation).result;
+      const page = step("nextRequests"), seal = step("seal").receipt;
+      expect(folded.requestWindow).toEqual({ same: ["projection", "steps", "nextRequests", "result"], digest: canonicalDigest(page) });
+      expect(folded.requests).toEqual({ count: page.requests.length, cursor: 0, next: page.next, digest: canonicalDigest(page) });
+      expect(folded.seal).toEqual({ same: ["projection", "steps", "seal", "result", "receipt"], digest: canonicalDigest(seal) });
+      const decoded = decodeLoopIOOutput(transport).P;
+      // The committed fold also contains same-output pointers, but no wire-only copies.
+      const expected = decodeLoopIOOutput({ P: committed.P, head: committed.head }).P;
+      expect(canonicalJSON(decoded)).toBe(canonicalJSON(expected));
       expect(checkoutEvidence(host.root)).toEqual(before!.checkout);
       expect(canonicalJSON(host.records())).toBe(before!.ledger);
       expect(retained.store.readRecords(retained.scope).head).toEqual(before!.head);
@@ -222,7 +220,7 @@ async function groupedScenario(continuation: boolean, uninterrupted?: { root: st
     expect(resumed[0]?.key).toBe(`${closeKey}.r1`);
     expect(JSON.parse(resumed[0]!.task)).toMatchObject({ key: closeKey, operation: "close", refs: { committed: true } });
     expect(resumed.filter(call => /\.r\d+$/.test(call.key)).map(call => call.key)).toEqual([`${closeKey}.r1`]);
-    expect(replayedClose).toBe(true);
+    expect(replayedClose, output.reason).toBe(true);
     const originalIndex = uninterrupted.launches.findIndex(call => call.key === closeKey);
     const normalize = (calls: any[], root: string) => {
       const { store, scope } = executeStore(root, "human-1");

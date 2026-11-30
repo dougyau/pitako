@@ -9,6 +9,7 @@ import { beginHookEffect, captureBaseline, checkpointDirectory, checkpointTaskDe
 import { canonicalDigest, sha256 } from "../extensions/canonical.mjs";
 import { processBudget, expectProcessBudget } from "./fixtures/process-budget.ts";
 import { realCheckoutCompositionFixture, nativeCheckpointFixture } from "./fixtures/plan-execute-composition.ts";
+import { committedIntent, withExecuteStore } from "../skills/execute/ledger.mjs";
 
 const composition = realCheckoutCompositionFixture();
 const { roots } = composition;
@@ -118,15 +119,27 @@ test("net delta includes deletions and mode-only changes relative to dispatch WI
   expect(f.deltaCLI().netChanged).toEqual(["prior-wip", "product"]);
 });
 
-test("taskDelta CLI uses the checkpoint epoch without a top-level key and replays its stored diff", () => {
+test("taskDelta CLI resolves an ordered slot prefix in its checkpoint epoch and replays the same diff as inline", async () => {
   const f = fixture(), first = f.attempt("invoke-delta.e2.l1.t1.a1");
-  f.edit(first, ["product"], () => writeFileSync(path.join(f.root, "product"), "changed"));
+  const files = Array.from({ length: 24 }, (_, index) => `new-${String(index).padStart(2, "0")}`.padEnd(48, "x"));
+  composition.fake.fakeRepo(f.root, { paths: ["product", ...files] });
+  const edit = (intent: CheckpointIntent, paths: string[]) => f.edit(intent, paths, () => {
+    for (const file of paths) writeFileSync(path.join(f.root, file), "changed");
+  });
+  edit(first, files.slice(0, 12));
+  const second = f.attempt("invoke-delta.e2.l1.t1.a2");
+  edit(second, files.slice(12));
+  const through = await withExecuteStore(f.root, "delta", () => {
+    committedIntent(first, first.baseline!);
+    return committedIntent(second, second.baseline!);
+  }, 2);
   const delta = f.deltaCLI();
-  expect(delta.netChanged).toEqual(["product"]);
+  expect(delta).toMatchObject({ touched: files, netChanged: files });
   expect(delta.diff.store.scope).toBe("exec:delta.e2");
   const store = new PitakoStore(f.root);
   store.verifyRecord(delta.diff.store, delta.diff.digest);
-  expect(f.deltaCLI()).toEqual(delta);
+  const replay = f.cli({ operation: "taskDelta", invocation: "delta", key: second.key, intents: { through } });
+  expect(replay).toEqual({ status: 0, output: delta });
   expect(store.readRecords("exec:delta.e2").records.filter(row => row.kind === "task-delta")).toHaveLength(1);
   expect(store.readRecords("exec:delta.e0").records).toHaveLength(0);
 });

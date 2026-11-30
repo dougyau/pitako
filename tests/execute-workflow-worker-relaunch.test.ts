@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import { readBacklog } from "../skills/execute/loop.ts";
-import { executeControllerFixture } from "./fixtures/execute-workflow.ts";
+import { executeControllerFixture, executeField, executeRecord } from "./fixtures/execute-workflow.ts";
 import { readExecuteTimeoutProjection } from "../extensions/execute-progress.ts";
 import { canonicalDigest } from "../extensions/canonical.mjs";
 import { readFileSync } from "node:fs";
 import { resolveStoredGroupedInput } from "../skills/execute/loop-io.mjs";
+import { executeProjection, executeStore } from "../skills/execute/ledger.mjs";
 import { PitakoStore } from "../extensions/pitako-store.ts";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
 
@@ -15,8 +16,12 @@ test.each([false, true, "divergent-routing"] as const)("large received results p
   let received = false, gated = false;
   host.setRespond((request, normal) => {
     const result = normal();
-    if (request.agent === "pitako.worker")
-      result.structuredOutput.work = "w".repeat(40000);
+    if (request.agent === "pitako.worker") {
+      // The original is admissible under W_MAX, while the received cache
+      // would retain both the JSON output and the structured body.
+      result.structuredOutput.work = "w".repeat(16_000);
+      result.output = JSON.stringify(result.structuredOutput);
+    }
     return result;
   });
   host.setLaunchRespond(async (request, normal) => {
@@ -132,16 +137,30 @@ test("renewal deadlines retain per-gate inputs rather than the old aggregate", a
 
 test("ordinary tasks continue after repairs and timeout generations", async () => {
   const taskCount = 3, repairLoops = [1, taskCount];
-  const host = fixture(undefined, { taskCount, retainSnapshots: false });
+  const host = fixture(undefined, { taskCount, retainSnapshots: false, keepWalOpen: true });
+  const knowledge = (number: number) => ({
+    findings: [`worker-finding-loop-${number}-sentinel`],
+    handoff: `worker-handoff-loop-${number}-sentinel`,
+  });
+  let thirdTaskClose: string | undefined;
   host.setLimit(12);
   host.storage.set("unrelated", { text: "Independent mission state" });
   host.setStatus(ref => ({ ...structuredClone(host.native.get(ref)!), state: "complete" }));
   host.setRespond((request, normal) => {
     const result = normal();
     const repairLoop = repairLoops.some(loop => request.key.includes(`.l${loop}.`));
+    if (request.agent === "pitako.worker" && request.key.endsWith(".a1"))
+      result.structuredOutput.knowledge = knowledge(Number(request.key.match(/\.l(\d+)\./)![1]));
     if (repairLoop && request.agent === "pitako.worker" && request.key.endsWith(".a1"))
-      Object.assign(result.structuredOutput, { status: "continue", remaining: ["Finish scoped implementation"],
-        knowledge: { findings: ["The implementation is partly complete"], handoff: "Finish the remaining scoped branch" } });
+      Object.assign(result.structuredOutput, { status: "continue", remaining: ["Finish scoped implementation"] });
+    if (request.key === "invoke-human-1.l3.t1.a1.gate") {
+      const input = JSON.parse(request.task), receipt = JSON.parse(result.output!);
+      const { findings, handoff } = knowledge(3);
+      receipt.view.posts.push(...[["FINDING", findings[0], ":0"], ["HANDOFF", handoff, ""]]
+        .map(([type, content, suffix], index) => ({ id: 100 + index, type, content,
+          metadata: { taskId: input.task.id, idempotencyKey: `execute:human-1:l3:a1:${type}${suffix}` } })));
+      result.output = JSON.stringify(receipt);
+    }
     if (/\.a2(?:\.g[23])?\.task-(reviewer|synthesis)$/.test(request.key))
       Object.assign(result.structuredOutput, { correctness: { verdict: "Required repair", score: 8, findings: [{
         summary: "Repair the scoped branch", evidence: "src/change1.ts:1", introducedByDelta: true, affectsTask: true,
@@ -153,6 +172,11 @@ test("ordinary tasks continue after repairs and timeout generations", async () =
       delete failure.structuredOutput;
       return failure;
     }
+    return result;
+  });
+  host.setLaunchRespond(async (request, normal) => {
+    const result = await normal();
+    if (request.key === "invoke-human-1.l3.t1.a1.close" && result.ok) thirdTaskClose = result.output;
     return result;
   });
   let output = await host.execute(), generations = 0;
@@ -173,7 +197,39 @@ test("ordinary tasks continue after repairs and timeout generations", async () =
   expect(host.current().action.kind).toBe("terminal");
   expect(host.current().inFlight).toEqual([]);
   expect(host.storage.size).toBe(2);
-  expect(host.records().filter((record: any) => record.kind === "unit")).toHaveLength(attempts);
+  const retained: ReturnType<typeof import("../skills/execute/ledger.mjs").verifyLedger> = host.records();
+  const units = retained.filter(record => record.kind === "unit");
+  expect(units).toHaveLength(attempts);
+  expect(thirdTaskClose).toBeDefined();
+  for (let number = 1; number <= taskCount; number++) {
+    const key = `invoke-human-1.l${number}.t1.a1`;
+    const facts = knowledge(number);
+    const firstUnit = units.find(unit => unit.loop === number && unit.body.attempt === 1)!;
+    expect(firstUnit.body.frame).toMatchObject({ workerKnowledge: { [key]: facts } });
+    for (const fact of [...facts.findings, facts.handoff])
+      expect(thirdTaskClose!.split(fact)).toHaveLength(number === taskCount ? 2 : 1);
+  }
+  const repairTask = host.launches.find(call => call.key === "invoke-human-1.l3.t1.a2")!.task;
+  const repair = JSON.parse(repairTask.split("TASK CONTINUATION (data):\n")[1]!.split("\n")[0]!);
+  expect(repair.handoff).toBe(knowledge(3).handoff);
+  expect(repair.board.posts).toContainEqual(expect.objectContaining({ id: 101, content: knowledge(3).handoff }));
+  // Exercise the CLI's fold with verified unit rows outside the live slot.
+  const { store, scope } = executeStore(host.root, host.current().invocation);
+  const { records } = store.readRecords(scope, JSON.parse(thirdTaskClose!).head);
+  const close = records.at(-1)!;
+  const continuation = executeRecord(executeField(close.body, "continuation"));
+  const refs = units.filter(unit => unit.loop < taskCount).map(unit => {
+    const row = records.find(row => row.kind === "ledger" &&
+      (executeField(row.body, "entries") as unknown[]).some(entry => canonicalDigest(entry) === canonicalDigest(unit)))!;
+    return { seq: row.seq, digest: row.digest };
+  });
+  const fold = (extra: typeof refs) => executeProjection([...records.slice(0, -1), { ...close, body: {
+    ...executeRecord(close.body), continuation: { ...continuation,
+      ledgerRefs: [...continuation.ledgerRefs as unknown[], ...extra] },
+  } }]).prompt.execution?.foldedContinuation;
+  expect(fold([])).toBeDefined();
+  expect(fold(refs)).toEqual(fold([]));
+  expect(() => fold([{ ...refs[0]!, digest: "f".repeat(64) }])).toThrow("Close continuation reference integrity mismatch");
   expect(host.launches.filter(call => /\.recover/.test(call.key))).toHaveLength(0);
   for (const number of repairLoops) for (const stage of ["task-reviewer", "task-synthesis"]) {
     const base = `invoke-human-1.l${number}.t1.a2`;

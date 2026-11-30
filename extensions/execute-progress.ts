@@ -3,7 +3,8 @@ import path from "node:path";
 import { EXECUTE_CURSOR_KEY, validateExecuteCursor, type ExecuteCursor } from "./execute-cursor.ts";
 import type { CheckpointIntent } from "./execute-checkpoint.ts";
 import { PitakoStore, StoreError, type VerifiedStoreRecord } from "./pitako-store.ts";
-import { executeProjection, ledgerPath, storedGateEvidence } from "../skills/execute/ledger.mjs";
+import { baselineHistory, closeInputHistory, closedWorkerHistory, closingArchiveSource, executeProjection, ledgerPath, storedGateEvidence,
+  taskReviewContextHistory, taskReviewWorkerHistory } from "../skills/execute/ledger.mjs";
 import { existsSync, readFileSync } from "node:fs";
 import { EXECUTE_CONTINUATION_INCOMPATIBLE, EXECUTE_STATE_VERSION, executionStatePath, readContinuation } from "./execute-state.ts";
 
@@ -35,6 +36,87 @@ export function boundExecuteTimeoutProjection(cwd: string, context: Parameters<t
   if (!value) return undefined;
   const packet = readExecuteTimeoutProjection(cwd, value);
   return packet ? { packet, digest: canonicalDigest(packet) } : undefined;
+}
+
+export function boundClosingArchiveSource(cwd: string, context: Parameters<typeof savedExecuteCursor>[0],
+  value: unknown = savedExecuteCursor(context)) {
+  if (value === undefined) return;
+  validateExecuteCursor(EXECUTE_CURSOR_KEY, value);
+  const { loop, action } = value;
+  if (value.invocation !== context.invocation || value.root !== cwd || value.halt || value.hostHalt ||
+      !loop || action.kind !== "launched" || action.role !== "reviewer" ||
+      !(action.key.endsWith(".compliance") ||
+        loop.phase === "closing" && action.runId && action.key.endsWith(".director-synthesis"))) return;
+  const { records, admission } = readExecuteAdmission(cwd, value);
+  if (admission.association.missionPath !== context.missionPath || admission.association.missionId !== context.missionId)
+    throw new StoreError("execute-continuation-integrity", "Closing archive source mission differs.");
+  const source = closingArchiveSource(records, loop.number);
+  if (source && canonicalDigest(source.input) !== canonicalDigest(action.input))
+    throw new StoreError("execute-continuation-integrity", "Closing archive source input differs.");
+  return source;
+}
+
+// Replay can enter task review from these saved actions without another host binding.
+function taskReviewGateInput({ action, halt, loop, review, inFlight }: ExecuteCursor) {
+  if (action.kind === "pending" && action.op === "gate" && loop?.attempt?.stage === "result" && !halt) {
+    const synthesis = action.opKey.replace(/\.gate$/, ".task-synthesis");
+    if (review?.slots.some(slot => slot.phase === "reviewer" && slot.key === synthesis && slot.runId))
+      return action.input;
+  }
+  if (action.kind !== "launched" || action.role !== "reviewer") return;
+  if (!halt && /\.task-(reviewer|synthesis)$/.test(action.key)) return action.input;
+  if (halt?.stage === "sealer-activity" && action.key.endsWith(".task-synthesis")) {
+    const seal = action.key.replace(/\.task-synthesis$/, ".seal");
+    if (inFlight.some(ref => ref.role === "checkpoint-sealer" && (ref.key === seal || ref.key.startsWith(`${seal}.r`))))
+      return action.input;
+  }
+}
+
+export function boundExecuteBaselineHistory(cwd: string, context: Parameters<typeof savedExecuteCursor>[0],
+  value: unknown = savedExecuteCursor(context)) {
+  if (value === undefined) return undefined;
+  validateExecuteCursor(EXECUTE_CURSOR_KEY, value);
+  const { loop, action } = value;
+  const reviewInput = taskReviewGateInput(value);
+  // Plain a1 gate replay reads the context in the gate replay receipt, so
+  // adding a committed delta cannot change the native resource's script digest.
+  const pendingGateReplay = action.kind === "pending" && !value.halt && (action.op === "gate" && (loop?.attempt?.number ?? 0) > 1 ||
+    action.op === "close" && loop?.attempt?.stage === "launched" && loop.outcome === null &&
+      value.budget.rejectedKeys.includes(canonicalDigest(action.opKey)));
+  if (value.invocation !== context.invocation || value.root !== cwd || loop?.phase !== "implementation" ||
+      !loop.attempt || loop.attempt.number < 2 && !reviewInput && !pendingGateReplay ||
+      action.kind === "terminal" || value.hostHalt) return undefined;
+  const { cursor, records, admission } = readExecuteAdmission(cwd, value);
+  if (admission.association.missionId !== context.missionId || admission.association.missionPath !== context.missionPath)
+    throw new StoreError("execute-continuation-integrity", "Retained baseline history mission differs.");
+  const store = new PitakoStore(cwd, undefined, { root: cwd, storeId: cursor.storeId });
+  const { records: tip } = store.readRecords(`exec:${cursor.invocation}.e${cursor.epoch}`, undefined, true);
+  if (tip[cursor.head.seq - 1]?.digest !== records.at(-1)?.digest)
+    throw new StoreError("execute-continuation-integrity", "Retained baseline history cursor prefix differs.");
+  const base = `invoke-${cursor.invocation}${cursor.epoch ? `.e${cursor.epoch}` : ""}.l${loop.number}.t${loop.cursor + 1}`;
+  const attempt = loop.attempt.number;
+  // A committed restoration baseline can be one attempt ahead of the saved
+  // cursor. The replay still independently verifies and admits that successor.
+  const keys = new Set([attempt, attempt + 1].map(number => `operation:${base}.a${number}.baseline`));
+  const sources = tip.filter(row => keys.has(row.opKey)).flatMap(row => baselineHistory(row) ?? []);
+  const closeKeys = new Set([attempt - 1, attempt].map(number => `${base}.a${number}`)
+    .filter(key => !tip.some(row => row.opKey === `operation:${key}.baseline`)).map(key => `${key}.close`));
+  const closeInputs = tip.filter(row => row.kind === "receipt" && closeKeys.has((row.body as { key: string }).key))
+    .flatMap(row => closeInputHistory(row, tip) ?? []);
+  // A standalone baseline owns its own continuation. Only a folded baseline
+  // can need the predecessor's closed decision.
+  const predecessor = !records.some(row => row.opKey === `operation:${base}.a${attempt}.baseline`) &&
+    records.find(row => row.kind === "receipt" && (row.body as { key: string }).key === `${base}.a${attempt - 1}.close`);
+  const closedWorker = predecessor && closedWorkerHistory(predecessor, records);
+  const reviewWorker = reviewInput ? taskReviewWorkerHistory(reviewInput, records) : undefined;
+  // The review context can commit just before a failed cursor save.
+  const reviewRow = (reviewInput || pendingGateReplay) &&
+    tip.find(row => row.opKey === `task-review-context:${base}.a${attempt}`);
+  const reviewContext = reviewRow ? taskReviewContextHistory(reviewRow) : undefined;
+  return sources.length || closeInputs.length || closedWorker || reviewWorker || reviewContext
+    ? { storeId: cursor.storeId, cursorHead: cursor.head, sources, ...(closedWorker ? { closedWorker } : {}),
+      ...(reviewWorker ? { reviewWorker } : {}), ...(reviewContext ? { reviewContext } : {}),
+      ...(closeInputs.length ? { closeInputs } : {}) } : undefined;
 }
 
 /** The first advance can commit before there is a cursor for its epoch. */
@@ -140,7 +222,7 @@ export function readExecuteProgress(cwd: string, value: unknown) {
   validateExecuteCursor(EXECUTE_CURSOR_KEY, value);
   const cursor = value;
   const store = new PitakoStore(cwd, undefined, { root: cursor.root, storeId: cursor.storeId });
-  const { records } = store.read(`exec:${cursor.invocation}.e${cursor.epoch}`, cursor.head);
+  const { records } = store.readRecords(`exec:${cursor.invocation}.e${cursor.epoch}`, cursor.head);
   return { cursor, records };
 }
 

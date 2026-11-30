@@ -1,9 +1,14 @@
 import { expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { executeControllerFixture, copy, type ControllerHost, type Result } from "./fixtures/execute-workflow.ts";
+import { executeControllerFixture, executeField, copy, nativeRunId, type ControllerHost, type Result } from "./fixtures/execute-workflow.ts";
 import { RunFanoutLimitError } from "../node_modules/pi-subagents/src/runs/shared/run-fanout-budget.js";
 import { canonicalDigest } from "../extensions/canonical.mjs";
+import { PitakoStore } from "../extensions/pitako-store.ts";
+import { W_MAX } from "../skills/execute/budget.ts";
+import { executeScope } from "../skills/execute/ledger.mjs";
+import { readWorkerOriginal } from "../skills/execute/loop.ts";
 
 const { fixture } = executeControllerFixture();
 const receipt = (key: string) => {
@@ -91,3 +96,77 @@ test("a pause result received before budget exhaustion continues from its seal o
   expect(host.calls.find(call => call.key === "invoke-human-1.l1.t1.a2")!.task).toContain(previous.ref.path);
   expect(host.records().filter((record: any) => record.kind === "unit").map((record: any) => record.body.result.status)).toEqual(["continue", "complete"]);
 });
+
+test.each([
+  { status: "complete", over: 0, operation: "gate" },
+  { status: "complete", over: 1, operation: "gate" },
+  { status: "continue", over: 1, operation: "close" },
+])("worker original at W_MAX + $over ($status) is checked before the real $operation can run a gate",
+  async ({ status, over, operation }) => {
+    const host = fixture(undefined, { realCheckout: true });
+    host.setLimit(1);
+    const { root } = host;
+    const store = new PitakoStore(root), scope = executeScope("human-1");
+    const gateRan = path.join(root, ".pi/gate-ran");
+    const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+    let before: ReturnType<PitakoStore["readRecords"]> | undefined;
+    let original: ReturnType<typeof readWorkerOriginal> | undefined;
+    let report: Record<string, unknown> | undefined;
+    host.setRespond((request, normal) => {
+      if (request.agent === "pitako.execution-director") {
+        const plan = host.plan();
+        const change = plan.changes[0];
+        if (!change || !("task" in change)) throw new Error("Expected a new backlog task");
+        change.task.gates[0]!.command = "printf ran > .pi/gate-ran";
+        return host.result(request, plan);
+      }
+      const response = normal();
+      if (request.key !== worker) return response;
+      const value = Object.assign(response.structuredOutput, {
+        status, work: "", remaining: status === "continue" ? ["Finish the task"] : [],
+      });
+      const runId = response.runId!;
+      const reference = { key: worker, runId,
+        path: path.join(root, ".pi/native-originals", runId, `${worker}.json`), sha256: "0".repeat(64) };
+      const usage = response.results![0]!.usage;
+      const available = W_MAX + over - bytes({ value, reference, usage });
+      value.work = "é".repeat(Math.floor(available / 2)) + "x".repeat(available % 2);
+      report = copy(value);
+      return response;
+    });
+    host.setLaunchRespond((request, normal) => {
+      if (request.key !== `${worker}.${operation}`) return normal();
+      before = store.readRecords(scope);
+      const workerBinding = { key: worker, runId: nativeRunId(worker) };
+      const intent = checkpointIntent(host, worker);
+      original = readWorkerOriginal({ root, checkpoint: intent, worker: workerBinding });
+      expect(bytes(original)).toBe(W_MAX + over);
+      expect(bytes({ value: original.value, reference: original.reference })).toBeLessThan(W_MAX);
+      const child = spawnSync("node", [path.resolve("skills/execute/loop-io.mjs")], {
+        cwd: root, input: request.task, encoding: "utf8", timeout: 4000,
+      });
+      if (child.error) throw child.error;
+      return { ok: child.status === 0, key: request.key, agent: request.agent, runId: nativeRunId(request.key),
+        output: child.stdout, results: [{ exitCode: child.status ?? -1 }] };
+    });
+
+    const output = await host.executeNative();
+    expect(original?.value).toEqual(report);
+    if (!original || !before) throw new Error("Worker original did not reach admission");
+    expect(JSON.parse(readFileSync(original.reference.path, "utf8"))).toEqual(report);
+    if (!over) {
+      expect(output.status, output.reason).toBe("partial");
+      expect(readFileSync(gateRan, "utf8")).toBe("ran");
+      const gate = store.readRecords(scope).records.find(record => record.opKey === `worker-gate:${worker}.gate`);
+      expect(executeField(gate?.body, "workerOriginal")).toEqual(original);
+    } else {
+      expect(output).toMatchObject({ status: "blocked", code: "execute-continuation-budget:worker" });
+      expect(output.reason).toContain(`Worker original uses ${W_MAX + 1} UTF-8 bytes`);
+      expect(existsSync(gateRan)).toBe(false);
+      const launched = host.launches.length;
+      const replay = await host.executeNative();
+      expect(replay).toMatchObject({ status: "blocked", code: output.code, reason: output.reason });
+      expect(host.launches).toHaveLength(launched);
+      expect(store.readRecords(scope)).toEqual(before);
+    }
+  });

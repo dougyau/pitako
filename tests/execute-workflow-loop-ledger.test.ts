@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { executeControllerFixture, cutAt, source } from "./fixtures/execute-workflow.ts";
 import { executeStore } from "../skills/execute/ledger.mjs";
 import { EXECUTE_STATE_VERSION } from "../extensions/execute-state.ts";
+import { digest } from "../extensions/spec-plans.ts";
+import { apply } from "../skills/execute/loop.ts";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
 
 const { fixture } = executeControllerFixture();
@@ -113,8 +115,20 @@ describe("fused loop ledger publication", () => {
 
   test.each(["rejected-plan", "invalid-worker", "stalled-continuation", "before-selection-no-preview", "after-selection-no-preview"])(
     "task-loop gaps archive %s with only admitted seals before exhausting the last slot", async path => {
-      const host = fixture(); host.setLimit(1);
+      const spec = "COMPLETE IMMUTABLE SPECS";
+      const host = fixture(spec); host.setLimit(1);
       const noPreview = path.endsWith("-no-preview");
+      if (path === "stalled-continuation") {
+        // Begin with actual retained progress so the stall settles below A_max.
+        const director = host.plan();
+        const previous = { root: host.root, specId: "spec", invocation: "previous", loop: 1,
+          authority: { specDigest: digest(spec), amendmentDigests: [] } };
+        const seeded = apply({ ...previous, key: "previous-selection", expectedDigest: null, director });
+        apply({ ...previous, key: "previous-settlement", expectedDigest: seeded.digest, settle: true,
+          director: { select: null, changes: [], reason: "Record non-improving progress" },
+          progress: { taskId: seeded.selected!.id, remaining: "Pending defect", progress: { nonImproving: 1,
+            last5: [{ value: null, best: 1, fingerprint: host.observedCandidate().fingerprint, gatesPassed: 1, gatesTotal: 1 }] } } });
+      }
       if (noPreview) {
         if (path === "before-selection-no-preview") host.setSaveObserver(value => {
           if (value.action?.role === "execution-director" && value.action.runId)
@@ -139,7 +153,7 @@ describe("fused loop ledger publication", () => {
       const output = await host.execute();
       expect(output.status, output.reason).toBe("partial");
       expect(host.current().loop.outcome, output.reason).toBe("gaps");
-      const pauses = path === "stalled-continuation" ? 4 : noPreview ? 1 : 0;
+      const pauses = path === "stalled-continuation" ? 2 : noPreview ? 1 : 0;
       if (noPreview) expect(host.launches.filter(call => call.agent === "pitako.execution-director")).toHaveLength(directorCount);
       expect(host.records().map((record: any) => record.kind)).toEqual(["spec", ...Array(pauses).fill("unit"), "loop"]);
       if (path === "stalled-continuation") expect(host.records().filter((record: any) => record.kind === "unit").every((record: any) => record.body.result.status === "continue")).toBe(true);

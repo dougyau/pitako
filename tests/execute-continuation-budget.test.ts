@@ -1,19 +1,21 @@
 import { expect, test } from "bun:test";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
+import { openBoard, viewBudget } from "../extensions/board/store.ts";
 import { canonicalDigest } from "../extensions/canonical.mjs";
-import { EXECUTE_STATE_VERSION, executeContinuationScript, executionStatePath } from "../extensions/execute-state.ts";
+import { EXECUTE_STATE_VERSION, executionStatePath } from "../extensions/execute-state.ts";
 import { readExecuteIntentContext } from "../extensions/execute-intent.ts";
 import { PitakoStore, StoreError } from "../extensions/pitako-store.ts";
 import { executionResource } from "../extensions/plan-execute.ts";
 import { SPEC_SECTIONS } from "../extensions/spec-plans.ts";
-import { executeProjection, executeStore, isLedgerIntegrityError, storedGateEvidence, withExecuteStore } from "../skills/execute/ledger.mjs";
-import type { GateResult } from "../skills/execute/loop.ts";
-import { closeContinuation, recordBaselineInput, resolveStoredGroupedInput, runOperation, transportOutput } from "../skills/execute/loop-io.mjs";
+import { closeInputHistory, commitExecute, committedIntent, executeProjection, executeStore, isLedgerIntegrityError, storedGateEvidence, withExecuteStore } from "../skills/execute/ledger.mjs";
+import { A_max, EXECUTE_TRANSPORT_MAX } from "../skills/execute/budget.ts";
+import { boardView, postWorkerKnowledge, readWorkerOriginal, type GateResult } from "../skills/execute/loop.ts";
+import { closeContinuation, recordBaselineInput, resolveStoredGroupedInput, runOperation, taskDeltaIntents, transportOutput } from "../skills/execute/loop-io.mjs";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
 import { createJiti } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/jiti-loader.js";
 import { runWorkflowScript } from "../node_modules/pi-subagents/src/workflows/scripted-workflow.js";
-import { executeControllerFixture, executeField, executeRecord } from "./fixtures/execute-workflow.ts";
+import { continuationCodec, executeControllerFixture, executeField, executeRecord } from "./fixtures/execute-workflow.ts";
 
 const { fixture } = executeControllerFixture();
 const a1 = "invoke-human-1.l1.t1.a1";
@@ -21,20 +23,9 @@ const a2 = "invoke-human-1.l1.t1.a2";
 const a3 = "invoke-human-1.l1.t1.a3";
 const acceptanceGate = "invoke-human-1.l2.acceptance.gate";
 const incompatible = "execute-continuation-incompatible";
-const workflow = readFileSync(new URL("../skills/execute/workflow.js", import.meta.url), "utf8");
-const canonical = readFileSync(new URL("../skills/workflow-canonical.js", import.meta.url), "utf8");
-function continuationCodec(script: string) {
-  return new Function(`${canonical}
-${script}
-const config = { stateVersion: ${EXECUTE_STATE_VERSION} };
-const clone = value => JSON.parse(JSON.stringify(value));
-const text = value => typeof value === "string" && value.trim().length > 0;
-${workflow.slice(workflow.indexOf("function same("), workflow.indexOf("// Pure policy:"))}
-return { encodeContinuation, decodeLoopIOOutput, StoreError };`)();
-}
-const { encodeContinuation, decodeLoopIOOutput } = continuationCodec(executeContinuationScript());
+const { encodeContinuation, decodeLoopIOOutput } = continuationCodec();
 
-const closeRequests = Array.from({ length: 20 }, (_, i) => ({
+const closeRequests = Array.from({ length: 70 }, (_, i) => ({
   v: 1, invocation: "human-1", requestId: "\\".repeat(240) + i,
   taskId: `unselected-${i}`, kind: "cancel", origin: "main", at: 1,
 }));
@@ -43,11 +34,14 @@ const humanPosts = Array.from({ length: 6 }, (_, i) => ({
   id: i + 1, type: "HUMAN", content: (`Accepted ruling ${i}. `).padEnd(850, "h") + `view-${i}-sentinel`,
 }));
 
-function repairFixture(pagedClose = false, failingTails?: number) {
+function repairFixture({ pagedClose = false, failingTails, publishKnowledge = false }:
+  { pagedClose?: boolean; failingTails?: number; publishKnowledge?: boolean } = {}) {
+  const posts = [...humanPosts];
   // An incident-size view, eight gates and two worker originals occupy separate wire fields.
   const host = fixture(undefined, {
-    humanPosts,
-    gateTail: failingTails === undefined ? undefined : (key, id) => {
+    humanPosts: posts,
+    gateTail: (key, id) => {
+      if (failingTails === undefined) return publishKnowledge ? "Gate diagnostic" : undefined;
       if (key === acceptanceGate && id === "excepted") return finalTail;
       if (key !== `${a2}.gate` && key !== `${a3}.gate`) return;
       const index = Number(id.slice("gate-".length));
@@ -63,7 +57,19 @@ function repairFixture(pagedClose = false, failingTails?: number) {
     if (key === `${a3}.gate`) return index >= (failingTails ?? 0);
     return !(failingTails !== undefined && key === `${a1}.gate` && index === 7);
   });
-  host.setRespond((request, normal) => {
+  host.setRespond(async (request, normal) => {
+    if (publishKnowledge && [`${a1}.gate`, `${a2}.gate`].includes(request.key)) {
+      const { operation, ...wire } = JSON.parse(request.task);
+      const input = wire.refs ? resolveStoredGroupedInput(operation, wire) : wire;
+      const board = await openBoard(path.join(host.root, "board.sqlite"));
+      try {
+        const topic = board.ensureOwnedTopic(host.root, "spec", { title: "Repair Board" });
+        postWorkerKnowledge(board, host.root, topic.id, input, readWorkerOriginal(input).value.knowledge);
+        const published = boardView(board, host.root, topic.id, { taskId: input.task.id,
+          maxBytes: viewBudget(Buffer.byteLength(JSON.stringify(humanPosts))) }).posts;
+        posts.splice(0, posts.length, ...humanPosts, ...published.map(post => ({ ...post, id: post.id + humanPosts.length })));
+      } finally { board.close(); }
+    }
     const result = normal();
     if (pagedClose && request.agent === "pitako.request-observer") {
       const { cursor } = JSON.parse(request.task);
@@ -89,7 +95,11 @@ function repairFixture(pagedClose = false, failingTails?: number) {
     if (request.agent === "pitako.worker" && request.key !== a3) {
       const number = Number(request.key.at(-1));
       result.structuredOutput.work = `a${number}-work-sentinel`;
-      result.structuredOutput.knowledge = {
+      result.structuredOutput.knowledge = publishKnowledge && request.key === a1 ? {
+        findings: Array.from({ length: 8 }, (_, i) =>
+          (i === 7 ? "" : String(i).repeat(1410)) + `a1-finding-${i}-sentinel`),
+        handoff: "k".repeat(1840) + "a1-handoff-sentinel",
+      } : {
         findings: Array.from({ length: 8 }, (_, i) =>
           `a${number}-finding-${i}-sentinel`.padEnd(number === 1 ? 1450 : 1030, String(i))),
         handoff: `a${number}-handoff`.padEnd(1900, "k"),
@@ -114,8 +124,251 @@ const escapeHeavyTail = (key: string, id: string) => `${key}/${id}: `.padEnd(204
 const reviewTail = "Focused gate diagnostics: ".padEnd(144, "r") + "review-tail-end";
 const finalTail = escapeHeavyTail(acceptanceGate, "excepted");
 
+test("baseline transport binds a complete slot intent prefix without carrying one body or reference per attempt", async () => {
+  const host = fixture();
+  host.setSaveObserver(cursor => {
+    if (cursor.action?.role === "worker" && cursor.action?.runId === null)
+      throw new Error("Cut after the first committed intent");
+  });
+  const halted = await host.execute();
+  expect(halted.reason).toContain("Essential persistence failed");
+  const invocation = host.current().invocation;
+  const { store, scope } = executeStore(host.root, invocation);
+  const first = store.readRecords(scope).records.find(row => row.opKey === `intent:${a1}`)!;
+  const body = first.body as Parameters<typeof committedIntent>[0];
+  const candidate = body.baseline!;
+  const attempt = (number: number) => ({ ...body, attempt: number, key: a1.replace(/1$/, String(number)) });
+  const request = (number: number, through: { seq: number; digest: string } | null) => ({
+    intent: attempt(number), continuation: { version: EXECUTE_STATE_VERSION,
+      attempt: { number, key: attempt(number).key }, taskFrame: { taskId: body.taskId, intents: { through } } },
+  });
+  const baseline = (number: number, through: { seq: number; digest: string }) => {
+    const input = request(number, through);
+    recordBaselineInput(input);
+    const intent = committedIntent(input.intent, candidate);
+    const { P, head, identity } = store.read(scope, { seq: intent.seq, hash: intent.digest });
+    return { intent, raw: transportOutput("baseline", { P, head, storeId: identity.storeId, candidate, intent }) };
+  };
+  const firstRef = { seq: first.seq, digest: first.digest };
+  const one = baseline(2, firstRef);
+  const through = one.intent;
+  const many = baseline(3, through);
+  expect(JSON.parse(many.raw).P.prompt.execution.continuation.taskFrame.intents).toEqual({ through });
+  // Only ordinary position/sequence widths can grow, not the retained set.
+  expect(Buffer.byteLength(many.raw)).toBeLessThanOrEqual(Buffer.byteLength(one.raw) + 32);
+  expect(taskDeltaIntents({ root: host.root, invocation, key: attempt(3).key, intents: { through: many.intent } }))
+    .toEqual(Array.from({ length: 3 }, (_, i) => attempt(i + 1)));
+  const before = store.readRecords(scope).head;
+  for (const invalid of [firstRef, { ...many.intent, digest: "f".repeat(64) }, { ...many.intent, seq: before!.seq + 10 }, null]) {
+    expect(() => recordBaselineInput(request(4, invalid)))
+      .toThrow(expect.objectContaining({ code: "execute-continuation-integrity" }));
+    expect(store.readRecords(scope).head).toEqual(before);
+  }
+});
+
+test("baseline request snapshots stay compact and recovery resolves the exact committed pages", async () => {
+  const host = fixture();
+  host.setSaveObserver(cursor => {
+    if (cursor.action?.role === "worker" && cursor.action?.runId === null)
+      throw new Error("Cut after the first committed intent");
+  });
+  expect((await host.execute()).reason).toContain("Essential persistence failed");
+  const { root } = host, { invocation } = host.current();
+  const { store, scope } = executeStore(root, invocation);
+  const first = store.readRecords(scope).records.find(row => row.opKey === `intent:${a1}`)!;
+  const source = first.body as Parameters<typeof committedIntent>[0];
+  const { association, amendments, admissionBinding } = host.admitted() as {
+    association: { missionId: string; missionPath: string; sourceRefs: unknown[] }; amendments: unknown[]; admissionBinding: string;
+  };
+  const requests = Array.from({ length: 102 }, (_, i) => ({
+    v: 1, invocation, requestId: `observed-request-${i}`, taskId: `excluded-${i}`,
+    kind: i % 2 ? "cancel" : "delete", origin: "main", at: i,
+  }));
+  const page = (requests: unknown[], next: number | null = null) => ({ version: 1, ok: true, invocation, requests, next });
+  const observe = (cursor: number, result: ReturnType<typeof page>, observation?: object) => {
+    const digest = canonicalDigest(result);
+    const key = observation ? `${a2}.requests-20` : null;
+    commitExecute(root, invocation, key ? `requests:${key}:${cursor}` : `requests:${cursor}:${digest}`,
+      observation ? canonicalDigest({ invocation, cursor, observation }) : digest,
+      "observation", { operation: "requests", result, ...(observation ? { observation } : {}) });
+  };
+  const input = (key: string, requests: object) => ({
+    intent: { ...source, key, attempt: Number(key.at(-1)) },
+    continuation: { version: EXECUTE_STATE_VERSION, attempt: { key }, view: { posts: [] }, requests },
+  });
+  const baseline = (key: string, snapshot: ReturnType<typeof page>) => {
+    const summary = { count: snapshot.requests.length, cursor: 0, next: snapshot.next, digest: canonicalDigest(snapshot) };
+    const request = input(key, summary);
+    recordBaselineInput(request);
+    const intent = committedIntent(request.intent, source.baseline!);
+    const { P, head, identity, records } = store.read(scope, { seq: intent.seq, hash: intent.digest });
+    const operation = records.find(row => row.opKey === `operation:${key}.baseline`)!;
+    const wire = transportOutput("baseline", { P, head, storeId: identity.storeId, candidate: source.baseline, intent });
+    const packet = JSON.parse(wire).P.prompt.execution.continuation;
+    expect(JSON.stringify(packet)).not.toContain("observed-request-");
+    const packed = packet.requests;
+    expect(packed).toEqual(summary);
+    const replay = () => resolveStoredGroupedInput("close", { root, invocation, key: `${key}.recover`, scope,
+      storeId: identity.storeId, expectedHead: head,
+      refs: { input: { seq: operation.seq, digest: operation.digest }, intent,
+        worker: { key, runId: `native-${key}` }, gateFloorMs: 0,
+        request: { associationDigest: canonicalDigest(association), admissionBinding, missionId: association.missionId,
+          missionPath: association.missionPath, sourceRefs: association.sourceRefs, amendments, specId: "spec" } },
+    });
+    return { operation, packed, replay };
+  };
+  observe(0, page(requests.slice(0, 1)));
+  const one = baseline(a2, page(requests.slice(0, 1)));
+  observe(0, page(requests.slice(0, 60), 60), { key: `${a2}.requests-20`, number: 20,
+    input: { seq: one.operation.seq, digest: one.operation.digest } });
+  const snapshot = page(requests.slice(0, 100));
+  observe(60, page(requests.slice(60, 100)));
+  const many = baseline(a3, snapshot);
+  // The fixed digest and position fields grow only by the width of the counters.
+  expect(JSON.stringify(many.packed).length - JSON.stringify(one.packed).length).toBeLessThanOrEqual(2);
+  observe(0, page(requests.slice(0, 101)));
+  observe(101, page(requests.slice(101)), { key: `${a2}.requests-20`, number: 20,
+    input: { seq: one.operation.seq, digest: "f".repeat(64) } });
+  const before = store.readRecords(scope).head;
+  expect(one.replay()).toMatchObject({ recovery: { predecessor: { steps: [
+    { operation: "apply" }, { operation: "requests", result: page(requests.slice(0, 1)) },
+  ] } } });
+  expect(many.replay()).toMatchObject({ recovery: { predecessor: { steps: [
+    { operation: "apply" }, { operation: "requests", result: snapshot },
+  ] } } });
+  for (const invalid of [{ ...many.packed, digest: "f".repeat(64) },
+    { ...many.packed, count: requests.length, digest: canonicalDigest(page(requests)) }]) {
+    expect(() => recordBaselineInput(input(a3.replace(/3$/, "4"), invalid)))
+      .toThrow(expect.objectContaining({ code: "execute-continuation-integrity" }));
+    expect(store.readRecords(scope).head).toEqual(before);
+  }
+});
+
+test("look-ahead rejects a transportable repair baseline before its intent, worker or gate", async () => {
+  const host = repairFixture();
+  let before: ReturnType<PitakoStore["readRecords"]> | undefined;
+  host.setLaunchRespond(async (request, normal) => {
+    if (request.key !== `${a2}.baseline`) return normal();
+    const input = JSON.parse(request.task);
+    const { store, scope } = executeStore(host.root, host.current().invocation);
+    before = store.readRecords(scope);
+    // The raw launch would still fit by itself. It lacks room for the new
+    // worker and its gate/close outputs.
+    input.continuation.taskState.last.remaining = Array(4).fill("é".repeat(360));
+    input.continuation.taskState.last.gateFailures = "é".repeat(4096);
+    const pending = input.continuation.intentions[0].input.record.body;
+    pending.result.digest = canonicalDigest(input.continuation.taskState.last);
+    try {
+      const receipt = await runOperation("baseline", input);
+      return { ok: true, output: transportOutput("baseline", receipt) };
+    } catch (error) {
+      if (!(error instanceof StoreError)) throw error;
+      return { ok: false, output: JSON.stringify({ error: "loop-io", reason: error.message, code: error.code }),
+        results: [{ exitCode: 1 }] };
+    }
+  });
+  const halt = await host.execute();
+  expect(halt).toMatchObject({ status: "blocked", code: "execute-continuation-budget:baseline" });
+  expect(halt.reason).toContain("reserved output");
+  const { store, scope } = executeStore(host.root, host.current().invocation);
+  expect(before).toBeDefined();
+  expect(store.readRecords(scope)).toEqual(before!);
+  expect(host.launches.some(call => call.key === a2 || call.key.startsWith(`${a2}.gate`))).toBe(false);
+  const launches = host.launches.length;
+  expect(await host.execute()).toMatchObject({ code: halt.code, reason: halt.reason });
+  expect(host.launches).toHaveLength(launches);
+  expect(store.readRecords(scope)).toEqual(before!);
+});
+
+test("grouped look-ahead measures the prospective folded launch, not the bare intent", async () => {
+  const host = repairFixture({ failingTails: 2 });
+  host.setLaunchRespond(async (request, normal) => {
+    if (request.key === `${a2}.close`) {
+      const input = JSON.parse(request.task);
+      // Task state and results now come from the committed close input, but
+      // recovery provenance still travels inline. It must be sized before a3.
+      input.continuation.recoveries = [{ subject: a1, phase: "checkpoint", stage: "observed",
+        disposition: "recovered", provenance: ["é".repeat(12_000)] }];
+      request.task = JSON.stringify(input);
+    }
+    return normal();
+  });
+  const halt = await host.execute();
+  expect(halt).toMatchObject({ status: "blocked", code: "execute-continuation-budget:baseline" });
+  expect(halt.reason).toContain("reserved output");
+  const { store, scope } = executeStore(host.root, host.current().invocation);
+  const history = store.readRecords(scope);
+  expect(history.records.some(row => row.opKey === `intent:${a2}`)).toBe(true);
+  expect(history.records.some(row => row.opKey === `intent:${a3}` ||
+    row.kind === "receipt" && executeField(row.body, "key") === `${a2}.close`)).toBe(false);
+  expect(host.launches.some(call => call.key === a3 || call.key.startsWith(`${a3}.gate`))).toBe(false);
+});
+
+test("the next grouped intent beyond the slot maximum halts without launching its worker", async () => {
+  const host = fixture();
+  // Passing gates give the first attempt progress, so a3 remains useful and
+  // the root really would select a4 instead of ending at the stall threshold.
+  host.setTaskGatePass(() => true);
+  host.setRespond((request, normal) => request.agent === "pitako.worker"
+    ? host.result(request, { status: "continue", work: `Change for ${request.key}`,
+      remaining: [`Repair for ${request.key}`], knowledge: { findings: [], handoff: "" } })
+    : normal());
+  const outcome = await host.execute();
+  const nextKey = a1.replace(/1$/, String(A_max + 1));
+  expect(outcome).toMatchObject({ status: "blocked", code: "execute-continuation-budget:baseline" });
+  expect(outcome.reason).toContain(`Attempt ${A_max + 1} exceeds the slot maximum`);
+  expect(host.launches.filter(call => call.agent === "pitako.worker").map(call => call.key)).toEqual([a1, a2, a3]);
+  expect(host.launches.some(call => call.key.startsWith(`${nextKey}.gate`))).toBe(false);
+  const { store, scope } = executeStore(host.root, host.current().invocation);
+  const before = store.readRecords(scope);
+  expect(before.records.some(row => row.kind === "receipt" && executeField(row.body, "key") === `${a3}.close`)).toBe(true);
+  expect(before.records.some(row => row.opKey === `intent:${nextKey}` ||
+    row.opKey === `operation:${nextKey}.baseline`)).toBe(false);
+  const launches = host.launches.length;
+  expect(await host.execute()).toMatchObject({ code: outcome.code, reason: outcome.reason });
+  expect(host.launches).toHaveLength(launches);
+  expect(store.readRecords(scope)).toEqual(before);
+});
+
+test("the append backstop covers task-review recovery without invalidating an older committed row", async () => {
+  const host = fixture();
+  host.setLaunchRespond(async (request, normal) => {
+    const result = await normal();
+    if (request.key === `${a1}.gate`) host.setFailSave(() => true);
+    return result;
+  });
+  expect((await host.execute()).reason).toContain("Essential persistence failed");
+  const { root } = host, { invocation } = host.current();
+  const { store, scope } = executeStore(root, invocation);
+  const before = store.readRecords(scope);
+  const operation = before.records.find(row => row.opKey === `operation:${a1}.gate`)!;
+  const gate = { seq: operation.seq, digest: operation.digest };
+  const gateRow = before.records.find(row => row.opKey === `worker-gate:${a1}.gate`)!;
+  const oldProjection = store.read(scope, { seq: gateRow.seq, hash: gateRow.digest }).P;
+  // Size a legacy row so P fits the fold on read, but not with the operation reserve.
+  const recovery = { gate, delta: { status: "complete", diagnostic: "" } };
+  const proof = (body: typeof recovery) => executeProjection([
+    ...before.records, { ...before.records.at(-1)!, seq: before.head!.seq + 1, kind: "task-review-recovery", body },
+  ]);
+  recovery.delta.diagnostic = "a".repeat(EXECUTE_TRANSPORT_MAX - 50 - Buffer.byteLength(JSON.stringify(proof(recovery))));
+  expect(Buffer.byteLength(JSON.stringify(proof(recovery)))).toBe(EXECUTE_TRANSPORT_MAX - 50);
+  const key = "task-review-recovery:budget-fixture", digest = canonicalDigest(recovery);
+  expect(() => commitExecute(root, invocation, key, digest, "task-review-recovery", recovery))
+    .toThrow(expect.objectContaining({ code: "execute-continuation-budget:task-review-recovery" }));
+  expect(store.readRecords(scope, undefined, true)).toEqual(before);
+  expect(store.read(scope, { seq: gateRow.seq, hash: gateRow.digest }).P).toEqual(oldProjection);
+
+  const legacy = new PitakoStore(root, executeProjection);
+  const saved = legacy.commit(scope, before.head, key, digest, () => ({ kind: "task-review-recovery", body: recovery }));
+  expect(saved.outcome).toBe("appended");
+  expect(store.read(scope).P).toEqual(proof(recovery));
+  expect(commitExecute(root, invocation, key, digest, "task-review-recovery", recovery)).toMatchObject({
+    outcome: "replay", head: saved.outcome === "appended" ? saved.head : undefined,
+  });
+});
+
 test.each([0, 2, 3, 4, 8])("a3 gate transports a captured a2 pause with %i escape-heavy failing tails", async k => {
-  const host = repairFixture(false, k);
+  const host = repairFixture({ failingTails: k });
   const outputs = new Map<string, string>();
   host.setLaunchRespond(async (request, normal) => {
     const result = await normal();
@@ -140,9 +393,6 @@ test.each([0, 2, 3, 4, 8])("a3 gate transports a captured a2 pause with %i escap
   expect(cut.reason).toContain("Essential persistence failed");
   expect(host.launches.some(call => call.key === a3)).toBe(false);
   const a2Close = JSON.parse(outputs.get(`${a2}.close`)!);
-  const closed = decodeLoopIOOutput(a2Close).P.prompt.execution.foldedContinuation;
-  expect(closed.seal).toMatchObject({ kind: "pause", outcome: "sealed" });
-  expect(closed.checkpoint.key).toBe(a3);
   const { store, scope } = executeStore(host.root, host.current().invocation);
   const marker = (key: string) => executeField(store.readRecords(scope).records.find(row =>
     row.kind === "marker" && row.opKey === `worker-gate:${key}.gate`)!.body, "result", "gates") as GateResult[];
@@ -152,6 +402,16 @@ test.each([0, 2, 3, 4, 8])("a3 gate transports a captured a2 pause with %i escap
   // The fold reads the close's gate marker, not the standalone gate result.
   const { records } = store.readRecords(scope, a2Close.head);
   const closeRow = records.find(row => row.kind === "receipt" && executeField(row.body, "key") === `${a2}.close`)!;
+  const history = closeInputHistory(closeRow, records)!;
+  const closed = decodeLoopIOOutput(a2Close, [history]).P.prompt.execution.foldedContinuation;
+  expect(closed.seal).toMatchObject({ kind: "pause", outcome: "sealed" });
+  expect(closed.checkpoint.key).toBe(a3);
+  if (k === 8) {
+    expect({ taskState: closed.taskState, results: closed.results }).toEqual(history.facts);
+    expect(() => decodeLoopIOOutput(a2Close)).toThrow(expect.objectContaining({ code: "execute-continuation-integrity" }));
+    const changed = { ...history, facts: { ...history.facts, results: [] } };
+    expect(() => decodeLoopIOOutput(a2Close, [changed])).toThrow(expect.objectContaining({ code: "execute-continuation-integrity" }));
+  }
   const gateRef = executeField(closeRow.body, "continuation", "gate") as { seq: number; digest: string };
   const closeGate = records.find(row => row.kind === "marker" && row.seq === gateRef.seq && row.digest === gateRef.digest)!;
   expect(executeField(closeGate.body, "result", "receipt", "gates")).toEqual(a2Gates);
@@ -167,10 +427,17 @@ test.each([0, 2, 3, 4, 8])("a3 gate transports a captured a2 pause with %i escap
   const a3Gate = outputs.get(`${a3}.gate`)!;
   expect(a3Gate, outcome.reason).toBeDefined();
   expect(Buffer.byteLength(a3Gate)).toBeLessThanOrEqual(61_440);
-  for (const attempt of [1, 2])
+  expect(continuation.handoff).toBe("a2-handoff".padEnd(1900, "k"));
+  const unit = records.find(row => row.kind === "ledger" &&
+    (executeField(row.body, "entries") as any[]).some(entry => entry.kind === "unit"))!;
+  const a1Knowledge = (executeField(unit.body, "entries") as any[]).find(entry => entry.kind === "unit")
+    .body.frame.workerKnowledge[a1];
+  const a2Knowledge = executeField(closeGate.body, "workerOriginal", "value", "knowledge") as { findings: string[] };
+  for (const [attempt, knowledge] of [[1, a1Knowledge], [2, a2Knowledge]] as const)
     for (let i = 0; i < 8; i++) {
       const sentinel = `a${attempt}-finding-${i}-sentinel`;
-      expect(a3Gate.split(sentinel), sentinel).toHaveLength(2);
+      expect(knowledge.findings[i]).toContain(sentinel);
+      expect(a3Gate).not.toContain(sentinel);
     }
   for (let i = 0; i < humanPosts.length; i++) {
     const sentinel = `view-${i}-sentinel`;
@@ -184,6 +451,8 @@ test.each([0, 2, 3, 4, 8])("a3 gate transports a captured a2 pause with %i escap
   expect(marker(a2)).toEqual(a2Gates);
   if (k === 8) {
     foldedReceipt.gates = a2Gates;
+    wire.P.prompt.execution.foldedContinuation.worker = executeField(closeGate.body, "workerOriginal");
+    wire.P.prompt.execution.foldedContinuation.drained[0].frame.workerKnowledge = { [a1]: a1Knowledge };
     expect(() => transportOutput("gate", wire)).toThrow("loop-io admission projection exceeds 61440 bytes");
   }
   if (k === 0) {
@@ -204,16 +473,23 @@ test.each([0, 2, 3, 4, 8])("a3 gate transports a captured a2 pause with %i escap
 });
 
 test.each(["intact", "relaunch", "paged-close", "baseline-pointer", "baseline-pointer-without-same", "gate-target"] as const)("a2 review-repair transports the pending pause through baseline, gate and close (%s)", async seam => {
-  const host = repairFixture(seam === "paged-close");
+  const host = repairFixture({ pagedClose: seam === "paged-close", publishKnowledge: true });
   const tamperedBaseline = seam === "baseline-pointer" || seam === "baseline-pointer-without-same";
   const outputs = new Map<string, string>();
+  let a1View: unknown, a2View: unknown;
   let cut = false;
   host.setLaunchRespond(async (request, normal) => {
     const executions = host.gateExecutions();
     const result = await normal();
+    if (request.key === `${a1}.gate` && result.ok) {
+      const receipt = JSON.parse(result.output!);
+      a1View = receipt.view;
+      return { ...result, output: transportOutput("gate", receipt) };
+    }
     if ([`${a2}.gate`, `${a2}.baseline`, `${a2}.close`, `${a2}.gate.r1`].includes(request.key) && result.ok) {
       const operation = JSON.parse(request.task).operation;
       const receipt = JSON.parse(result.output!);
+      if (request.key === `${a2}.gate`) a2View = receipt.view;
       const packet = receipt.P.prompt.execution.continuation;
       if (operation === "baseline" && seam === "baseline-pointer")
         packet.intentions[0].input.record.body.result.same = ["lastConfirmed"];
@@ -247,7 +523,7 @@ test.each(["intact", "relaunch", "paged-close", "baseline-pointer", "baseline-po
     expect(host.current().action).toMatchObject({ kind: "pending", op: "gate", opKey: `${a2}.gate` });
     cut = false;
     outcome = await host.execute();
-    const uninterrupted = repairFixture();
+    const uninterrupted = repairFixture({ publishKnowledge: true });
     expect((await uninterrupted.execute()).status).toBe(outcome.status);
     const units = (h: typeof host) => JSON.parse(JSON.stringify(h.records()
       .filter((row: any) => row.kind === "unit").map((row: any) => row.body)).replaceAll(h.root, "<root>"));
@@ -275,46 +551,69 @@ test.each(["intact", "relaunch", "paged-close", "baseline-pointer", "baseline-po
     expect(store.readRecords(scope).head).toEqual(head);
   }
   expect(outcome.status, `${outcome.reason ?? ""}; transports: ${[...outputs.keys()].join(", ")}`).toBe("partial");
-  expect([...outputs.keys()]).toEqual([`${a2}.baseline`, `${a2}.gate`,
+  expect([...outputs.keys()], outcome.reason).toEqual([`${a2}.baseline`, `${a2}.gate`,
     ...(seam === "relaunch" ? [`${a2}.gate.r1`] : []), `${a2}.close`,
     ...(seam === "relaunch" ? [`${a2}.close.r1`] : [])]);
+  const a1Finding = expect.objectContaining({ type: "FINDING", content: "a1-finding-7-sentinel" });
+  expect(a2View).toMatchObject({ posts: expect.arrayContaining([a1Finding]) });
 
   for (const [key, wire] of outputs) {
     const operation = key.split(".")[4];
     expect(Buffer.byteLength(wire)).toBeLessThan(operation === "baseline" ? 61_440 - 7_669 : 61_440);
     const receipt = JSON.parse(wire);
     const execution = receipt.P.prompt.execution;
+    const decoded = decodeLoopIOOutput(receipt);
+    expect(wire.split("a1-finding-7-sentinel")).toHaveLength(2);
+    if (operation !== "close") expect(wire.split("a1-handoff-sentinel")).toHaveLength(2);
     if (operation === "close") {
       const folded = execution.foldedContinuation;
       const step = (operation: string) => receipt.projection.steps.find((step: any) => step.operation === operation).result;
       expect(folded).not.toHaveProperty("view");
       expect(folded.gate.receipt).not.toHaveProperty("view");
-      expect(folded.worker.value.knowledge.findings[0]).toContain("a2-finding-0-sentinel");
-      expect(wire.split("a1-finding-0-sentinel")).toHaveLength(2);
-      expect(wire.split("a2-finding-0-sentinel")).toHaveLength(2);
+      expect(folded.worker.knowledgeRef.original.key).toBe(a2);
+      expect(wire).not.toContain("a2-finding-0-sentinel");
       expect(wire.split("view-0-sentinel")).toHaveLength(2);
-      const restoredExecution = decodeLoopIOOutput(receipt).P.prompt.execution;
+      const restoredExecution = decoded.P.prompt.execution;
+      expect(decoded.projection.view).toEqual(a2View);
+      const restoredGate = decoded.projection.steps.find((step: any) => step.operation === "gate").result.receipt;
+      expect(restoredGate.gates).toEqual(folded.gate.receipt.gates.map((gate: any) => ({ ...gate, tail: "" })));
+      if (seam === "intact") {
+        const changed = JSON.parse(wire);
+        changed.P.prompt.execution.foldedContinuation.gate.receipt.gates[0].tail += "Changed target";
+        expect(() => decodeLoopIOOutput(changed)).toThrow(expect.objectContaining({ code: "execute-continuation-integrity" }));
+      }
+      const page = step("nextRequests");
+      expect(folded.requestWindow).toEqual({ same: ["projection", "steps", "nextRequests", "result"], digest: canonicalDigest(page) });
+      expect(restoredExecution.foldedContinuation).not.toHaveProperty("requestWindow");
       if (seam === "paged-close") {
-        const page = step("nextRequests");
         expect(page.next).toBeGreaterThan(0);
         expect(page.next).toBeLessThan(closeRequests.length);
         expect(page.requests).toEqual(closeRequests.slice(0, page.next));
         expect(page.observed).toEqual({ count: closeRequests.length, next: null, requested: false, taskId: "change1" });
         const { store, scope } = executeStore(host.root, host.current().invocation);
-        const retained = store.read(scope, receipt.head).P.prompt.execution!.foldedContinuation;
-        expect(retained).toMatchObject({ requests: { next: null, requests: closeRequests } });
+        const { P, records } = store.read(scope, receipt.head);
+        const committed = executeField(records.at(-1)!.body, "result") as typeof receipt.projection;
+        const exact = committed.steps.find((step: any) => step.operation === "nextRequests").result;
+        expect(exact.requests).toEqual(closeRequests);
+        expect(folded.requests).toEqual({ count: closeRequests.length, cursor: 0, next: null, digest: canonicalDigest(exact) });
+        expect(P.prompt.execution!.foldedContinuation).toMatchObject({ requests: folded.requests });
+      } else {
+        expect(folded.requests).toEqual({ count: page.requests.length, cursor: 0, next: page.next, digest: canonicalDigest(page) });
       }
-      for (const [field, fact, path] of [
-        ["checkpoint", restoredExecution.checkpoint, ["execution", "checkpoint"]],
-        ["requests", step("nextRequests"), ["projection", "steps", "nextRequests", "result"]],
-        ["seal", step("seal").receipt, ["projection", "steps", "seal", "result", "receipt"]],
+      expect(restoredExecution.foldedContinuation.requests).toEqual(folded.requests);
+      for (const [field, fact, encoded, path] of [
+        ["checkpoint", restoredExecution.checkpoint, execution.checkpoint, ["execution", "checkpoint"]],
+        ["seal", step("seal").receipt, step("seal").receipt, ["projection", "steps", "seal", "result", "receipt"]],
       ] as const) {
         expect(folded[field]).toEqual({ same: path, digest: canonicalDigest(fact) });
-        expect(wire.split(JSON.stringify(fact))).toHaveLength(2);
+        expect(wire.split(JSON.stringify(encoded))).toHaveLength(2);
         const restored = restoredExecution.foldedContinuation[field];
         expect(restored).toEqual(fact);
         expect(restored).not.toBe(fact);
       }
+      const { store, scope } = executeStore(host.root, host.current().invocation);
+      const intent = store.readRecords(scope, receipt.head).records[folded.intent.seq - 1];
+      expect(intent).toMatchObject({ kind: "intent", digest: folded.intent.digest, body: restoredExecution.checkpoint });
       expect(JSON.stringify(receipt)).toBe(wire);
       if (key.endsWith(".r1")) {
         expect(receipt).toEqual(JSON.parse(outputs.get(`${a2}.close`)!));
@@ -326,22 +625,39 @@ test.each(["intact", "relaunch", "paged-close", "baseline-pointer", "baseline-po
     }
     const packet = receipt.P.prompt.execution.continuation;
     const pending = packet.intentions[0].input.record.body;
-    const source = packet.taskFrame.intents[packet.attempt.pauseSource.checkpoint.same[2]];
-    expect(source.key).toBe(a2.replace(/2$/, "1"));
+    const { store, scope } = executeStore(host.root, host.current().invocation);
+    const { through } = packet.taskFrame.intents;
+    const source = store.readRecords(scope, { seq: through.seq, hash: through.digest }).records.at(-1)!;
+    expect(source.kind).toBe("intent");
+    expect(packet.attempt.pauseSource.key).toBe(a1);
+    expect(source.body).toMatchObject({ key: a1 });
+    expect(wire).not.toContain(JSON.stringify(source.body));
     expect(packet.attempt).not.toHaveProperty("checkpoint");
     const facts = [
       [pending.frame.intents, packet.taskFrame.intents],
       [pending.result, packet.taskState.last],
       [pending.checkpoint, packet.lastConfirmed],
-      [packet.attempt.pauseSource.checkpoint, source],
     ];
     for (const [pointer, fact] of facts) {
       expect(pointer).toEqual({ same: expect.any(Array), digest: canonicalDigest(fact) });
       expect(wire.split(JSON.stringify(fact))).toHaveLength(2);
     }
-    expect(wire.split("a1-finding-0-sentinel")).toHaveLength(2);
-    if (operation === "gate") expect(wire.split("a2-finding-0-sentinel")).toHaveLength(2);
-    const expanded = decodeLoopIOOutput(receipt).P.prompt.execution.continuation;
+    if (operation === "gate") {
+      expect(wire.split("a2-finding-0-sentinel")).toHaveLength(2);
+      expect(decoded.view).toEqual(a2View);
+    }
+    const expanded = decoded.P.prompt.execution.continuation;
+    expect(expanded.view).toEqual(a1View);
+    expect(expanded.view.posts).toEqual(expect.arrayContaining([
+      a1Finding,
+      expect.objectContaining({ type: "HANDOFF", content: expect.stringContaining("a1-handoff-sentinel") }),
+    ]));
+    if (operation === "baseline" && seam === "intact") {
+      const changed = JSON.parse(wire);
+      const post = changed.P.prompt.execution.continuation.view.posts.find((post: any) => post.type === "HANDOFF");
+      post.metadata.idempotencyKey = "execute:human-1:l1:a2:HANDOFF";
+      expect(() => decodeLoopIOOutput(changed)).toThrow(expect.objectContaining({ code: "execute-continuation-integrity" }));
+    }
     expect(JSON.stringify(receipt)).toBe(wire);
     const restored = expanded.intentions[0].input.record.body;
     expect(restored.frame.intents).toEqual(expanded.taskFrame.intents);
@@ -349,17 +665,22 @@ test.each(["intact", "relaunch", "paged-close", "baseline-pointer", "baseline-po
     expect(restored.result).not.toBe(expanded.taskState.last);
     expect(restored.checkpoint).toEqual(expanded.lastConfirmed);
     expect(restored.checkpoint).not.toBe(expanded.lastConfirmed);
-    expect(expanded.attempt.pauseSource.checkpoint).toEqual(source);
-    restored.frame.intents[source.key].progress.consumedLoops++;
-    expect(expanded.taskFrame.intents[source.key]).toEqual(source);
-    expect(expanded.attempt.pauseSource.checkpoint).toEqual(source);
+    expect(expanded.attempt.pauseSource.key).toBe(a1);
+    restored.frame.intents.through.seq++;
+    expect(expanded.taskFrame.intents.through).toEqual(through);
   }
   const legacy = decodeLoopIOOutput(JSON.parse(outputs.get(`${a2}.gate`)!));
   const { continuation, checkpoint } = legacy.P.prompt.execution;
+  // Recreate the older duplicated selected-task gates as well as the pending report.
+  legacy.P.control.selectedTask.gates = legacy.P.prompt.selectedTask.gates;
   continuation.attempt.checkpoint = checkpoint;
+  const { store, scope } = executeStore(host.root, host.current().invocation);
+  const a1Marker = store.readRecords(scope).records.find(row => row.opKey === `worker-gate:${a1}.gate`)!;
+  continuation.intentions[0].input.record.body.frame.workerKnowledge[a1] =
+    executeField(a1Marker.body, "workerOriginal", "value", "knowledge");
   expect(() => transportOutput("gate", legacy)).toThrow("loop-io admission projection exceeds 61440 bytes");
 
-  // The pending unit must retain its frozen bytes if the corresponding live targets have changed.
+  // The pending unit must retain its frozen references if the live targets have changed.
   continuation.taskFrame.intents = {};
   continuation.taskState.last.workDone = "A different result";
   continuation.lastConfirmed = null;
@@ -375,10 +696,8 @@ test("continuation copies reject pointer/target drift and require the same worke
     attempt: { key, launch: original.reference },
     taskFrame: { workerKnowledge: { [key]: structuredClone(original.value.knowledge) } },
   };
-  for (const worker of [
-    { ...original, reference: { key, runId: "different-run" } },
-    { ...original, value: { knowledge: { ...original.value.knowledge, handoff: "Different content" } } },
-  ]) expect(encodeContinuation(structuredClone(packet), worker)).toEqual({ ...packet, version: EXECUTE_STATE_VERSION });
+  const differentRun = { ...original, reference: { key, runId: "different-run" } };
+  expect(encodeContinuation(structuredClone(packet), differentRun)).toEqual({ ...packet, version: EXECUTE_STATE_VERSION });
 
   const receipt = { P: { prompt: { execution: {
     foldedContinuation: { ...encodeContinuation(structuredClone(packet), original), worker: original },
@@ -401,6 +720,39 @@ test("continuation copies reject pointer/target drift and require the same worke
     tamper(changed.P.prompt.execution.foldedContinuation);
     expect(() => decodeLoopIOOutput(changed)).toThrow("Execute continuation pointer integrity mismatch");
   }
+});
+
+test("normalized worker knowledge retains only findings and handoff that differ from W", () => {
+  const key = a2;
+  const finding = "same-worker-normalized-finding-sentinel";
+  const original = { reference: { key, runId: "same-run" }, value: {
+    knowledge: { findings: [false, finding], handoff: "original-worker-handoff" },
+  } };
+  const normalized = { findings: [finding], handoff: "normalized-worker-handoff" };
+  const packet = encodeContinuation({
+    attempt: { key, launch: original.reference },
+    taskFrame: { workerKnowledge: { [key]: normalized } },
+  }, original);
+  const post = { id: 1, type: "FINDING", content: finding,
+    metadata: { taskId: "change1", idempotencyKey: "execute:human-1:l1:a2:FINDING:0" } };
+  const receipt = { gates: [], view: { posts: [post] }, P: { preview: { view: { items: [post] } }, prompt: {
+    execution: { continuation: packet, worker: original, checkpoint: {
+      key, taskId: "change1", loop: 1, attempt: 2, association: { invocation: "human-1" },
+    } },
+  } } };
+  const raw = transportOutput("gate", receipt);
+  expect(raw.split(finding)).toHaveLength(2);
+  expect(raw.split(normalized.handoff)).toHaveLength(2);
+  const decoded = decodeLoopIOOutput(JSON.parse(raw));
+  expect(decoded.P.prompt.execution.continuation.taskFrame.workerKnowledge[key]).toEqual(normalized);
+  expect(decoded.view).toEqual(receipt.view);
+  expect(decoded.P.preview).toEqual(receipt.P.preview);
+  const changed = JSON.parse(raw);
+  changed.P.prompt.execution.worker.value.knowledge.findings[1] += " changed";
+  expect(() => decodeLoopIOOutput(changed)).toThrow("Execute continuation pointer integrity mismatch");
+  const changedSource = JSON.parse(raw);
+  changedSource.view.posts[0].metadata.idempotencyKey = "execute:human-1:l1:a1:FINDING:0";
+  expect(() => decodeLoopIOOutput(changedSource)).toThrow("Execute continuation pointer integrity mismatch");
 });
 
 test("retained v10 is blocked by the registered execute resource before any host or child call", async () => {
@@ -526,11 +878,18 @@ test("a committed legacy baseline is rejected while active and ignored when a ne
   const names = durableStoreFiles(store.file);
   expectIncompatible(() => store.read(scope, oldBaseline.head));
   expectIncompatible(() => readExecuteIntentContext(root, { ...cursor, head: oldBaseline.head }));
-  // A direct gate (the restoring-worker path) cannot execute commands or
-  // publish results before validating the continuation used by its commit.
+  // A direct gate must validate its commit projection even without a dispatch baseline.
   const gate = executeRecord(executeField(records.find(row => row.opKey === `operation:${a2}.gate`)!.body, "request"));
-  await expect(withExecuteStore(root, invocation, () => runOperation("gate", gate))).rejects
+  const checkpoint = executeRecord(gate.checkpoint);
+  delete checkpoint.baseline;
+  const sentinel = ".pi/legacy-gate-ran";
+  const task = { ...executeRecord(gate.task),
+    gates: [{ id: "check", command: `printf ran > ${sentinel}`, cwd: ".", timeoutMs: 1000 }] };
+  await expect(withExecuteStore(root, invocation, () => runOperation("gate", {
+    ...gate, checkpoint, task, dbPath: path.join(root, "board.sqlite"),
+  }))).rejects
     .toMatchObject({ code: incompatible, recovery: undefined });
+  expect(existsSync(path.join(root, sentinel))).toBe(false);
   expect(store.readRecords(scope, undefined, true)).toMatchObject({ head: oldBaseline.head, identity });
   const currentBaseline = raw.commit(scope, oldBaseline.head, "current-baseline", baseline.requestDigest,
     () => ({ kind: "operation", body: baseline.body }));
@@ -591,17 +950,30 @@ test.each([true, false])("worker recovery checks the committed successor outside
   expect(durableStoreFiles(store.file)).toEqual(files);
 });
 
-test("sandbox rejects old baseline and folded packets with a coded StoreError under jiti", async () => {
+test("sandbox emits coded continuation errors under jiti", async () => {
   const jiti = createJiti(import.meta.url, { fsCache: false, moduleCache: false, tryNative: false });
   const loaded = await jiti.import<typeof import("../extensions/execute-state.ts")>("../extensions/execute-state.ts");
   const script = loaded.executeContinuationScript();
-  const { decodeLoopIOOutput, StoreError } = continuationCodec(script);
+  const { decodeLoopIOOutput, admitTaskReviewProjection, StoreError } = continuationCodec(script);
   for (const field of ["continuation", "foldedContinuation"]) {
     const wire = { P: { prompt: { execution: { [field]: { attempt: { key: a2 } } } } } };
     const decode = () => decodeLoopIOOutput(wire);
     expect(decode).toThrow(StoreError);
     expect(decode).toThrow(expect.objectContaining({ code: incompatible, recovery: undefined }));
   }
+  const reference = { key: `${a2}.task-reviewer`, runId: "review-run", path: "/review.json", digest: "f".repeat(64) };
+  const report = (findings: unknown[]) => {
+    const answer = { score: 10, verdict: "Reviewed", findings };
+    return { completeness: answer, correctness: answer, scope: answer, conflict: false };
+  };
+  expect(admitTaskReviewProjection(report([]), reference, "pitako.task-review", false).projection.admitted).toBe(true);
+  const large = report(Array.from({ length: 8 }, (_, index) => ({
+    summary: `Malformed path ${index} ${"\\".repeat(200)}`, evidence: "src/change1.ts:1",
+    introducedByDelta: true, affectsTask: true,
+  })));
+  const admit = () => admitTaskReviewProjection(large, reference, "pitako.task-review", false);
+  expect(admit).toThrow(StoreError);
+  expect(admit).toThrow(expect.objectContaining({ code: "execute-continuation-budget:task-review-recovery" }));
 });
 
 test("old sandbox packet on a committed gate replay does not start a replacement", async () => {

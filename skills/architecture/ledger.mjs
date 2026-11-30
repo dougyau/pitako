@@ -533,6 +533,21 @@ export function verifyLedger(missionPath, consultation, expected, cwd = process.
   return records.map(row => ({ seq: row.seq, prev: row.prev, kind: row.kind, round: row.body.round, body: row.body.body }));
 }
 
+/** Project context from a verified, pinned prefix; never read or publish ledger rows here. */
+export function pinnedArchitectureContext(prefix, identity, decisionDigest) {
+  const context = activeContext(prefix, identity);
+  const closedRound = decisionDigest === undefined ? undefined : closedRoundProjection(prefix, identity);
+  const decisionRecord = prefix.findLast(row => ["admission", "decision"].includes(row.kind));
+  const carried = decisionRecord?.kind === "decision" && !prefix.slice(decisionRecord.seq).some(row => row.kind === "round")
+    ? decisionRecord.body.body.prior?.originals?.filter(item => item.round === decisionRecord.body.round) : undefined;
+  const retry = prefix.findLast(row => row.kind === "context" && row.body.body.factualRetry)?.body.body.factualRetry;
+  return { ...(Object.keys(context).length ? { context } : {}),
+    ...(decisionDigest !== undefined ? { decision: decisionAt(prefix, decisionDigest) } : {}),
+    ...(closedRound === undefined ? {} : { closedRound }),
+    ...(carried === undefined ? {} : { carried }),
+    ...(retry === undefined ? {} : { retry: {consultation: retry.consultation, revision: retry.revision, originalIds: retry.originalIds, authorization: true} }) };
+}
+
 /** Only the architecture runtime agent calls this writer; it never writes a file ledger. */
 export function appendLedger(request, cwd = process.cwd()) {
   const { missionPath, consultation, expected, record, observe, memo, identity, decisionDigest, slots, steering, adoptHuman } = request;
@@ -604,13 +619,7 @@ export function appendLedger(request, cwd = process.cwd()) {
       const adopted = humanAdoption(tip.records, expected.count, adoptHuman, current, consultation, missionPath, steering, expected.head);
       if (adopted) return {...adopted, identity: current, ...(recovered ? {recovered: true} : {})};
     }
-    const context = activeContext(prefix, current);
-    const closedRound = decisionDigest === undefined ? undefined : closedRoundProjection(prefix, current);
     const native = slots === undefined ? undefined : observeSlots(missionPath, current.root, slots);
-    const decisionRecord = prefix.findLast(row => ["admission", "decision"].includes(row.kind));
-    const carried = decisionRecord?.kind === "decision" && !prefix.slice(decisionRecord.seq).some(row => row.kind === "round")
-      ? decisionRecord.body.body.prior?.originals?.filter(item => item.round === decisionRecord.body.round) : undefined;
-    const retry = prefix.findLast(row => row.kind === "context" && row.body.body.factualRetry)?.body.body.factualRetry;
     let steeringResult, inferredSteering;
     if (steering !== undefined) {
       const peers = slots.filter(slot => slot.association.phase === "architecture-perspective" && slot.association.round === steering.round);
@@ -639,12 +648,8 @@ export function appendLedger(request, cwd = process.cwd()) {
       excerpt = value.memo.slice(0, 240);
     }
     return { ...anchor(pinned.head), identity: current, ...(recovered ? { recovered: true } : {}),
-      ...(Object.keys(context).length ? { context } : {}),
-      ...(decisionDigest !== undefined ? { decision: decisionAt(prefix, decisionDigest) } : {}),
-      ...(closedRound === undefined ? {} : { closedRound }),
+      ...pinnedArchitectureContext(prefix, current, decisionDigest),
       ...(native === undefined ? {} : { native }),
-      ...(carried === undefined ? {} : {carried}),
-      ...(retry === undefined ? {} : {retry: {consultation: retry.consultation, revision: retry.revision, originalIds: retry.originalIds, authorization: true}}),
       ...(inferredSteering === undefined ? {} : {inferredSteering}),
       ...(steeringResult === undefined ? {} : { steering: steeringResult }),
       ...(pendingKind ? { pendingKind } : {}), ...(excerpt !== undefined ? { excerpt } : {}) };

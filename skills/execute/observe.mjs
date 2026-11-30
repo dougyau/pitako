@@ -2,10 +2,12 @@ import "./loader.mjs";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { appendLedger, commitExecute, executeEpoch, withExecuteStore, verifyLedger, loopSummaries, ledgerProjection, readRequest } from "./ledger.mjs";
+import { appendLedger, commitExecute, executeEpoch, executeStore, withExecuteStore, verifyLedger, loopSummaries,
+  ledgerProjection, readRequest, taskReviewRequestSnapshot } from "./ledger.mjs";
 import { canonicalDigest } from "../../extensions/canonical.mjs";
 import { resolveClosingPublication } from "./closing.mjs";
 const { StoreError, readTodoRecords } = await import("../../extensions/pitako-store.ts");
+const { REQUEST_OBSERVATION_MAX } = await import("./budget.ts");
 
 const keys = (value, names) => value && typeof value === "object" && !Array.isArray(value) &&
   Object.keys(value).sort().join(",") === names;
@@ -15,7 +17,27 @@ export function observeRequests(input) {
   const { epoch, ...request } = input;
   if (epoch !== undefined && (!Number.isSafeInteger(epoch) || epoch < 0))
     throw new Error("Invalid execute request epoch.");
-  input = request;
+  return commitRequestObservation(process.cwd(), request, readRequestPage(request));
+}
+
+export function commitRequestObservation(root, request, result) {
+  const { observation } = request;
+  const digest = canonicalDigest(result);
+  let projection;
+  const saved = commitExecute(root, request.invocation, observation ? `requests:${observation.key}:${request.cursor}` :
+    `requests:${request.cursor}:${digest}`, observation ? canonicalDigest(request) : digest,
+    "observation", { operation: "requests", result, ...(observation ? { observation } : {}) },
+    observation ? rows => { projection = taskReviewRequestSnapshot(rows, observation.input, request.invocation); } : undefined);
+  if (!observation) return saved.result.result;
+  if (!projection) {
+    const { store, scope } = executeStore(root, request.invocation);
+    projection = taskReviewRequestSnapshot(store.readRecords(scope, saved.head).records, observation.input, request.invocation);
+  }
+  const { snapshot, cancellation } = projection;
+  return { version: 1, ok: true, invocation: request.invocation, snapshot, cancellation };
+}
+
+export function readRequestPage(input) {
   const observation = input.observation;
   if (!(keys(input, "cursor,invocation") || keys(input, "cursor,invocation,observation")) ||
       !Number.isSafeInteger(input.cursor) || input.cursor < 0 ||
@@ -41,16 +63,11 @@ export function observeRequests(input) {
   let cursor = input.cursor, size = 0;
   while (cursor < records.length) {
     const record = records[cursor], length = Buffer.byteLength(JSON.stringify(record), "utf8") + 1;
-    if (size + length > 48 * 1024) break;
+    if (size + length > REQUEST_OBSERVATION_MAX) break;
     requests.push(record); size += length; cursor++;
   }
-  const result = { version: 1, ok: true, invocation: input.invocation, requests,
+  return { version: 1, ok: true, invocation: input.invocation, requests,
     next: cursor < records.length ? cursor : null };
-  const digest = canonicalDigest(result);
-  const saved = commitExecute(process.cwd(), input.invocation, observation ? `requests:${observation.key}:${input.cursor}` :
-    `requests:${input.cursor}:${digest}`, observation ? canonicalDigest(input) : digest,
-    "observation", { operation: "requests", result, ...(observation ? { observation } : {}) });
-  return saved.result.result;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) try {
   if (process.argv[2] === "--requests") {
@@ -91,12 +108,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
         const ledger = appendLedger(process.cwd(), invocation, { expected: anchor, ...body,
           record: { ...body.record, body: { ...body.record.body, observation } } });
         const summaries = loopSummaries(process.cwd(), invocation, ledger);
-        const store = ledgerProjection(process.cwd(), invocation, ledger);
-        if (body.record.body.kind === "final") {
-          store.P.control = { ...store.P.control, ledger };
-          store.P.prompt = { ...store.P.prompt, admission,
-            closing: { body: { ...body.record.body, observation }, summaries } };
-        }
+        const store = ledgerProjection(process.cwd(), invocation, ledger,
+          body.record.body.kind === "final" ? { ...body.record.body, observation } : undefined);
         process.stdout.write(observationOutput({ ...observation, ledger,
           summaries, store }));
       }

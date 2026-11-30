@@ -731,7 +731,7 @@ test.each(["before-first-selection", "before-selection", "before-drain-save", "b
 async function settledDirectorSelection(mode: "uninterrupted" | "cut" | "missing" | "mismatch",
     scenario: "first-task" | "later-final" | "renewed-demand" = "first-task",
     demandCut: "saved-run" | "before-dispatch" | "status-denied" = "saved-run") {
-    const host = fixture();
+    const host = fixture({ keepWalOpen: scenario === "renewed-demand" });
     const loop = scenario === "first-task" ? 1 : scenario === "later-final" ? 2 : 3;
     host.setLimit(loop);
     const base = `invoke-human-1.l${loop}`;
@@ -878,8 +878,12 @@ async function settledDirectorSelection(mode: "uninterrupted" | "cut" | "missing
       expect(wire.P.prompt.execution.checkpoint).toBeUndefined();
       expect(wire.projection.steps.some((step: { operation: string }) => step.operation === "baseline")).toBe(false);
     } else {
-      expect(wire.P.prompt.selectedTask.id).toBe(scenario === "first-task" ? "change1" :
-        wire.projection.steps.find((step: { operation: string }) => step.operation === "apply").result.selected.id);
+      const selected = wire.projection.steps.find((step: { operation: string }) => step.operation === "apply").result.selected;
+      if (selected.same) expect(selected).toEqual({
+        same: ["P", "prompt", "selectedTask"], digest: canonicalDigest(wire.P.prompt.selectedTask),
+      });
+      else expect(selected.id).toBe(wire.P.prompt.selectedTask.id);
+      if (scenario === "first-task") expect(wire.P.prompt.selectedTask.id).toBe("change1");
       expect(wire.P.prompt.execution.checkpoint.taskId).toBe(wire.P.prompt.selectedTask.id);
     }
     const { store, scope } = executeStore(host.root, "human-1");

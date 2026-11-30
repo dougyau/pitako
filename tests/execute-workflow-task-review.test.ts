@@ -258,7 +258,9 @@ test.each(["complete", "continue", "blocked"])("no-write %s task dispatches no r
   host.setRespond((request, normal) => request.agent === "pitako.worker"
     ? host.result(request, { status, work: "Read only observation", remaining: [] }) : normal());
   const output = await host.execute();
-  expect(output.status, output.reason).toBe(status === "blocked" ? "blocked" : "partial");
+  // All gates pass, improving a1; a3 has not stalled and the actual next launch hits the cap.
+  expect(output.status, output.reason).toBe(status === "complete" ? "partial" : "blocked");
+  if (status === "continue") expect(output.code).toBe("execute-continuation-budget:baseline");
   expect(host.launches.filter(call => /\.task-(reviewer|synthesis)$/.test(call.key))).toHaveLength(0);
   expect(host.launches.filter(call => pitakoAgentFamily(call.agent) === "loop-io" && JSON.parse(call.task).operation === "close"))
     .toHaveLength(host.launches.filter(call => call.agent === "pitako.worker").length);
@@ -296,7 +298,7 @@ test("failed gates are not reviewed before continuing to a reviewed completion",
   expect(readBacklog(host.root, "spec").backlog!.tasks[0]!.status).toBe("done");
 });
 
-test("frozen model overrides reach both children and report bodies stay off mission state", async () => {
+test.each([false, true])("frozen model overrides and large review originals preserve the verdict (settled cut: %s)", async cut => {
   const host = fixture(); host.setLimit(1);
   host.setHostResponse((key, value) => key === "inspect-initial" && value.admission
     ? { ...value, admission: { ...value.admission, taskReviewer: "custom/reviewer:low", taskSynthesis: "custom/synthesis" } } : value);
@@ -309,10 +311,23 @@ test("frozen model overrides reach both children and report bodies stay off miss
     }
     return result;
   });
+  if (cut) {
+    host.setFailSave(() => host.native.has("invoke-human-1.l1.t1.a1.task-synthesis"));
+    expect((await host.execute()).reason).toContain("Essential persistence failed");
+    host.setFailSave();
+  }
   const output = await host.execute();
   expect(output.status, output.reason).toBe("partial");
+  expect(readBacklog(host.root, "spec").backlog!.tasks[0]!.status).toBe("done");
   expect(host.launches.filter(call => /\.task-(reviewer|synthesis)$/.test(call.key)).map(call => call.model))
     .toEqual(["custom/reviewer:low", "custom/synthesis"]);
+  expect(host.launches.filter(call => call.key.endsWith(".a1.gate"))).toHaveLength(1);
+  const unit = host.records().find((record: any) => record.kind === "unit")!;
+  for (const ref of Object.values(unit.body.result.taskReview) as { path: string; digest: string }[]) {
+    const original = JSON.parse(readFileSync(ref.path, "utf8"));
+    expect(original.correctness.verdict).toBe(marker);
+    expect(ref.digest).toBe(canonicalDigest(original));
+  }
   expect(host.snapshots.every(value => !JSON.stringify(value).includes(marker))).toBe(true);
   expect(Math.max(...host.snapshots.map(value => Buffer.byteLength(JSON.stringify(value))))).toBeLessThan(256 * 1024);
 });

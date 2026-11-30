@@ -2,11 +2,12 @@ import { expect, test } from "bun:test";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { EXECUTE_STATE_VERSION } from "../extensions/execute-state.ts";
 import { readBacklog } from "../skills/execute/loop.ts";
+import { TASK_REVIEW_PROJECTION_MAX } from "../skills/execute/budget.ts";
 import { digest } from "../extensions/spec-plans.ts";
-import { executeControllerFixture, executeField, executeString, type Result } from "./fixtures/execute-workflow.ts";
+import { executeControllerFixture, executeField, executeRecord, executeString, type Result } from "./fixtures/execute-workflow.ts";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
-const { executeStore, canonicalJSON, executeProjection, fullExecuteProjection } = await import("../skills/execute/ledger.mjs");
-const { resolveStoredGroupedInput } = await import("../skills/execute/loop-io.mjs");
+const { commitExecute, executeStore, canonicalJSON, executeProjection, fullExecuteProjection } = await import("../skills/execute/ledger.mjs");
+const { resolveStoredGroupedInput, transportOutput } = await import("../skills/execute/loop-io.mjs");
 
 const { fixture } = executeControllerFixture();
 function reject(result: Result, conflict = false) {
@@ -21,6 +22,115 @@ function reject(result: Result, conflict = false) {
   writeFileSync(result.results![0]!.savedOutputPath!, JSON.stringify(result.structuredOutput));
   return result;
 }
+
+test.each([false, true])("an oversized task review decision halts at admission (recovery: %s)", async recover => {
+  const host = fixture();
+  host.setLimit(1);
+  let before: ReturnType<ReturnType<typeof executeStore>["store"]["readRecords"]> | undefined;
+  host.setRespond((request, normal) => {
+    const result = normal();
+    if (request.key.endsWith(".task-reviewer")) {
+      const { store, scope } = executeStore(host.root, host.current().invocation);
+      before = store.readRecords(scope);
+      for (const question of ["completeness", "correctness", "scope"])
+        result.structuredOutput[question] = { verdict: "Material defects", score: 8,
+          findings: Array.from({ length: 8 }, (_, index) => ({
+            summary: `Incorrect escaped path ${index}: ${"\\".repeat(220)}`, evidence: `src/change1.ts:${index + 1}`,
+            introducedByDelta: true, affectsTask: true,
+          })) };
+      writeFileSync(result.results![0]!.savedOutputPath!, JSON.stringify(result.structuredOutput));
+    }
+    return result;
+  });
+  host.setStatus(ref => {
+    const original = host.native.get(ref);
+    return original ? { ...original, state: "complete" } : { ok: true, output: "", results: [] };
+  });
+  if (recover) {
+    host.setFailSave(() => host.native.has("invoke-human-1.l1.t1.a1.task-reviewer"));
+    expect((await host.executeNative()).reason).toContain("Essential persistence failed");
+    host.setFailSave();
+  }
+  const output = await host.executeNative();
+  const { store, scope } = executeStore(host.root, host.current().invocation);
+  expect(output, output.reason).toMatchObject({ status: "blocked", code: "execute-continuation-budget:task-review-recovery" });
+  expect(output.reason).toContain("Task review recovery projection uses");
+  if (!before) throw new Error("Review original did not reach admission");
+  expect(store.readRecords(scope)).toEqual(before);
+  expect(host.launches.some(call => call.key.endsWith(".task-synthesis") || call.key.endsWith(".seal"))).toBe(false);
+  expect(host.records().some((record: { kind: string }) => record.kind === "unit")).toBe(false);
+  const launches = host.launches.length;
+  expect(await host.executeNative()).toMatchObject({ status: output.status, code: output.code, reason: output.reason });
+  expect(host.launches).toHaveLength(launches);
+});
+
+test("task review recovery wire is independent of the number of observed request pages", async () => {
+  async function recover(count: number) {
+    const host = fixture(); host.setLimit(1);
+    const requests = Array.from({ length: count }, (_, index) => ({
+      v: 1, invocation: "human-1", kind: "cancel", origin: "model",
+      requestId: index === count - 1 ? "cancel-review" : `unselected-${index}-${"\\".repeat(230)}`,
+      taskId: index === count - 1 ? "change1" : "unselected", at: "\\".repeat(64),
+    }));
+    let observed = 0, cut = false, wire: string | undefined;
+    host.setRespond((request, normal) => {
+      const result = normal();
+      if (request.key.endsWith(".task-synthesis")) reject(result);
+      if (request.agent === "pitako.request-observer") {
+        const { cursor, observation } = JSON.parse(request.task);
+        if (observation) {
+          const end = Math.min(cursor + 60, count);
+          result.output = JSON.stringify({ ...JSON.parse(result.output!),
+            requests: requests.slice(cursor, end), next: end === count ? null : end });
+          observed++;
+          cut = end === count;
+        }
+      }
+      return result;
+    });
+    host.setFailSave(() => cut);
+    expect((await host.execute()).reason).toContain("Essential persistence failed");
+    host.setFailSave();
+    host.setLaunchRespond(async (request, normal) => {
+      const result = await normal();
+      if (request.key.endsWith(".review-recovery.r1")) wire = result.output;
+      return result;
+    });
+    const output = await host.execute();
+    expect(output.status, output.reason).toBe("partial");
+    expect(readBacklog(host.root, "spec").backlog!.tasks[0]!.status).toBe("obsolete");
+    expect(output.cancelledScope[0].cancel).toMatchObject({ requestId: "cancel-review", kind: "cancel" });
+    expect(observed).toBe(Math.ceil(count / 60)); // Recovery uses the committed observations.
+    if (!wire) throw new Error("Missing task review recovery wire");
+    expect(JSON.parse(wire).P.prompt.execution.taskReviewRecovery.requests).toMatchObject({ count, cursor: 0, next: null });
+    expect(wire).not.toContain("unselected-0");
+    const call = host.launches.find(call => call.key.endsWith(".review-recovery.r1"))!;
+    const { operation, ...input } = JSON.parse(call.task);
+    expect(transportOutput(operation, executeRecord(resolveStoredGroupedInput(operation, input).replay))).toBe(wire);
+    return Buffer.byteLength(wire);
+  }
+  expect(await recover(95)).toBe(await recover(20));
+});
+
+test("task review recovery rejects a request page with a changed observation binding", async () => {
+  const host = fixture(); host.setLimit(1);
+  host.setFailSave(() => host.native.has("invoke-human-1.l1.t1.a1.task-synthesis"));
+  expect((await host.execute()).reason).toContain("Essential persistence failed");
+  host.setFailSave();
+  const cursor = host.current();
+  const result = { version: 1, ok: true, invocation: cursor.invocation, requests: [], next: null };
+  const observation = { key: `invoke-${cursor.invocation}.l1.requests-9`, number: 9, input: cursor.action.input };
+  // Keep the chain valid but break the exact observer request digest.
+  commitExecute(host.root, cursor.invocation, `requests:${observation.key}:0`, "a".repeat(64), "observation",
+    { operation: "requests", result, observation });
+  const { store, scope } = executeStore(host.root, cursor.invocation);
+  const before = store.readRecords(scope);
+  const output = await host.execute();
+  expect(output.status, output.reason).toBe("blocked");
+  expect(output.reason).toContain("Committed request snapshot integrity mismatch");
+  expect(store.readRecords(scope)).toEqual(before);
+  expect(host.launches.some(call => call.key.endsWith(".seal"))).toBe(false);
+});
 
 test.each(["admit", "reject", "gate-failure", "incomplete", "conflict", "stalled"])(
   "one same-slot repair: %s", async outcome => {
@@ -89,7 +199,9 @@ test.each(["admit", "reject", "gate-failure", "incomplete", "conflict", "stalled
         expect(execution.checkpoint).toMatchObject({ attempt: 3 });
         expect(execution.worker).toBeNull();
         const folded = execution.foldedContinuation;
-        expect(executeField(folded, "worker", "value", "knowledge")).toEqual(repairKnowledge);
+        expect(executeField(folded, "worker", "knowledgeRef")).toMatchObject({
+          original: { key: repair.key }, digest: digest(canonicalJSON(repairKnowledge)), handoff: repairKnowledge.handoff,
+        });
         expect(JSON.stringify(executeField(folded, "taskFrame"))).not.toContain(repairKnowledge.handoff);
         expect(units.at(-1)!.body.frame.workerKnowledge[repair.key]).toEqual(repairKnowledge);
       }
@@ -106,6 +218,9 @@ test.each(["admit", "reject", "gate-failure", "incomplete", "conflict", "stalled
     }
     if (reviews === 2) {
       const brief = host.launches.find(call => call.key === "invoke-human-1.l1.t1.a2.task-reviewer")!.task;
+      const synthesis = host.launches.find(call => call.key === "invoke-human-1.l1.t1.a2.task-synthesis")!.task;
+      for (const task of [brief, synthesis])
+        expect(task).toContain(`${TASK_REVIEW_PROJECTION_MAX} UTF-8 bytes`);
       expect(brief).toContain("verify every prior blocking finding is closed");
       expect(brief).toContain("Required error path remains broken");
       expect(brief).toContain('"src/change1.ts"');

@@ -1,11 +1,19 @@
 import { expect, test } from "bun:test";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { readBacklog } from "../skills/execute/loop.ts";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { backlogPath, cancelledScope, readBacklog, type Backlog } from "../skills/execute/loop.ts";
 import { RunFanoutLimitError } from "../node_modules/pi-subagents/src/runs/shared/run-fanout-budget.js";
-import { copy, executeControllerFixture, type Result } from "./fixtures/execute-workflow.ts";
-import { canonicalDigest } from "../extensions/canonical.mjs";
-import { executeScope, executeStore } from "../skills/execute/ledger.mjs";
+import { copy, executeControllerFixture, nativeRunId, type Result } from "./fixtures/execute-workflow.ts";
+import { gitFakeFixture } from "./fixtures/git-fake-fixture.ts";
+import { canonicalDigest, sha256 } from "../extensions/canonical.mjs";
+import { beginHookEffect, closeHookEffect } from "../extensions/execute-checkpoint.ts";
+import { executeScope, executeStore, withExecuteStore } from "../skills/execute/ledger.mjs";
+import { runOperation, transportOutput } from "../skills/execute/loop-io.mjs";
+import { ACCEPTANCE_HISTORY_ENTRIES_MAX, ACCEPTANCE_HISTORY_MAX, CANCELLED_SCOPE_MAX, COMPLETED_TASKS_MAX,
+  GROUPED_BOARD_VIEW_MAX, TASK_DELTA_PATHS_MAX, continuationBytes } from "../skills/execute/budget.ts";
+import { StoreError } from "../extensions/pitako-store.ts";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
+import { BOARD_VIEW_AUTHORITY } from "../extensions/board/store.ts";
 
 const { fixture } = executeControllerFixture();
 const reviewChildren = (key: string) => /\.task-(reviewer|synthesis)$/.test(key);
@@ -227,6 +235,142 @@ test.each(stages)("%s receipt-save cut replays without duplicate settled dispatc
     .toEqual(stage === "repair" ? ["pause", "unit"] : ["unit"]);
 });
 
+test.each([
+  { retry: 1, state: "stopped", status: "cancelled", cause: "stopped" },
+  { retry: 2, state: "running", status: "blocked", cause: "native management activity" },
+])("delta receipt-save cut respects native $state on retry $retry", async ({ retry, state, status, cause }) => {
+  const host = fixture(); host.setLimit(1);
+  const delta = "invoke-human-1.l1.t1.a1.delta";
+  const busy = [delta, `${delta}.r1`].slice(0, retry);
+  const producer = `${delta}.r${retry}`;
+  host.setLaunchRespond((request, normal) => busy.includes(request.key)
+    ? { key: request.key, agent: request.agent, runId: nativeRunId(request.key), ok: false,
+      output: JSON.stringify({ error: "loop-io", code: "store-busy", reason: "Store remained busy." }),
+      results: [{ exitCode: 1 }] }
+    : normal());
+  host.setFailSave(value => pinned(host, value).some(row => row.kind === "task-review-context"));
+  const cut = await host.execute();
+  expect(cut.reason).toContain("Essential persistence failed");
+  const deltaLaunches = () => host.launches.map(call => call.key).filter(key => key.startsWith(delta));
+  expect(deltaLaunches()).toEqual([...busy, producer]);
+
+  host.setFailSave();
+  host.setStatus(ref => {
+    const result = host.native.get(ref);
+    return ref === producer
+      ? { key: ref, runId: result!.runId, agent: result!.agent, ok: true, results: [],
+        output: `Run: ${result!.runId}\nState: ${state}` }
+      : result ?? { ok: false, state: "unknown" };
+  });
+  const output = await host.execute();
+  expect(output.status, output.reason).toBe(status);
+  expect(output.loopReport.halt).toMatchObject({ code: "native-barrier", cause, ref: { key: producer } });
+  expect(deltaLaunches()).toEqual([...busy, producer]);
+  expect(host.launches.some(call => reviewChildren(call.key) || call.agent === "pitako.checkpoint-sealer")).toBe(false);
+  noUnit(host);
+  expect(readBacklog(host.root, "spec").backlog!.tasks[0]!.status).toBe("pending");
+});
+
+function taskDeltaGateFixture(files: string[], reverted: string[] = []) {
+  const host = fixture(undefined, { realCheckout: true });
+  host.setLimit(1);
+  const sentinel = path.join(host.root, ".pi/gate-ran");
+  host.setRespond((request, normal) => {
+    if (request.agent === "pitako.execution-director") {
+      const plan = host.plan(), change = plan.changes[0];
+      if (change?.kind !== "add") throw new Error("Expected the initial task");
+      change.task.gates[0]!.command = 'printf ran >> .pi/gate-ran';
+      return host.result(request, plan);
+    }
+    if (request.agent !== "pitako.worker") return normal();
+    const intent = JSON.parse(request.task.split("PRE-WRITE CHECKPOINT INTENTION (not a backup until published):\n")[1]!.split("\n")[0]!);
+    const create = beginHookEffect(intent, "apply_patch", [...files, ...reverted]);
+    mkdirSync(path.join(host.root, "src"), { recursive: true });
+    for (const file of [...files, ...reverted]) writeFileSync(path.join(host.root, file), "changed");
+    closeHookEffect(intent, create);
+    if (reverted.length) {
+      const remove = beginHookEffect(intent, "apply_patch", reverted);
+      for (const file of reverted) rmSync(path.join(host.root, file));
+      closeHookEffect(intent, remove);
+    }
+    return normal();
+  });
+  const { store, scope } = executeStore(host.root, "human-1");
+  let before: ReturnType<typeof store.readRecords> | undefined;
+  host.setLaunchRespond(async (request, normal) => {
+    if (!/\.a1\.gate(?:\.r1)?$/.test(request.key)) return normal();
+    before ??= store.readRecords(scope);
+    // Use the production gate admission and command runner, not the controller's receipt double.
+    const { operation, ...input } = JSON.parse(request.task);
+    const result = { key: request.key, agent: request.agent, runId: nativeRunId(request.key) };
+    try {
+      const receipt = await withExecuteStore(host.root, "human-1", () => runOperation(operation, input));
+      return { ...result, ok: true, results: [{ exitCode: 0 }], output: transportOutput(operation, receipt) };
+    } catch (error) {
+      if (!(error instanceof StoreError)) throw error;
+      return { ...result, ok: false, results: [{ exitCode: 1 }],
+        output: JSON.stringify({ error: "loop-io", reason: error.message, code: error.code }) };
+    }
+  });
+  return { host, store, scope, sentinel, beforeGate: () => before };
+}
+
+test("24 changed paths reach task review unchanged after a committed gate replay", async () => {
+  const files = Array.from({ length: 24 }, (_, i) => `src/change-${String(i).padStart(2, "0")}`.padEnd(48, "x"));
+  const { host, store, scope, sentinel } = taskDeltaGateFixture(files);
+  const fake = gitFakeFixture();
+  try {
+    fake.fakeRepo(host.root, { paths: files });
+    host.setFailSave(value => pinned(host, value).some(row => row.kind === "task-review-context"));
+    const cut = await host.execute();
+    expect(cut.reason).toContain("Essential persistence failed");
+    expect(readFileSync(sentinel, "utf8")).toBe("ran");
+    expect(host.launches.some(call => reviewChildren(call.key))).toBe(false);
+    const context = latestContext();
+    expect(context).toBeDefined();
+    host.setFailSave();
+    const output = await host.execute();
+    expect(output.status, output.reason).toBe("partial");
+    expect(readBacklog(host.root, "spec").backlog!.tasks[0]!.status).toBe("done");
+    expect(latestContext()).toEqual(context);
+    const replay = host.native.get("invoke-human-1.l1.t1.a1.gate.r1")!;
+    expect(replay?.ok, replay?.output).toBe(true);
+    expect(Buffer.byteLength(replay.output!)).toBeLessThanOrEqual(61_440);
+    expect(JSON.parse(replay.output!)).toMatchObject({ head: { seq: context!.seq, hash: context!.digest },
+      gates: [{ status: "pass" }], reviewContext: { deltaRef: { seq: context!.seq, digest: context!.digest } } });
+    const review = host.calls.find(call => call.key.endsWith(".task-reviewer"))!;
+    const delta = JSON.parse(review.task.match(/^Changed-file evidence: (.*)\.$/m)![1]!);
+    expect(delta).toMatchObject({ touched: files, netChanged: files });
+    expect(readFileSync(sentinel, "utf8")).toBe("ran");
+    function latestContext() {
+      return store.readRecords(scope).records.find(row => row.kind === "task-review-context");
+    }
+  } finally { fake.dispose(); }
+});
+
+test("over-cap task-delta path lists stop before the worker gate runs or appends", async () => {
+  const changed = "src/change1.ts";
+  const files = Array.from({ length: 40 }, (_, i) => `reverted-${i}`);
+  const paths = () => ({ touched: [...files, changed], netChanged: [changed] });
+  const padding = TASK_DELTA_PATHS_MAX + 1 - continuationBytes(paths());
+  for (const [index, file] of files.entries())
+    files[index] = file + "x".repeat(Math.floor(padding / files.length) + Number(index < padding % files.length));
+  expect(continuationBytes(paths())).toBe(TASK_DELTA_PATHS_MAX + 1);
+  const { host, store, scope, sentinel, beforeGate } = taskDeltaGateFixture([changed], files);
+  const result = await host.execute();
+  expect(result).toMatchObject({ status: "blocked", code: "execute-continuation-budget:task-delta" });
+  expect(result.reason).toContain(`path lists use ${TASK_DELTA_PATHS_MAX + 1} UTF-8 bytes`);
+  const before = beforeGate();
+  expect(before?.head).toBeDefined();
+  expect(store.readRecords(scope)).toEqual(before!);
+  expect(existsSync(sentinel)).toBe(false);
+  expect(host.launches.some(call => reviewChildren(call.key))).toBe(false);
+  const count = host.launches.length;
+  expect(await host.execute()).toMatchObject({ code: result.code, reason: result.reason });
+  expect(host.launches).toHaveLength(count);
+  expect(store.readRecords(scope)).toEqual(before!);
+});
+
 test("successive budget rejections after review progress do not falsely stall", async () => {
   const host = fixture(); host.setLimit(1);
   const denied = new Set<string>();
@@ -296,6 +440,112 @@ test("a settled sealer cannot admit a checkout changed before replay", async () 
   expect(host.launches.slice(count).map(call => call.key)).toEqual(["invoke-human-1.l1.t1.a1.task-synthesis.review-recovery.r1"]);
   noUnit(host);
   expect(readBacklog(host.root, "spec").backlog!.tasks[0]!.status).toBe("pending");
+});
+
+test.each(["pending gate result", "sealer activity"])("a settled review recovers from %s without replacement", async cut => {
+  const pending = cut === "pending gate result";
+  const view = { topicId: 1, authority: BOARD_VIEW_AUTHORITY, omitted: 0,
+    posts: [{ id: 1, type: "FINDING", content: "Earlier observation", metadata: null }] };
+  view.posts[0]!.content += "v".repeat(GROUPED_BOARD_VIEW_MAX - continuationBytes(view));
+  const spec = "COMPLETE IMMUTABLE SPECS";
+  const host = fixture(spec, { realCheckout: !pending,
+    ...(pending ? { humanPosts: view.posts, boardAuthority: view.authority } : {}) });
+  host.setLimit(1);
+  const base = `invoke-human-1.l1.t1.a${pending ? 2 : 1}`;
+  const lateRequest = { v: 1, invocation: "human-1", taskId: "change1", requestId: "late-cancel", origin: "main", kind: "cancel", at: "1" };
+  let seal: Result | undefined;
+  let applied: ReturnType<typeof readBacklog> | undefined;
+  if (pending) {
+    const plan = host.plan(), change = plan.changes[0];
+    if (change?.kind !== "add") throw new Error("Expected the initial task");
+    const { task } = change;
+    const acceptance = [{ id: "full", command: "true", cwd: host.root }];
+    const acceptanceHistory: Backlog["acceptanceHistory"] = Array.from({ length: ACCEPTANCE_HISTORY_ENTRIES_MAX },
+      (_, i) => ({ invocation: "earlier", loop: i + 1, kind: i === 0 ? "init" : "replace",
+        reason: "Acceptance ruling", digest: i === ACCEPTANCE_HISTORY_ENTRIES_MAX - 1 ? canonicalDigest(acceptance) : canonicalDigest(i) }));
+    acceptanceHistory[0]!.reason += "h".repeat(ACCEPTANCE_HISTORY_MAX - continuationBytes(acceptanceHistory));
+    const earlier = { ...task, id: "cancelled", status: "obsolete" as const,
+      history: [{ invocation: "earlier", loop: 1, event: "cancel", reason: JSON.stringify({ kind: "cancel",
+        taskId: "cancelled", requestId: "earlier-cancel", origin: "main", reason: "Cancelled earlier" }) }] };
+    const { invocation, taskId, requestId, origin, kind } = lateRequest;
+    const late = { ...task, status: "done" as const, history: [{ invocation, loop: 1,
+      event: "late-cancel", reason: JSON.stringify({ taskId, requestId, origin, kind, reason: "cancellation arrived after settlement" }) }] };
+    const backlog: Backlog = { version: 1, specId: "spec", authority: { specDigest: sha256(spec), amendmentDigests: [] },
+      tasks: [task, earlier], acceptance, acceptanceHistory, lastApplied: null };
+    earlier.goal += "c".repeat(CANCELLED_SCOPE_MAX - continuationBytes(cancelledScope({ ...backlog, tasks: [late, earlier] })));
+    const completed = Array.from({ length: 13 }, (_, i) => ({ ...task, id: `completed-${i}`, status: "done" as const,
+      title: `Completed ${i}`.padEnd(80, "t"), history: [{ invocation: "earlier", loop: 1, event: "done", reason: "d".repeat(170) }] }));
+    const file = backlogPath(host.root, "spec");
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ ...backlog, tasks: [task, earlier, ...completed] }));
+    host.setRespond((request, normal) => {
+      const result = normal();
+      if (request.key === "invoke-human-1.l1.t1.a1")
+        Object.assign(result.structuredOutput, { status: "continue", remaining: ["Finish the assigned API"] });
+      if (request.agent === "pitako.request-observer" && JSON.parse(request.task!).observation)
+        result.output = JSON.stringify({ ...JSON.parse(result.output!), requests: [lateRequest] });
+      return result;
+    });
+    host.setLaunchRespond(async (request, normal) => {
+      const result = await normal();
+      if (!result.ok || !request.key.includes(".review-recovery.")) return result;
+      const output = transportOutput("gate", JSON.parse(result.output!));
+      expect(Buffer.byteLength(output)).toBeLessThanOrEqual(61_440);
+      return { ...result, output };
+    });
+    host.setFailSave(value => value.loop?.phase === "implementation" && value.loop.cursor === 1);
+  } else host.setRespond((request, normal) => {
+    const result = normal();
+    if (request.key !== `${base}.seal`) return result;
+    // The seal can already be on disk while native status still reports activity.
+    seal = result;
+    return { ok: false, key: result.key, runId: result.runId, agent: result.agent, state: "running" };
+  });
+
+  const first = await host.execute();
+  if (pending) {
+    expect(first.reason).toContain("Essential persistence failed");
+    expect(host.current()).toMatchObject({
+      action: { kind: "pending", op: "gate", opKey: `${base}.gate` },
+      loop: { attempt: { number: 2, stage: "result" } }, halt: null,
+    });
+    const { store, scope } = executeStore(host.root, "human-1");
+    expect(store.read(scope, host.current().head).P.prompt.selectedTask).toBeNull();
+    applied = readBacklog(host.root, "spec");
+    expect(continuationBytes(cancelledScope(applied.backlog!))).toBe(CANCELLED_SCOPE_MAX);
+    const drain = host.launches.find(call => call.key.includes(".cancellationDrain"))!;
+    const body = JSON.parse(readFileSync(JSON.parse(host.native.get(drain.key)!.output!).path, "utf8"));
+    const applies = body.result.steps.filter((step: { operation: string }) => step.operation === "apply");
+    expect(applies.map((step: { key: string }) => step.key)).toEqual([
+      "invoke-human-1.l1.settlement", expect.stringMatching(/^invoke-human-1\.l1\.cancel-\d+$/),
+    ]);
+    for (const { result } of applies) {
+      expect(continuationBytes(result.acceptanceHistory)).toBe(ACCEPTANCE_HISTORY_MAX);
+      expect(continuationBytes(result.completedTasks)).toBeGreaterThan(COMPLETED_TASKS_MAX - 512);
+    }
+    host.setFailSave();
+  } else {
+    expect(first.reason).toContain("Positive native barrier: running");
+    expect(host.current()).toMatchObject({
+      action: { kind: "launched", role: "reviewer", key: `${base}.task-synthesis` },
+      halt: { stage: "sealer-activity" },
+    });
+    host.setStatus(ref => ref === seal?.runId ? { ...seal, ok: true, state: "complete" }
+      : host.native.get(ref) ?? { ok: false, state: "unknown" });
+  }
+
+  const before = host.launches.length, gates = host.gateExecutions();
+  const resumed = await host.execute();
+  expect(resumed.status, resumed.reason).toBe("partial");
+  expect(readBacklog(host.root, "spec").backlog!.tasks[0]!.status).toBe("done");
+  if (applied) {
+    expect(readBacklog(host.root, "spec").digest).toBe(applied.digest);
+    expect(resumed.cancelledScope).toEqual(cancelledScope(applied.backlog!));
+  }
+  expect(host.records()).toContainEqual(expect.objectContaining({ kind: "unit" }));
+  expect(host.gateExecutions()).toBe(gates);
+  expect(host.launches.slice(before).filter(call => call.key.startsWith(`${base}.`)).map(call => call.key))
+    .toEqual([`${base}.task-synthesis.review-recovery.r1`]);
 });
 
 test.each(["disk-digest", "native-digest", "missing"])("replayed review original fails closed: %s", async defect => {

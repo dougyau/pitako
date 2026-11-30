@@ -10,6 +10,8 @@ import { EXECUTE_CURSOR_KEY, validateExecuteCursor, type ExecuteCursor } from ".
 import { readExecuteIntentContext, type ExecuteIntentBody } from "../../extensions/execute-intent.ts";
 import { boundEpochAdvanceReplay, boundExecuteTimeoutProjection, readExecuteAdmission, readExecuteSelectionReplay, readInitialAdvanceReplay } from "../../extensions/execute-progress.ts";
 import { StoreError } from "../../extensions/pitako-store.ts";
+import { isContinuationBudgetCode } from "./budget.ts";
+import { readBacklog } from "./loop.ts";
 
 type Inspection = { root: string; id: string; source: string; part?: string; context?: string; agentDir?: string; lines: string[] };
 function emitBounded(run: Inspection, value: unknown) {
@@ -89,7 +91,16 @@ export async function inspect(argv: string[]): Promise<string> {
           timeoutRecovery = boundExecuteTimeoutProjection(observed.root, context);
           selectionRecovery = readExecuteSelectionReplay(observed.root, admitted);
           haltOriginal = retainedExecuteHalt(observed.root, admitted);
-        } else initialAdvance = readInitialAdvanceReplay(observed.root, context, observed);
+        } else {
+          initialAdvance = readInitialAdvanceReplay(observed.root, context, observed);
+          if (!initialAdvance) {
+            // A fresh invocation has no cursor to retain a halt; reject an oversized backlog
+            // before it can dispatch the first advance. Other backlog errors stay with prepare.
+            try { readBacklog(observed.root, id); } catch (error) {
+              if (error instanceof StoreError && isContinuationBudgetCode(error.code)) throw error;
+            }
+          }
+        }
       } catch (error) {
         if (!(error instanceof StoreError)) throw error;
         storeFailure = { code: error.code, reason: error.message };
