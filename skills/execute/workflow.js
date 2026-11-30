@@ -1504,9 +1504,9 @@ function updateTimeouts() {
     since: { loop: loop?.number ?? 0, attempt: loop?.attempt?.number ?? 0 } };
   return save();
 }
-function effectiveGates(gates) {
+function effectiveGates(gates, gateFloorMs = effectiveTimeouts().gateFloorMs) {
   return gates.map(gate => ({ ...gate,
-    timeoutMs: Math.max(gate.timeoutMs ?? 1800000, effectiveTimeouts().gateFloorMs) }));
+    timeoutMs: Math.max(gate.timeoutMs ?? 1800000, gateFloorMs) }));
 }
 function gateTaskFor(task) {
   return { id: task.id, gates: effectiveGates(task.gates ?? task.checks.map(check => ({
@@ -1540,6 +1540,8 @@ function gateTimeoutHalt(descriptor, step, launchedMs, result, closingLoop = loo
 function haltGateTimeout(descriptor, step, launchedMs, result) {
   descriptor.gate.timeout = true;
   loop.halt = gateTimeoutHalt(descriptor, step, launchedMs, result);
+  // After a final receipt commits, renewal is bound to its selection, not the prior reuse source.
+  if (step === "final-acceptance") delete dispatchedAction.input;
   // Bind the actual deadline independently of higher options saved on relaunch.
   dispatchedAction.gateTimeoutMs = launchedMs;
   const ref = loop.halt.ref;
@@ -1951,6 +1953,9 @@ function loopIO(slot, input, owner = loop) {
   const pending = owner[slot] ??= { key: slot === "baselineIO" ? `${input.intent.key}.baseline` : `${key}.l${loop.number}.${slot}${slot === "selection" && loop.directorRetry ? ".d1" : ""}`, retry: 0, stage: "intention" };
   const maxRetries = 2;
   const retryKey = retry => pending.key + (retry ? `.r${retry}` : "");
+  if (slot === "finishDrain" && loop.finalRejectionDrainDigest &&
+      canonicalDigest(input) !== loop.finalRejectionDrainDigest)
+    throw new Error("Reconstructed final selection rejection drain differs from its retained intention.");
   if (["close", "drain"].includes(input.operation) && pending.stage !== "receipt")
     dispatchedAction = { kind: "pending", op: input.operation, opKey: pending.key,
       ...(input.operation === "drain" && input.refs ? { input: clone(input.refs.input) } : {}),
@@ -2110,6 +2115,8 @@ function loopIO(slot, input, owner = loop) {
       if (input.operation === "drain" && input.refs) return receipt;
       if (["advance", "selection", "close", "drain"].includes(input.operation)) {
         receiptReference(receipt);
+        if (slot === "finishDrain")
+          for (const name of loop.finalRejectionSources ?? []) inFlight.delete(name);
         pending.receipt = receipt; pending.stage = "receipt";
         return save().then(() => receipt);
       }
@@ -3138,15 +3145,16 @@ function acceptanceResults(closingLoop = loop) {
   }
   return { blocking, excepted };
 }
-function finalAcceptanceHalt(code, reused, results) {
+function finalAcceptanceHalt(code, { reused, rerunOf }, results) {
   return { status: "blocked", code, reason: excerpt(code === "repeat-acceptance"
-    ? `Repeated final acceptance from loop ${reused.loop} (${reused.gateKey}) still fails: ${results}`
+    ? reused ? `Repeated final acceptance from loop ${reused.loop} (${reused.gateKey}) still fails: ${results}`
+      : `Final acceptance still fails after a fresh rerun of loop ${rerunOf.loop} (${rerunOf.gateKey}): ${results}`
     : `Final acceptance environment failure: ${results}`) };
 }
 function retainFinalAcceptanceHalt(code, receipt, failures) {
   const { key, runId } = loop.finalAttempt.gate.ref;
   inFlight.set(key, { key, runId, role: "loop-io" });
-  loop.halt = finalAcceptanceHalt(code, receipt.reused,
+  loop.halt = finalAcceptanceHalt(code, receipt,
     failures.map(gate => `${gate.id}: ${gate.status} (${gate.logRef})`).join("; "));
 }
 function acceptanceBrief() {
@@ -3651,11 +3659,17 @@ function sealAndAdmit(result, descriptor, task, recoveryRef, statusRef) {
       return checkpointFallback(result, nativeReference(descriptor.key, result), task);
     }
     if (observed.outcome === "mismatch") {
+      const mode = value => value === null || Number.isInteger(value) && value >= 0 && value <= 0o777;
       if (fields !== "candidate,kind,outcome,paths,v" || !Array.isArray(observed.paths) ||
-          !observed.paths.length || observed.paths.length > 10 || observed.paths.some(entry =>
-            !same(Object.keys(entry).sort(), ["actual", "journaled", "partiallyApplied", "path"]) || !text(entry.path) ||
-            ![entry.actual, entry.journaled].every(hash => hash === null || /^[a-f0-9]{64}$/.test(hash)) ||
-            typeof entry.partiallyApplied !== "boolean"))
+          !observed.paths.length || observed.paths.length > 10 || observed.paths.some(entry => {
+            if (!entry || !text(entry.path) || typeof entry.partiallyApplied !== "boolean" ||
+                ![entry.actual, entry.journaled].every(hash => hash === null ||
+                  typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash))) return true;
+            const keys = Object.keys(entry).sort();
+            return !same(keys, ["actual", "journaled", "partiallyApplied", "path"]) &&
+              !(same(keys, ["actual", "actualMode", "journaled", "journaledMode", "partiallyApplied", "path"]) &&
+                mode(entry.journaledMode) && mode(entry.actualMode));
+          }))
         throw nativeBarrier("Invalid checkpoint mismatch observation.", ref);
       const producer = groupedSeal ? descriptor.close?.ref : ref;
       loop.halt = checkpointIntegrityHalt(observed, producer ?? ref);
@@ -4678,7 +4692,8 @@ function replayFinalGateTimeout(cursor) {
     const packet = metadata.timeoutProjection;
     const saved = packet?.finalGateTimeout;
     const original = metadata.retainedAnalyses.find(item => item.key === producer?.key && item.runId === producer.runId);
-    if (!saved || !producer || saved.finalGate.producer !== producer.key ||
+    if (!saved || !producer || saved.finalGate.producer !== producer.key &&
+        !(saved.receipt.rerunOf && original?.replayedGateDigest === saved.finalGate.digest) ||
         !same(packet.head, cursor.head) || packet.storeId !== cursor.storeId ||
         !same(action.input, saved.selectionInput) ||
         !original?.gate || canonicalDigest(original.gate) !== original.witnessDigest ||
@@ -4877,8 +4892,8 @@ function replayReviewerTimeout(cursor) {
 function finalDrainInput(cursor, expectedHead = cursor.head) {
   const { action } = cursor;
   return { operation: "drain", root: cursor.root, invocation: cursor.invocation, key: action.opKey,
-    storeId: cursor.storeId, scope: `exec:${cursor.invocation}.e${cursor.epoch}`, expectedHead,
-    refs: { input: action.input } };
+    storeId: cursor.storeId, scope: `exec:${cursor.invocation}.e${cursor.epoch}`, expectedHead: clone(expectedHead),
+    refs: { input: clone(action.input) } };
 }
 function admitFinalDrain(cursor, receipt) {
   const drain = receipt?.replayedDrain;
@@ -4899,14 +4914,30 @@ function replayFinalDrain(cursor, producer) {
   if (!recorded && action.drainDigest)
     input.refs.drain = { digest: action.drainDigest, producer: producer
       ? { key: producer.key, runId: producer.runId } : null };
-  return replayLoopIO(childKey, input).then(({ receipt }) => ({ replayedDrain: admitFinalDrain(cursor, receipt) }));
+  // A local rejection has no selection row to anchor its final drain before launch.
+  const director = cursor.loop.phase === "director" && boundInspectorDirector(cursor);
+  if (input.refs.drain?.producer === null && director) input.refs.unlaunched = true;
+  return replayLoopIO(input.refs.unlaunched ? `${action.opKey}.unlaunched` : childKey, input).then(({ receipt }) => {
+    if (!input.refs.unlaunched || receipt.unlaunchedDrain !== action.opKey)
+      return { replayedDrain: admitFinalDrain(cursor, receipt) };
+    const inspector = cursor.inFlight.findLast(ref => ref.role === "execution-inspector");
+    return replayCursorAdmission({ ...cursor, halt: null,
+      action: { kind: "launched", ...(inspector ?? director), input: action.input } }).then(restored => {
+      if (!restored.loop?.replayedSelectionFailure?.local)
+        throw new Error("Unlaunched final drain lacks its exact local selection rejection.");
+      restored.loop.finalRejectionDrainDigest = action.drainDigest;
+      return restored;
+    });
+  });
 }
 function finishFinalDrain(retainedCursor, { receipt, drain }) {
+  const director = retainedCursor.loop.phase === "director" && boundInspectorDirector(retainedCursor);
   const cursor = { ...retainedCursor, head: receipt.head, halt: null, action: { kind: "terminal" },
     backlogDigest: drain.backlogDigest ?? retainedCursor.backlogDigest,
     budget: { ...retainedCursor.budget, rejectedKeys: retainedCursor.budget.rejectedKeys.filter(
       digest => digest !== canonicalDigest(drain.key)) },
-    inFlight: retainedCursor.inFlight.filter(ref => ref.key.replace(/\.r\d+$/, "") !== drain.key) };
+    inFlight: retainedCursor.inFlight.filter(ref => ref.key.replace(/\.r\d+$/, "") !== drain.key &&
+      !(director && (ref.key === director.key || ref.role === "execution-inspector"))) };
   return persistState(stateKey, cursor).then(() => {
     const status = drain.outcome === "complete" ? "complete" : "partial";
     return { ...cursorDisposition(cursor, status, "Final drain admitted from its committed receipt."),
@@ -5083,7 +5114,17 @@ function replayDirectorSelection(cursor, inspection, observedDirector) {
             restored.head = cursor.head;
             restored.requestObservation = requestObservation;
             Object.assign(restored.loop, { plan, usage, analysisCalls, recoveries: receipt.selectionFailure.recoveries ?? [],
-              ...(previous ? { directorRetry: previous } : {}), replayedSelectionFailure: { reason, replayRejected } });
+              ...(previous ? { directorRetry: previous } : {}),
+              replayedSelectionFailure: { reason, replayRejected, local: receipt.selectionFailure.local === true } });
+            if (receipt.selectionFailure.local) {
+              dispatchedAction = clone(cursor.action);
+              restored.recoverySeq = Math.max(restored.recoverySeq, ...restored.loop.recoveries.map(recovery =>
+                Number(recovery.ref.key.match(/\.recover(\d+)$/)?.[1] ?? 0)));
+              for (const field of ["retired", "analysisGenerations"])
+                if (receipt.selectionFailure[field]) restored.loop[field] = receipt.selectionFailure[field];
+              const demand = analysisCalls?.findLast(call => call.key.endsWith(".demand-observation") && !call.barrier);
+              if (demand) retainDemandObservation(restored, cursor.loop.number, demand.ref);
+            }
             return restored;
           });
         }
@@ -5150,8 +5191,8 @@ function replayCommittedHalt(cursor) {
       : original?.worker ? {
       status: "blocked", code: "semantic-block", reason: excerpt(original.worker.diagnosis), ref: original.worker.ref,
     } : original?.needsDecision ? needsDecisionHalt(original.needsDecision)
-      : original?.acceptance && (cursor.halt.stage !== "repeat-acceptance" || original.acceptance.reused)
-        ? finalAcceptanceHalt(cursor.halt.stage, original.acceptance.reused, original.acceptance.results) : null;
+      : original?.acceptance && (cursor.halt.stage !== "repeat-acceptance" || original.acceptance.reused || original.acceptance.rerunOf)
+        ? finalAcceptanceHalt(cursor.halt.stage, original.acceptance, original.acceptance.results) : null;
     if (observation.binding !== cursor.admissionBinding || !halt ||
         halt.code !== (cursor.halt.stage === "native-settlement" ? "native-barrier" : cursor.halt.stage) ||
         canonicalDigest(halt) !== cursor.halt.digest)
@@ -5222,7 +5263,8 @@ function restoreFinalAcceptance(cursor, saved, gateRef, admissionObservation, ac
         selection, selectionReference, requestObservation } = saved;
       const admission = P?.prompt.admission, execution = P?.prompt.execution;
       const startedAt = committedLoopOpen(cursor.loop.number, P);
-      const gateTask = { id: "final-acceptance", gates: selection?.acceptance, metric: null };
+      const gateTask = { id: "final-acceptance", metric: null,
+        gates: Array.isArray(selection?.acceptance) ? effectiveGates(selection.acceptance, cursor.timeouts.gateFloorMs) : undefined };
       const anchored = same(head, cursor.head) || head?.seq > cursor.head.seq &&
         (same(predecessor, cursor.head) || same(selectionHead, cursor.head));
       if (!admission || !execution?.plan?.ref || startedAt === undefined || !matchesCursorRequest(cursor) ||
@@ -7052,6 +7094,7 @@ ${Array.isArray(config.originalProblem?.criteria) ? `ORIGINAL PROBLEM: criteria 
 Optionally designate gates and acceptance commands with verifies: [positive criterion numbers]. Only current workflow gate receipts update the advisory notice.` : ""}
 An optional acceptance: [{id, command, cwd, verifies?, exception?: {humanRef, reason}}] field carries the complete procedure from the spec, GATES.md and AGENTS.md.
 It is REQUIRED and non-empty to initialize a backlog. Later replacement requires your reason, retained in acceptanceHistory.
+Final acceptance limits: ${FINAL_ACCEPTANCE_COUNT_MAX} commands, ${FINAL_ACCEPTANCE_ID_BYTES_MAX} serialized UTF-8 bytes total for IDs, and ${FINAL_ACCEPTANCE_MAX} serialized UTF-8 bytes for the complete definitions. Merge commands to fit.
 An exception is allowed only when a current HUMAN in the view exempts that command; humanRef is that post's id. At least one entry stays blocking.
 Do not run the acceptance commands; the final phase runs them.
 Publish one selection with the native output binding then END. Native permissions and Stop apply.`,
@@ -7083,12 +7126,18 @@ Publish one selection with the native output binding then END. Native permission
       let applied;
       let rejectionArchive;
       let transport;
+      let checkingProposal = false;
       try {
         if (replayedFailure) {
           delete loop.replayedSelectionFailure;
           throw Object.assign(new Error(replayedFailure.reason), {
             selectionRejected: true, replayRejected: replayedFailure.replayRejected,
           });
+        }
+        if (!replayedSelection && Array.isArray(activePlan.acceptance)) {
+          checkingProposal = true;
+          assertFinalAcceptanceSelectionBudget(activePlan.acceptance);
+          checkingProposal = false;
         }
         if (loop.selection?.stage === "receipt") assertSelection();
         if (!replayedSelection && text(activePlan.select))
@@ -7144,6 +7193,22 @@ Publish one selection with the native output binding then END. Native permission
           const receipt = await loopIO("finishDrain", finalDrainInput(executeCursor()), invocation);
           const cursor = executeCursor();
           return await finishFinalDrain(cursor, admitFinalDrain(cursor, receipt, null));
+        }
+        if (invocation.consumedLoops >= maxCycles()) {
+          // No selection writer reserved a drain. Persist the gap via the ordinary drain
+          // before saving a terminal cursor that would skip it on relaunch.
+          if (checkingProposal || replayedFailure?.local) {
+            const { ref: director, recoverySource } = loop.plan;
+            const inspector = recoverySource?.ref?.key !== director.key ? recoverySource?.ref : undefined;
+            const refs = [[director, "execution-director"], [inspector, "execution-inspector"]];
+            loop.finalRejectionSources = refs.flatMap(([ref, role]) => {
+              if (!text(ref?.runId)) return [];
+              inFlight.set(ref.key, { key: ref.key, runId: ref.runId, role });
+              return [ref.key];
+            });
+          }
+          queueSeal(frozenLoopArchive(true));
+          return await finish("partial", `${maxCycles()} authorized loops consumed; remaining work requires new human authorization.`);
         }
         await save(); loopReport("gaps", diagnostic); continue;
       }
@@ -7555,6 +7620,11 @@ Return structured_output after all owned journaled writes settle.`,
         await save(); return finish("blocked", loop.halt.reason);
       }
       if (!currentAcceptance()) {
+        const failures = acceptanceResults().blocking.filter(gate => gate.status !== "pass" || gate.exit !== 0);
+        if (receipt.rerunOf && !receipt.mutated && failures.length && same(candidate(receipt.after), currentCandidate)) {
+          retainFinalAcceptanceHalt("repeat-acceptance", receipt, failures);
+          await save(); return finish("blocked", loop.halt.reason);
+        }
         const failed = acceptanceResults().blocking.filter(gate => gate.status === "fail");
         if (failed.length) await recordFinalGaps("acceptance", failed.map(gate => ({
           reason: `Final acceptance gate ${gate.id} failed (exit ${gate.exit}): ${gate.logRef}`,

@@ -148,6 +148,11 @@ export function captureBaseline({ intent }: { intent: CheckpointIntent }) {
 function imageDigest(value: Image): CheckoutDigest {
   return value === null ? null : { hash: createHash("sha256").update(Buffer.from(value.bytes, "base64")).digest("hex"), mode: 0o100000 | value.mode };
 }
+function mismatchPath(path: string, journaled: CheckoutDigest, actual: CheckoutDigest, partiallyApplied = false) {
+  return { path, journaled: journaled?.hash ?? null, actual: actual?.hash ?? null, partiallyApplied,
+    journaledMode: journaled === null ? null : journaled.mode & 0o777,
+    actualMode: actual === null ? null : actual.mode & 0o777 };
+}
 function attribution(intent: CheckpointIntent, files: Manifest["files"], restored: Manifest["files"] = []) {
   // Legacy manifests remain readable; all new workflow dispatches bind a baseline.
   if (!intent.baseline) return;
@@ -158,16 +163,18 @@ function attribution(intent: CheckpointIntent, files: Manifest["files"], restore
     throw new Error("Dispatch baseline HEAD/index changed.");
   const expected = new Map(Object.entries(baseline.files));
   for (const file of restored) expected.set(file.path, imageDigest(file.image));
-  for (const file of files) if (!equal(imageDigest(file.image), expected.get(file.path) ?? null))
-    throw Object.assign(new Error(`First-touch preimage differs from dispatch baseline: ${file.path}`), {
-      attributionPaths: [{ path: file.path, journaled: expected.get(file.path)?.hash ?? null,
-        actual: imageDigest(file.image)?.hash ?? null, partiallyApplied: false }] });
+  for (const file of files) {
+    const journaled = expected.get(file.path) ?? null, actual = imageDigest(file.image);
+    if (!equal(actual, journaled))
+      throw Object.assign(new Error(`First-touch preimage differs from dispatch baseline: ${file.path}`), {
+        attributionPaths: [mismatchPath(file.path, journaled, actual)] });
+  }
   const current = new Map(Object.entries(checkoutSnapshot(intent.association.root).files)), journaled = new Set(files.map(file => file.path));
   for (const file of new Set([...expected.keys(), ...current.keys()])) {
-    if (!equal(expected.get(file) ?? null, current.get(file) ?? null) && !journaled.has(file))
+    const before = expected.get(file) ?? null, actual = current.get(file) ?? null;
+    if (!equal(before, actual) && !journaled.has(file))
       throw Object.assign(new Error(`Unjournaled candidate change: ${file}`), {
-        attributionPaths: [{ path: file, journaled: expected.get(file)?.hash ?? null,
-          actual: current.get(file)?.hash ?? null, partiallyApplied: false }] });
+        attributionPaths: [mismatchPath(file, before, actual)] });
   }
 }
 function index(root: string) { return hash(gitRead(root, "ls-files", "--stage", "-z")); }
@@ -820,13 +827,12 @@ function observeOrSeal(intent: CheckpointIntent, kind: SealerRequest["kind"], re
     for (const file of current.manifest.files) expected.set(file.path, file.image);
     for (const step of current.steps) for (const entry of step) expected.set(entry.path, entry.after);
   }
-  const sha256 = (value: Image) => value === null ? null : createHash("sha256").update(Buffer.from(value.bytes, "base64")).digest("hex");
   const paths = [...expected.keys()].flatMap(filePath => {
     const file = { path: filePath };
     const actual = image(root, file.path), journaled = expected.get(file.path)!;
     const pending = (current?.steps ?? steps).at(-1)?.find(entry => entry.path === file.path);
-    return equal(actual, journaled) ? [] : [{ path: file.path, journaled: sha256(journaled), actual: sha256(actual),
-      partiallyApplied: !!pending && equal(actual, pending.before) && !equal(pending.before, pending.after) }];
+    return equal(actual, journaled) ? [] : [mismatchPath(file.path, imageDigest(journaled), imageDigest(actual),
+      !!pending && equal(actual, pending.before) && !equal(pending.before, pending.after))];
   });
   if (paths.length) return { ...base, outcome: "mismatch" as const, paths: paths.slice(0, 10) };
   const restoration = restored ? { restored: { ...restored, restoredRef: path.join(selectedDirectory, "restored.json") } } : {};
@@ -853,9 +859,9 @@ function observeOrSeal(intent: CheckpointIntent, kind: SealerRequest["kind"], re
     if (kind === retainedKind && !differing.length && equal(point.intent, intent))
       return { ...base, candidate: { head: point.candidate.head, fingerprint: point.candidate.fingerprint },
         outcome: "sealed" as const, checkpointRef: ref, digest: hash(readFileSync(ref, "utf8")), position: point.position, ...restoration };
-    return { ...base, outcome: "mismatch" as const, paths: (differing.length ? differing : activeFiles).slice(0, 10).map(file => ({
-      path: file.path, journaled: sha256(point.files.find(entry => entry.path === file.path)?.image ?? null),
-      actual: sha256(image(root, file.path)), partiallyApplied: false })) };
+    return { ...base, outcome: "mismatch" as const, paths: (differing.length ? differing : activeFiles).slice(0, 10).map(file =>
+      mismatchPath(file.path, imageDigest(point.files.find(entry => entry.path === file.path)?.image ?? null),
+        imageDigest(image(root, file.path)))) };
   }
   if (kind === null) return { ...base, outcome: "observed" as const, ...restoration };
   const sealed = seal(intent, kind, true, restoredFiles, current?.manifest.files);
@@ -873,7 +879,7 @@ export const sealCheckpointRequest = operation((request: SealerRequest) => {
     const observed = checkoutEvidence(request.intent.association.root);
     return { v: 1 as const, kind: request.kind, outcome: "mismatch" as const,
       candidate: { head: observed.head, fingerprint: observed.fingerprint },
-      paths: error.attributionPaths as { path: string; journaled: string | null; actual: string | null; partiallyApplied: boolean }[] };
+      paths: error.attributionPaths as ReturnType<typeof mismatchPath>[] };
   }
 }, true);
 

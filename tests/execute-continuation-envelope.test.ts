@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { buildExternalCliPrompt } from "../node_modules/pi-subagents/src/runs/shared/external-cli-runner.js";
 import { BOARD_VIEW_AUTHORITY, openBoard, viewBudget } from "../extensions/board/store.ts";
 import { repositoryIdentity } from "../extensions/board/workspace.ts";
 import { canonicalDigest } from "../extensions/canonical.mjs";
@@ -10,7 +11,7 @@ import { restoreClosingArchiveBody, taskReviewProjection } from "../extensions/e
 import { digest } from "../extensions/spec-plans.ts";
 import {
   ACCEPTANCE_HISTORY_ENTRIES_MAX, ACCEPTANCE_HISTORY_MAX, ADVANCE_DRAIN_MAX, A_max, CANCELLED_SCOPE_MAX,
-  CLOSING_COMPLIANCE_INVENTORY_MAX, CLOSING_REVIEW_INVENTORY_MAX, DEMAND_OBSERVATION_MAX, FINAL_ACCEPTANCE_MAX, FOLDED_GATE_TAIL_MAX,
+  CLOSING_COMPLIANCE_INVENTORY_MAX, CLOSING_REVIEW_INVENTORY_MAX, DEMAND_OBSERVATION_MAX, EXECUTE_TRANSPORT_MAX, FINAL_ACCEPTANCE_MAX, FOLDED_GATE_TAIL_MAX,
   GATE_TASK_MAX, GROUPED_BOARD_VIEW_MAX, LOOP_SUMMARIES_MAX, LOOP_SUMMARY_TEXT_MAX,
   REQUEST_OBSERVATION_MAX, REQUEST_PAGE_MAX, SELECTED_TASK_MAX, SETTLEMENT_REMAINING_UNITS, TASK_DELTA_PATHS_MAX, TASK_REVIEW_PROJECTION_MAX, W_MAX,
   continuationBytes, selectedTaskProjection, unpackSelectedTask,
@@ -132,6 +133,18 @@ function checkedOutput(operation: string, receipt: Record<string, unknown>) {
   expect(raw).toMatch(/^[\x00-\x7f]+$/);
   expect(Buffer.byteLength(raw), operation).toBeLessThanOrEqual(61_440);
   return JSON.parse(raw);
+}
+
+function runCheckoutObserver(root: string, request: unknown) {
+  const { exitCode, stdout, stderr } = Bun.spawnSync(["node", "--import", gitFakeBootstrap,
+    path.resolve("skills/execute/observe.mjs")], {
+    cwd: root, env: { ...process.env, NODE_COMPILE_CACHE: path.join(root, ".pi", "compile-cache") },
+    stdin: Buffer.from(buildExternalCliPrompt("Fixed actual-cwd observer", JSON.stringify(request))),
+    stdout: "pipe", stderr: "pipe", timeout: 4000,
+  });
+  expect(exitCode, stderr.toString()).toBe(0);
+  expect(stdout.byteLength).toBeLessThanOrEqual(EXECUTE_TRANSPORT_MAX);
+  return { output: JSON.parse(stdout.toString()), stdout };
 }
 
 function resultOf(output: ReturnType<typeof checkedOutput>, operation: string) {
@@ -597,8 +610,8 @@ test("transportOutput fits a committed pre-cap advance cancellation replay at th
   expect(store.readRecords(storeScope)).toEqual(beforeReplay);
 });
 
-test("transportOutput fits advance and closing replay with maximal inventories and summaries", async () => {
-  const host = fixture(spec);
+test("observe.mjs and closing replay fit maximal final inventories and summaries", async () => {
+  const host = fixture(spec, { realCheckout: true });
   const { root } = host;
   const { advance, drainSteps, key, loop: advanceLoop, page, scope, startedAt, summaries, summaryBody, view } =
     await maximalAdvanceEnvelope(host);
@@ -632,11 +645,13 @@ test("transportOutput fits advance and closing replay with maximal inventories a
     missionId: nativeRunId(invocation), missionPath: path.join(root, ".pi/subagents/native-missions/native-mission.json") };
   admitExecuteRoot(root, invocation, { association, models: { ...models, taskReviewer: evaluation.model, taskSynthesis: evaluation.model },
     admissionBinding: hash, amendments: [], revivalContextPeak: 0, startedAt, timeouts: null });
-  const acceptance = maxAcceptance([{ id: "typecheck", command: "bun run typecheck", cwd: root },
-    { id: "test", command: "bun run test", cwd: root }]);
+  const acceptance = maxAcceptance(([
+    ["typecheck", "bun run typecheck"], ["test", "bun run test"], ["diff", "git diff --check"],
+    ["focused", "bun test tests/execute-loop.test.ts"], ["docs", "test -s README.md"], ["manifest", "test -s package.json"],
+  ] as const).map(([id, command]) => ({ id, command, cwd: root })));
   const acceptanceHistory = maxAcceptanceHistory(acceptance);
   const gate = { before: candidate, after: candidate, mutated: false, metric: null,
-    gates: acceptance.map(({ id }) => ({ id, status: "pass", exit: 0, ms: 12_345, tail: "g".repeat(2046), logRef: hash })),
+    gates: acceptance.map(({ id }) => ({ id, status: "pass", exit: 0, ms: 12_345, tail: "g".repeat(512), logRef: hash })),
     progress: { nonImproving: 0, last5: [{ value: null, best: null, fingerprint: candidate.fingerprint,
       gatesPassed: acceptance.length, gatesTotal: acceptance.length }], stalls: 0 }, stalled: false, contextPeak: null };
   const gateReceipt = { ...gate, view: maxView(viewBudget(continuationBytes(gate) + ',"view":'.length)) };
@@ -671,7 +686,7 @@ test("transportOutput fits advance and closing replay with maximal inventories a
     }));
     assessments[0]!.reason += "x".repeat(CLOSING_REVIEW_INVENTORY_MAX - continuationBytes(assessments));
     expect(continuationBytes(assessments)).toBe(CLOSING_REVIEW_INVENTORY_MAX);
-    const review = { status: "completed", phase: "synthesis", verdict, reason: "g".repeat(216) + "\x01".repeat(144),
+    const review = { status: "completed", phase: "synthesis", verdict, reason: "é".repeat(108) + "\x01".repeat(144),
       unresolved: verdict === "clear" ? [] : assessments, nativeFailure: null,
       references: reviewRefs.map(ref => ({ ...ref, barrier: null, reused: false })) };
     const integratedReview = { version: 3, namespace, query: JSON.stringify(candidate), revision: 1,
@@ -699,25 +714,49 @@ test("transportOutput fits advance and closing replay with maximal inventories a
     } };
     commitExecute(root, invocation, `review-originals:${base}.reviewOriginals`, canonicalDigest(seed), "review-originals", { archiveSeed: seed });
     const record = closingArchive(seed, compliance, { input: 12_345, output: 12_345, cacheRead: 123_456, cacheWrite: 12_345 });
-    record.body.observation = { version: 1, ok: true, root, commonDir: association.commonDir, checkout: candidate };
+    const observation = { version: 1, ok: true, root, commonDir: association.commonDir, checkout: candidate };
+    const expected = loop;
+    const observe = (archive: typeof record) => runCheckoutObserver(root,
+      { expected: { invocation, ...expected }, body: { record: archive } });
+    let addedBytes = 0;
     if (verdict === "material-gaps") {
       // A legacy inventory can fit as an archive body yet overflow the replay,
       // after the committed source fields have been taken out of the wire.
       const before = stored.store.readRecords(stored.scope);
-      const wire = closingAdvancePacket(before.records, stored.store.read(stored.scope, before.head).P, before.identity, record.body);
-      const reason = assessments[0]!.reason + "x".repeat(61_440 - continuationBytes(wire) + 1_024);
+      const wire = closingAdvancePacket(before.records, stored.store.read(stored.scope, before.head).P, before.identity,
+        { ...record.body, observation });
+      addedBytes = EXECUTE_TRANSPORT_MAX - continuationBytes(wire) + 1_024;
+      const reason = assessments[0]!.reason + "x".repeat(addedBytes);
       const oversized = { ...record, body: { ...record.body, review: {
         ...review, unresolved: [{ ...assessments[0], reason }, ...assessments.slice(1)],
       } } };
-      expect(() => appendLedger(root, invocation, { expected: loop, record: oversized })).toThrow(expect.objectContaining({ code }));
+      const { output: rejected } = observe(oversized);
       expect(stored.store.readRecords(stored.scope)).toEqual(before);
+      expect(verifyLedger(root, invocation, loop)).toHaveLength(loop.count);
+      expect(rejected).toMatchObject({ ok: false, code, reason: expect.stringContaining("UTF-8 bytes") });
     }
-    const publication = { expected: loop, record };
-    loop = appendLedger(root, invocation, publication);
+    const cut = observe(record);
+    expect(cut.output, cut.stdout.toString().slice(0, 512)).toMatchObject(observation);
+    // The full reason appears in the live archive, even though the summaries truncate it.
+    if (addedBytes) expect(cut.stdout.byteLength + addedBytes).toBeGreaterThan(EXECUTE_TRANSPORT_MAX);
+    const published = stored.store.readRecords(stored.scope);
+    const retained = verifyLedger(root, invocation, cut.output.ledger).at(-1)!;
+    const measured = closingAdvancePacket(published.records, stored.store.read(stored.scope, published.head).P,
+      published.identity, retained.body);
+    expect(continuationBytes({ ...observation, ledger: cut.output.ledger,
+      summaries: loopSummaries(root, invocation, cut.output.ledger), store: measured }) + 1).toBe(cut.stdout.byteLength);
+    if (verdict === "clear") {
+      // Lose the first stdout after the child commits, before the caller admits it.
+      expect(observe(record).stdout.equals(cut.stdout)).toBe(true);
+      expect(stored.store.readRecords(stored.scope)).toEqual(published);
+    }
+    loop = cut.output.ledger;
+    record.body.observation = observation;
     const finish = commitFinishDrain(root, number);
     const prefix = stored.store.read(stored.scope, finish.head);
-    const retained = verifyLedger(root, invocation, loop).at(-1)!;
-    const output = checkedOutput("advance", closingAdvancePacket(prefix.records, prefix.P, prefix.identity, retained.body));
+    const replay = transportOutput("advance", closingAdvancePacket(prefix.records, prefix.P, prefix.identity, retained.body));
+    expect(Buffer.byteLength(replay)).toBeLessThanOrEqual(EXECUTE_TRANSPORT_MAX);
+    const output = JSON.parse(replay);
     const closing = output.P.prompt.closing;
     const source = closingArchiveSource(prefix.records, number)!;
     expect(closing).toMatchObject({ body: { acceptance }, source: source.ref });
@@ -732,12 +771,38 @@ test("transportOutput fits advance and closing replay with maximal inventories a
       .toThrow(expect.objectContaining({ code: "execute-continuation-integrity" }));
     expect(closing.summaries).toEqual(loopSummaries(root, invocation, loop));
     expectMaxLoopSummaries(closing.summaries.slice(0, -1), LOOP_SUMMARIES_MAX - 1);
-    expect(appendLedger(root, invocation, publication)).toEqual(loop);
+    expect(appendLedger(root, invocation, { expected, record })).toEqual(loop);
     expect(stored.store.readRecords(stored.scope).head).toEqual(finish.head);
     if (verdict === "material-gaps")
       for (const next of [number + 1, number + 2])
         loop = appendLedger(root, invocation, { expected: loop, record: { kind: "loop", loop: next, body: summaryBody } });
   }
+});
+
+test("observe.mjs rejects an oversized non-final envelope before publishing the loop", async () => {
+  const host = fixture(spec);
+  const { root } = host;
+  const { loop, summaryBody } = await maximalAdvanceEnvelope(host);
+  const { store, scope } = executeStore(root, invocation);
+  // Retain a pre-cap advance input whose exact transition inventory leaves room
+  // for the ledger projection, but not for the observer's outer summaries.
+  const tip = store.readRecords(scope);
+  const key = `invoke-${invocation}.l${LOOP_SUMMARIES_MAX + 1}.nextAdvance`;
+  const request = { key, prepare: { loop: LOOP_SUMMARIES_MAX + 2 }, loopStartedAt: 1_790_000_000_000,
+    transition: { tasks: Object.fromEntries(Array.from({ length: 930 }, (_, index) =>
+      [`follow-up-task-${index}`, { completed: false, cancel: null }])) } };
+  expect(store.commit(scope, tip.head, `operation:${key}`, canonicalDigest(request),
+    () => ({ kind: "operation", body: { operation: "advance", request } })).outcome).toBe("appended");
+  const before = store.readRecords(scope);
+  const P = store.read(scope, before.head).P;
+  expect(continuationBytes(P)).toBeLessThan(EXECUTE_TRANSPORT_MAX);
+  expect(continuationBytes(P) + continuationBytes(loopSummaries(root, invocation, loop))).toBeGreaterThan(EXECUTE_TRANSPORT_MAX);
+  const { output } = runCheckoutObserver(root, { expected: { invocation, ...loop },
+    body: { record: { kind: "loop", loop: LOOP_SUMMARIES_MAX + 1, body: { kind: "task", ...summaryBody } } } });
+  expect(store.readRecords(scope).head, JSON.stringify(output)).toEqual(before.head);
+  expect(verifyLedger(root, invocation, loop)).toHaveLength(loop.count);
+  expect(output).toMatchObject({ ok: false, code: "execute-continuation-budget:advance",
+    reason: expect.stringContaining("UTF-8 bytes") });
 });
 
 test.each([0, 1])("closing review inventory checks the cap + %i bytes before publishing originals", async excess => {

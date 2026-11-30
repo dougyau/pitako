@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -23,6 +23,7 @@ import { processBudget, expectProcessBudget } from "./fixtures/process-budget.ts
 import { gitFakeBootstrap } from "./fixtures/git-fake-env.ts";
 import { openSqliteSync } from "../extensions/board/sqlite.ts";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
+import { checkpointMismatchReason } from "../skills/execute/halt-evidence.mjs";
 const sealerPrompt = "Fixed checkpoint sealer; stdin is a JSON {v, intent, kind, restoreSources?} request.";
 
 const roots: string[] = [];
@@ -158,6 +159,29 @@ test.each(["unit", "pause"] as const)("retained %s seal rejects a different kind
   expect(readFileSync(first.value.checkpointRef, "utf8")).toBe(bytes);
 });
 
+test("retained seal reports a mode-only conflict with the journaled checkout", () => {
+  const f = fixture(); f.capture();
+  applyCheckpoint(f.intent, [{ path: "owned", image: { bytes: Buffer.from("after").toString("base64"), mode: 0o755 } }]);
+  const first = f.run("unit");
+  expect(first.status, first.stderr).toBe(0);
+  const { checkpointRef } = first.value;
+  const point = JSON.parse(JSON.parse(readFileSync(checkpointRef, "utf8")).data);
+  // Supply an intact but conflicting retained original. The live file must
+  // agree with the journal or it would only exercise the earlier diff check.
+  point.files[0].image.mode = 0o644;
+  const data = JSON.stringify(point), retained = JSON.stringify({ data, sha256: sha(data) });
+  writeFileSync(checkpointRef, retained);
+  const result = f.run("unit");
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.value.outcome).toBe("mismatch");
+  expect(result.value.paths).toEqual([{ path: "owned", journaled: sha("after"), actual: sha("after"),
+    journaledMode: 0o644, actualMode: 0o755, partiallyApplied: false }]);
+  const reason = checkpointMismatchReason(result.value.paths);
+  expect(reason).toContain("mode 0644 → 0755");
+  expect(reason.split("\n")[1]).toBe("Restore the journaled bytes and mode (0644) before starting a new invocation.");
+  expect(readFileSync(checkpointRef, "utf8")).toBe(retained);
+});
+
 test("null verifies without publishing a seal", () => {
   const f = fixture(); f.capture();
   const result = f.run(null); expect(result.status, result.stderr).toBe(0);
@@ -172,13 +196,27 @@ test.each([null, "unit", "pause"] as const)("%s explains a partially applied jou
   expect(result.value).toMatchObject({ outcome: "mismatch", paths: [{ path: "owned", journaled: sha("after"), actual: sha("before"), partiallyApplied: true }] });
 });
 
-test("mismatch reports absence and caps differing paths at ten", () => {
-  const paths = Array.from({ length: 12 }, (_, i) => `file-${i}`), f = fixture(paths); f.capture();
-  for (const file of paths) writeFileSync(path.join(f.root, file), "foreign");
+test("ten mismatch entries fit sealer stdout and a long bytes-only conflict does not hide mode changes", () => {
+  const paths = Array.from({ length: 12 }, (_, i) => i === 0 ? `file-${"a".repeat(180)}` : `file-${i}`), f = fixture(paths);
+  for (const [i, file] of paths.entries()) {
+    writeFileSync(path.join(f.root, file), "same bytes");
+    chmodSync(path.join(f.root, file), i === 9 ? 0o600 : 0o644);
+  }
+  f.capture();
+  writeFileSync(path.join(f.root, paths[0]!), "different bytes");
+  for (const file of paths.slice(1)) chmodSync(path.join(f.root, file), 0o755);
   const result = f.run(null);
-  expect(result.value.paths).toHaveLength(10);
-  expect(result.value.paths[0]).toMatchObject({ journaled: null, actual: sha("foreign") });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.value.outcome).toBe("mismatch");
+  expect(result.value.paths).toEqual(paths.slice(0, 10).map((file, i) => ({
+    path: file, journaled: sha("same bytes"), actual: sha(i === 0 ? "different bytes" : "same bytes"), partiallyApplied: false,
+    journaledMode: i === 9 ? 0o600 : 0o644, actualMode: i === 0 ? 0o644 : 0o755,
+  })));
   expect(Buffer.byteLength(result.stdout)).toBeLessThanOrEqual(60 * 1024);
+  const [diagnostic, recovery] = checkpointMismatchReason(result.value.paths).split("\n");
+  expect(diagnostic).toContain("mode 0644 → 0755");
+  expect(diagnostic).not.toContain("0600");
+  expect(recovery).toBe("Restore the journaled bytes and mode (0644, 0600) before starting a new invocation.");
 });
 
 test("restoration is read from durable artifacts, never executed by the sealer", () => {
@@ -447,7 +485,8 @@ test.each(["complete", "pause", "rejected"])("journal mismatch for %s blocks bef
   expect(output.reason).toContain("src/change1.ts");
   expect(output.reason).toContain("journaled sha256 absence");
   expect(output.reason).toContain("last step partially applied: false");
-  expect(output.reason).toContain("Return the files to their journaled bytes before starting a new invocation");
+  expect(output.reason).toContain("Inspect the checkpoint journal for paths without a journaled mode before starting a new invocation.");
+  expect(output.reason).not.toMatch(/chmod|Restore the journaled bytes and mode/);
   expect(output.reason).not.toMatch(/new mission/i);
   expect(host.current().loop.attempt).not.toHaveProperty("result");
   expect(host.records().filter((row: any) => row.kind === "unit")).toEqual([]);
@@ -925,20 +964,32 @@ test("dispatch map uses checkoutEvidence paths, absence, modes and ignored-outpu
   writeFileSync(path.join(f.root, "owned"), "changed");
   expect(() => captureBaseline({ intent: f.intent })).toThrow("conflicts with retained original");
 });
-test.each(["new", "existing", "deleted", "mode", "preimage", "no-manifest"])("strict dispatch attribution rejects %s changes", mode => {
+test.each(["new", "existing", "deleted", "mode", "preimage", "preimage-mode", "no-manifest"])("strict dispatch attribution rejects %s changes", mode => {
   const f = fixture();
   writeFileSync(path.join(f.root, "other"), "baseline");
+  chmodSync(path.join(f.root, "other"), 0o644);
+  chmodSync(path.join(f.root, "owned"), 0o644);
   dispatchBaseline(f);
   if (mode === "preimage") writeFileSync(path.join(f.root, "owned"), "unjournaled before capture");
+  if (mode === "preimage-mode") chmodSync(path.join(f.root, "owned"), 0o755);
   if (mode !== "no-manifest") { f.capture(); f.change("after"); }
   if (mode === "new" || mode === "no-manifest") writeFileSync(path.join(f.root, "new"), "foreign");
   if (mode === "existing") writeFileSync(path.join(f.root, "other"), "foreign");
   if (mode === "deleted") require("node:fs").unlinkSync(path.join(f.root, "other"));
-  if (mode === "mode") require("node:fs").chmodSync(path.join(f.root, "other"), 0o755);
+  if (mode === "mode") chmodSync(path.join(f.root, "other"), 0o755);
   const result = f.run("unit");
   expect(result.status, result.stderr).toBe(0);
-  expect(result.value).toMatchObject({ outcome: "mismatch", paths: [{ path: mode === "preimage" ? "owned" : mode === "new" || mode === "no-manifest" ? "new" : "other" }] });
+  const file = mode.startsWith("preimage") ? "owned" : mode === "new" || mode === "no-manifest" ? "new" : "other";
+  expect(result.value).toMatchObject({ outcome: "mismatch", paths: [{ path: file }] });
   expect(existsSync(path.join(f.directory, "unit.json"))).toBe(false);
+  if (mode === "mode" || mode === "preimage-mode") {
+    const digest = sha(mode === "mode" ? "baseline" : "before");
+    expect(result.value.paths).toEqual([{ path: file, journaled: digest, actual: digest, partiallyApplied: false,
+      journaledMode: 0o644, actualMode: 0o755 }]);
+    const reason = checkpointMismatchReason(result.value.paths);
+    expect(reason).toContain("mode 0644 → 0755");
+    expect(reason.split("\n")[1]).toBe("Restore the journaled bytes and mode (0644) before starting a new invocation.");
+  }
 });
 test("strict attribution admits same-attempt late paths and ignores build outputs", () => {
   const f = fixture(); writeFileSync(path.join(f.root, ".gitignore"), "build\n"); dispatchBaseline(f);

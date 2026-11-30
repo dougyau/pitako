@@ -18,10 +18,12 @@ export const REQUEST_OBSERVATION_MAX = 48 * 1024;
 export const REQUEST_PAGE_MAX = 4 * 1024;
 // viewBudget(0) minus the full binding Board view leaves GATE_RESERVE.
 // A fresh final receipt needs up to 824 B outside the view and results
-// (64-hex heads/fingerprints, one progress sample, optional reuse with a
+// (64-hex heads/fingerprints, one progress sample, optional reused with a
 // 128-byte producer key). Charge 177 B per empty-tail result before its JSON
 // ID (64-hex logRef, longest status, two 25-byte numbers, and a separator):
 // 824 + 6 * 177 + 162 JSON ID bytes fills GATE_RESERVE.
+// rerunOf is one byte longer than reused but only carries freshly run results
+// (at most 156 B each before the ID, as for timeout renewal below).
 // Timeout renewal has no reuse or checkpoint (contextPeak is null) and carries
 // up to three progress samples. Allow 19 B per value (the longest pass ratio
 // for six gates), although updateProgress leaves the null input value intact.
@@ -327,18 +329,37 @@ export function continuationBudgetThrower(ErrorType: typeof StoreError) {
 }
 export const throwContinuationBudget: (op: string, reason: string) => never = continuationBudgetThrower(StoreError);
 
-export function assertFinalAcceptanceBudget(op: "backlog" | "gate", commands: readonly { id?: unknown }[]) {
+function* finalAcceptanceBudgetViolations(commands: readonly { id?: unknown }[]) {
   if (commands.length > FINAL_ACCEPTANCE_COUNT_MAX)
-    throwContinuationBudget(op, `Final acceptance has ${commands.length} commands; maximum is ${FINAL_ACCEPTANCE_COUNT_MAX}.`);
+    yield `Final acceptance has ${commands.length} commands; maximum is ${FINAL_ACCEPTANCE_COUNT_MAX}`;
   // Only IDs reach the final gate receipt; selection and closing advance carry
   // the definitions, including their metadata.
   const idBytes = commands.reduce((sum, command) => sum +
     (typeof command?.id === "string" ? continuationBytes(command.id) : 0), 0);
   if (idBytes > FINAL_ACCEPTANCE_ID_BYTES_MAX)
-    throwContinuationBudget(op, `Final acceptance IDs use ${idBytes} serialized UTF-8 bytes; maximum is ${FINAL_ACCEPTANCE_ID_BYTES_MAX}.`);
+    yield `Final acceptance IDs use ${idBytes} serialized UTF-8 bytes; maximum is ${FINAL_ACCEPTANCE_ID_BYTES_MAX}`;
   const bytes = continuationBytes(commands);
   if (bytes > FINAL_ACCEPTANCE_MAX)
-    throwContinuationBudget(op, `Final acceptance definitions use ${bytes} serialized UTF-8 bytes; maximum is ${FINAL_ACCEPTANCE_MAX}.`);
+    yield `Final acceptance definitions use ${bytes} serialized UTF-8 bytes; maximum is ${FINAL_ACCEPTANCE_MAX}`;
+}
+
+export function assertFinalAcceptanceBudget(op: "backlog" | "gate", commands: readonly { id?: unknown }[]) {
+  for (const reason of finalAcceptanceBudgetViolations(commands)) throwContinuationBudget(op, `${reason}.`);
+}
+
+export function assertFinalAcceptanceSelectionBudget(commands: readonly { id?: unknown }[]) {
+  const reasons = [...finalAcceptanceBudgetViolations(commands)];
+  if (reasons.length)
+    throw Object.assign(new Error(`${reasons.join("; ")}; replace acceptance within these limits (merge commands).`), { selectionRejected: true });
+}
+
+export function finalAcceptanceSelectionBudgetScript() {
+  return `const FINAL_ACCEPTANCE_COUNT_MAX = ${FINAL_ACCEPTANCE_COUNT_MAX};
+const FINAL_ACCEPTANCE_ID_BYTES_MAX = ${FINAL_ACCEPTANCE_ID_BYTES_MAX};
+const FINAL_ACCEPTANCE_MAX = ${FINAL_ACCEPTANCE_MAX};
+const continuationBytes = value => utf8Bytes(JSON.stringify(value));
+${finalAcceptanceBudgetViolations.toString()}
+${assertFinalAcceptanceSelectionBudget.toString()}`;
 }
 
 export function assertClosingComplianceBudget({ reason, unresolved }: { reason?: unknown; unresolved?: unknown }) {

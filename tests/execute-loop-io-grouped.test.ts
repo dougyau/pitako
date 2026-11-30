@@ -874,15 +874,10 @@ test("advance replay rejects changed prepared backlog evidence", async () => {
   expect(JSON.parse(resumed.stdout).reason).toMatch(/backlog-conflict|integrity/);
 });
 
-test.each(["acceptance command", "task goal", "director task update"])("selection rejects an oversized %s without publishing", async field => {
+test.each(["task goal", "director task update"])("selection rejects an oversized %s without publishing", async field => {
   const f = await groupedFixture("advance", "complete", false);
   const current = readBacklog(f.root, "example");
-  const final = field === "acceptance command";
-  if (final) {
-    current.backlog!.tasks[0]!.status = "obsolete";
-    const acceptance = current.backlog!.acceptance;
-    acceptance[0]!.command += " ".repeat(FINAL_ACCEPTANCE_MAX + 1 - continuationBytes(acceptance));
-  } else if (field === "task goal") {
+  if (field === "task goal") {
     current.backlog!.tasks[0]!.goal = "x".repeat(SELECTED_TASK_MAX);
   }
   current.backlog!.lastApplied = null;
@@ -896,10 +891,10 @@ test.each(["acceptance command", "task goal", "director task update"])("selectio
   const todo = store.readRecords(`todo:${invocation}`);
   const request = { operation: "selection", key: "oversize", invocation, intentions: [], requests: { cursor: 0 },
     admission: { association: f.intent.association, admissionBinding: "a".repeat(64), amendments: [] },
-    ...(!final ? { baseline: f.intent, plan: { stage: "published" } } : {}),
+    baseline: f.intent, plan: { stage: "published" },
     apply: { specId: "example", dbPath: f.dbPath, key: "oversize-apply", invocation, loop: 1, authority,
       expectedDigest: sha256(bytes),
-      director: { select: final ? null : "one", reason: "Select next work",
+      director: { select: "one", reason: "Select next work",
         changes: field === "director task update"
           ? [{ kind: "update", id: "one", patch: { goal: "x".repeat(SELECTED_TASK_MAX), title: "Updated task" }, reason: "Revised scope" }] : [] } } };
   const output = await launch(f, request);
@@ -912,52 +907,97 @@ test.each(["acceptance command", "task goal", "director task update"])("selectio
   expect(readFileSync(current.path, "utf8")).toBe(bytes);
 });
 
-test("selection rejects oversized final acceptance definitions without publishing or running commands", async () => {
+test.each(["count", "ID bytes", "definition bytes"])("grouped selection allows a compliant replacement of persisted acceptance over the %s cap", async cap => {
   const f = await fixture(), current = readBacklog(f.root, "example");
   const store = new PitakoStore(f.root);
   const command = "printf ran >> .pi/acceptance-runs";
-  const overCount = Array.from({ length: FINAL_ACCEPTANCE_COUNT_MAX + 1 }, (_, i) => ({ id: `a${i}`, command, cwd: "." }));
-  // One byte over once JSON's quotes and escaping are counted.
-  const overId = [{ id: "\x01" + "x".repeat(FINAL_ACCEPTANCE_ID_BYTES_MAX - 7), command, cwd: "." }];
+  const acceptance = [{ id: "suite", command, cwd: "." }];
+  const over = cap === "count" ? Array.from({ length: FINAL_ACCEPTANCE_COUNT_MAX + 1 },
+    (_, i) => ({ ...acceptance[0]!, id: `a${i}` })) : structuredClone(acceptance);
+  if (cap === "ID bytes") over[0]!.id = "\x01" + "x".repeat(FINAL_ACCEPTANCE_ID_BYTES_MAX - 7);
+  if (cap === "definition bytes") over[0]!.command += " ".repeat(FINAL_ACCEPTANCE_MAX + 1 - continuationBytes(over));
   current.backlog!.tasks = [];
   current.backlog!.lastApplied = null;
+  current.backlog!.acceptance = over;
   const bytes = JSON.stringify(current.backlog);
   writeFileSync(current.path, bytes);
+  const director = { select: null, reason: "Merge final acceptance commands", changes: [] };
   const replacement = { root: f.root, specId: "example", dbPath: f.dbPath, key: "replace-acceptance", invocation,
-    loop: 1, authority, expectedDigest: sha256(bytes),
-    director: { select: null, reason: "Final candidate", changes: [], acceptance: overCount } };
+    loop: 1, authority, expectedDigest: sha256(bytes), director: { ...director, acceptance: over } };
   const failure = { code: "execute-continuation-budget:backlog" };
   expect(() => apply(replacement)).toThrow(expect.objectContaining(failure));
-  const { acceptance, ...director } = replacement.director;
-  const init = { ...replacement, specId: "new-spec", expectedDigest: null, acceptance, director };
+  const init = { ...replacement, specId: "new-spec", expectedDigest: null, acceptance: over, director };
   expect(() => apply(init)).toThrow(expect.objectContaining(failure));
   expect(readBacklog(f.root, init.specId).backlog).toBeNull();
-  const select = async () => {
-    const output = await launch(f, { operation: "selection", key: "final-selection", invocation, intentions: [],
-      requests: { cursor: 0 }, apply: replacement });
-    expect(output.exit, output.stdout + output.stderr).toBe(1);
-    expect(JSON.parse(output.stdout)).toMatchObject(failure);
-    expect(existsSync(store.file)).toBe(false);
-    expect(existsSync(path.join(f.root, ".pi/acceptance-runs"))).toBe(false);
+  const request = { operation: "selection", key: "final-selection", invocation, intentions: [],
+    requests: { cursor: 0 }, apply: replacement };
+  const rejected = await launch(f, request);
+  expect(rejected.exit, rejected.stdout + rejected.stderr).toBe(1);
+  expect(JSON.parse(rejected.stdout)).toMatchObject(failure);
+  expect(existsSync(store.file)).toBe(false);
+  expect(readFileSync(current.path, "utf8")).toBe(bytes);
+  const runs = path.join(f.root, ".pi/acceptance-runs");
+  expect(existsSync(runs)).toBe(false);
+
+  const repaired = await launch(f, { ...request, apply: { ...replacement, director: { ...director, acceptance } } });
+  expect(repaired.exit, repaired.stdout + repaired.stderr).toBe(0);
+  expect(Buffer.byteLength(repaired.stdout)).toBeLessThanOrEqual(EXECUTE_TRANSPORT_MAX);
+  const applied = JSON.parse(repaired.stdout).projection.steps.find((step: any) => step.operation === "apply").result;
+  expect(applied).toMatchObject({ selected: null, acceptance,
+    acceptanceHistory: expect.arrayContaining([expect.objectContaining({ kind: "replace", digest: canonicalDigest(acceptance) })]) });
+  expect(readBacklog(f.root, "example").backlog!.acceptance).toEqual(acceptance);
+  expect(existsSync(runs)).toBe(false);
+});
+
+test("grouped prepare, settlement and selection rejection stay bounded with 100 KiB of persisted acceptance", async () => {
+  const f = await fixture(), specId = "example", current = readBacklog(f.root, specId);
+  const acceptance = Array.from({ length: 22 }, (_, i) => ({
+    id: `acceptance-${i}`, command: "printf ran >> .pi/acceptance-runs # " + "x".repeat(4650), cwd: ".",
+  }));
+  const raw = Buffer.byteLength(JSON.stringify(acceptance));
+  expect(raw).toBeGreaterThan(EXECUTE_TRANSPORT_MAX);
+  writeFileSync(current.path, JSON.stringify({ ...current.backlog, acceptance, lastApplied: null }));
+  const position = { specId, dbPath: f.dbPath, invocation, loop: 1, authority };
+  const prepare = { specId, dbPath: f.dbPath, previousConfirmedUnit: null };
+  const settle = { ...position, key: "settle", settle: true, expectedDigest: readBacklog(f.root, specId).digest,
+    progress: { taskId: "one", progress: { nonImproving: 1, last5: [] }, remaining: "More work" },
+    director: { select: null, changes: [], reason: "Record progress" } };
+  const advanced = await launch(f, { operation: "advance", key: "advance", invocation, requests: { cursor: 0 },
+    prepare: { ...prepare, loop: 2 }, intentions: [{ operation: "apply", key: settle.key, input: settle }] });
+  expect(advanced.exit, advanced.stdout + advanced.stderr).toBe(0);
+  expect(Buffer.byteLength(advanced.stdout)).toBeLessThanOrEqual(EXECUTE_TRANSPORT_MAX);
+  const { steps } = JSON.parse(advanced.stdout).projection;
+  expect(steps.find((step: any) => step.operation === "prepare").result).not.toHaveProperty("acceptance");
+  expect(steps.find((step: any) => step.operation === "drain").result.projection.steps[0].result).not.toHaveProperty("acceptance");
+  const settled = readBacklog(f.root, specId);
+  expect(settled.backlog!.tasks[0]!.remaining).toBe("More work");
+  expect(settled.backlog!.acceptance).toEqual(acceptance);
+
+  const cli = async (request: object) => {
+    const child = Bun.spawn(["node", entry], { cwd: f.root, env: { ...process.env }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    child.stdin.write(JSON.stringify(request)); child.stdin.end();
+    const output = (await composition.checkpointLifecycle(child, result => result).result)!;
+    expect(Buffer.byteLength(output[1])).toBeLessThanOrEqual(EXECUTE_TRANSPORT_MAX);
+    return output;
   };
-  await select();
-  expect(readFileSync(current.path, "utf8")).toBe(bytes);
-
-  const overDefinitions = [{ id: "suite", command, cwd: "." }];
-  overDefinitions[0]!.command += " ".repeat(FINAL_ACCEPTANCE_MAX + 1 - continuationBytes(overDefinitions));
-  replacement.director.acceptance = overDefinitions;
-  expect(() => apply(replacement)).toThrow(expect.objectContaining(failure));
-  expect(() => apply({ ...init, acceptance: overDefinitions })).toThrow(expect.objectContaining(failure));
-  expect(readBacklog(f.root, init.specId).backlog).toBeNull();
-  await select();
-  expect(readFileSync(current.path, "utf8")).toBe(bytes);
-
-  const edited = JSON.stringify({ ...current.backlog, acceptance: overId });
-  writeFileSync(current.path, edited);
-  replacement.expectedDigest = sha256(edited);
-  replacement.director.acceptance = current.backlog!.acceptance;
-  await select();
-  expect(readFileSync(current.path, "utf8")).toBe(edited);
+  const [rejected, rejection, selectionStderr] = await cli({ operation: "selection", key: "reject-over-cap", invocation,
+    requests: { cursor: 0 }, intentions: [], apply: { ...position, loop: 2, key: "reject-apply", expectedDigest: settled.digest,
+      director: { select: "one", changes: [], reason: "Select task" } } });
+  expect(rejected, rejection + selectionStderr).toBe(1);
+  const rejectedReceipt = JSON.parse(rejection);
+  const idBytes = acceptance.reduce((sum, { id }) => sum + Buffer.byteLength(JSON.stringify(id)), 0);
+  expect(rejectedReceipt).toMatchObject({ error: "loop-io", selectionRejected: true, replayRejected: false });
+  expect(rejectedReceipt).not.toHaveProperty("code");
+  expect(rejectedReceipt.reason).toContain(`Final acceptance has 22 commands; maximum is ${FINAL_ACCEPTANCE_COUNT_MAX}`);
+  expect(rejectedReceipt.reason).toContain(`Final acceptance IDs use ${idBytes} serialized UTF-8 bytes; maximum is ${FINAL_ACCEPTANCE_ID_BYTES_MAX}`);
+  expect(rejectedReceipt.reason).toContain(`Final acceptance definitions use ${raw} serialized UTF-8 bytes; maximum is ${FINAL_ACCEPTANCE_MAX}`);
+  expect(rejectedReceipt.reason).toContain("merge commands");
+  const [failed, failure, prepareStderr] = await cli({ operation: "prepare", key: "standalone-prepare", ...prepare, invocation, loop: 2 });
+  expect(failed, failure + prepareStderr).toBe(1);
+  expect(JSON.parse(failure)).toMatchObject({ error: "loop-io",
+    reason: `loop-io admission projection exceeds ${EXECUTE_TRANSPORT_MAX} bytes` });
+  expect(readBacklog(f.root, specId)).toEqual(settled);
+  expect(existsSync(path.join(f.root, ".pi/acceptance-runs"))).toBe(false);
 });
 
 test("standalone and grouped drains reject oversized cancelled scope before publishing", async () => {

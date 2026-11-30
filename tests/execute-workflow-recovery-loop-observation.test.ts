@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { readReviewOriginal, readBacklog } from "../skills/execute/loop.ts";
 import { canonicalDigest } from "../extensions/canonical.mjs";
@@ -520,6 +520,34 @@ describe("workflow-owned execute controller", () => {
     const calls = host.calls.length;
     expect((await host.execute()).status).toBe("blocked");
     expect(host.calls.slice(calls).some(call => ["pitako.worker", "pitako.execution-director"].includes(call.agent!))).toBe(false);
+  });
+
+  test("a mode-only journal diff blocks and replays the recovery advice", async () => {
+    const host = fixture("FULL SPECS", { realCheckout: true }); host.setLimit(1);
+    const file = "src/change1.ts", absolute = path.join(host.root, file), bytes = "same bytes\n";
+    mkdirSync(path.dirname(absolute), { recursive: true });
+    writeFileSync(absolute, bytes);
+    chmodSync(absolute, 0o644);
+    host.setRespond((request, normal) => {
+      const result = normal();
+      if (request.key === "invoke-human-1.l1.t1.a1") chmodSync(absolute, 0o755);
+      return result;
+    });
+    const output = await host.execute();
+    expect(output.status, output.reason).toBe("blocked");
+    expect(output.reason).toContain(`mode 0644 → 0755 at ${file}`);
+    expect(output.reason.split("\n")[1]).toBe("Restore the journaled bytes and mode (0644) before starting a new invocation.");
+    const halt = output.loopReport.halt;
+    const observed = JSON.parse(host.native.get(halt.ref.runId)!.output!);
+    expect(observed.paths).toEqual([{ path: file, journaled: digest(bytes), actual: digest(bytes),
+      journaledMode: 0o644, actualMode: 0o755, partiallyApplied: false }]);
+    expect(halt).toMatchObject({ code: "checkpoint-integrity", originalDigest: canonicalDigest(observed) });
+    expect(lastConfirmed(host)).toBeNull();
+    const count = host.launches.length;
+    const replay = await host.execute();
+    expect(replay.reason).toBe(output.reason);
+    expect(replay.loopReport.halt).toEqual(halt);
+    expect(host.launches).toHaveLength(count);
   });
 
   test.each(["unknown", "complete", "wrapped-complete", "native-complete"])(

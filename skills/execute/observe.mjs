@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { appendLedger, commitExecute, executeEpoch, executeStore, withExecuteStore, verifyLedger, loopSummaries,
-  ledgerProjection, readRequest, taskReviewRequestSnapshot } from "./ledger.mjs";
+  checkoutObservationEnvelope, ledgerProjection, readRequest, taskReviewRequestSnapshot } from "./ledger.mjs";
 import { canonicalDigest } from "../../extensions/canonical.mjs";
 import { resolveClosingPublication } from "./closing.mjs";
 const { StoreError, readTodoRecords } = await import("../../extensions/pitako-store.ts");
@@ -110,8 +110,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
         const summaries = loopSummaries(process.cwd(), invocation, ledger);
         const store = ledgerProjection(process.cwd(), invocation, ledger,
           body.record.body.kind === "final" ? { ...body.record.body, observation } : undefined);
-        process.stdout.write(observationOutput({ ...observation, ledger,
-          summaries, store }));
+        process.stdout.write(observationOutput(checkoutObservationEnvelope(observation, ledger, summaries, store)));
       }
     }
     }, epoch,

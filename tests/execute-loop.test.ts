@@ -15,7 +15,7 @@ import { gitFakeBootstrap } from "./fixtures/git-fake-env.ts";
 import { childResponse } from "./fixtures/plan-execute-composition.ts";
 import { recordBaselineInput, runOperation, transportOutput } from "../skills/execute/loop-io.mjs";
 import { commitExecute } from "../skills/execute/ledger.mjs";
-import { EXECUTE_TRANSPORT_MAX, FINAL_ACCEPTANCE_COUNT_MAX, FINAL_ACCEPTANCE_ID_BYTES_MAX, FINAL_ACCEPTANCE_MAX, continuationBytes } from "../skills/execute/budget.ts";
+import { EXECUTE_TRANSPORT_MAX, FINAL_ACCEPTANCE_COUNT_MAX, FINAL_ACCEPTANCE_ID_BYTES_MAX, FINAL_ACCEPTANCE_MAX, GATE_TASK_MAX, continuationBytes } from "../skills/execute/budget.ts";
 import { EXECUTE_STATE_VERSION } from "../extensions/execute-state.ts";
 
 const { canonicalDigest } = createRequire(import.meta.url)("../extensions/canonical.mjs") as { canonicalDigest(value: unknown): string };
@@ -97,6 +97,12 @@ test("backlog schema errors name the file, preserve bytes and never repair human
     ...applied.backlog.tasks[0]!.gates[0]!, id: `gate${index}`,
   }));
   expect(() => validateBacklog(tooMany)).toThrow(`Task ${tooMany.tasks[0]!.id} has 17 gates; maximum is 16`);
+  const oversized = structuredClone(applied.backlog);
+  oversized.tasks[0]!.gates[0]!.command = "x".repeat(GATE_TASK_MAX);
+  writeFileSync(applied.path, JSON.stringify(oversized));
+  expect(() => readBacklog(root, "example")).toThrow(expect.objectContaining({
+    code: "execute-continuation-budget:backlog", message: expect.stringContaining("Task one gate definitions"),
+  }));
 });
 
 test.each(["spec", "director", "final-phase", "human"] as const)("new %s origins enforce a UTF-8 byte cap", kind => {
@@ -863,11 +869,12 @@ test("Node apply injects current topic HUMAN IDs, rejects forged authority and r
 });
 
 
-test.each(["identical", "candidate", "command", "cwd", "timeoutMs", "id", "new-invocation"])("final acceptance reuse observes fresh state and skips spawning only on a match: %s", async mode => {
+test.each(["identical", "candidate", "command", "cwd", "timeoutMs", "id", "new-invocation"])("passing final acceptance observes fresh state and skips spawning only on a match: %s", async mode => {
   const f = fixture(), t = task("final-acceptance");
-  t.gates = [{ id: "suite", command: "mkdir -p cache; echo run >> cache/runs; printf original; exit 1", cwd: ".", timeoutMs: 1000 }];
+  t.gates = [{ id: "suite", command: "mkdir -p cache; echo run >> cache/runs; printf original", cwd: ".", timeoutMs: 1000 }];
   const first = await gate(attempt(f, { task: t }));
   expect(first.mutated).toBe(false);
+  expect(first.gates[0]).toMatchObject({ status: "pass", exit: 0 });
   const reuse = { loop: 1, gateKey: "attempt1", candidate: first.after, exec: structuredClone(t.gates), results: first.gates };
   const board = await openBoard(f.dbPath);
   try {
@@ -891,6 +898,7 @@ test.each(["identical", "candidate", "command", "cwd", "timeoutMs", "id", "new-i
     ...(mode === "new-invocation" ? { invocation: "exec2" } : { reuse }) }));
   expect(next.mutated).toBe(false);
   expect(next.view.posts.some(post => post.type === "HUMAN")).toBe(true);
+  expect(next.rerunOf).toBeUndefined();
   if (mode === "identical") {
     expect(next.reused).toEqual({ loop: 1, gateKey: "attempt1" });
     expect(next.gates).toEqual(first.gates);
@@ -1053,6 +1061,75 @@ test("gate receipt overhead overflow is explicitly marked by loop-io", () => {
   expect(receipt.view.posts).toEqual([]);
   expect(receipt.gates.map(({ id, status }) => ({ id, status })))
     .toEqual(input.task.gates.map(({ id }) => ({ id, status: "pass" })));
+});
+
+test.each(["7", "22", "IDs", "definitions"] as const)("readBacklog and prepare admit persisted over-cap acceptance (%s), but apply requires its replacement to select", async cap => {
+  const f = fixture(), first = apply(initial(f.root));
+  const { acceptance: compliant, director: _, ...base } = initial(f.root);
+  const acceptance = Array.from({ length: cap === "7" || cap === "22" ? Number(cap) : 1 },
+    (_, i) => ({ ...compliant[0]!, id: `a${i}` }));
+  let diagnostic: string;
+  if (cap === "IDs") {
+    acceptance[0]!.id = "\x01" + "x".repeat(FINAL_ACCEPTANCE_ID_BYTES_MAX - 7);
+    expect(continuationBytes(acceptance[0]!.id)).toBe(FINAL_ACCEPTANCE_ID_BYTES_MAX + 1);
+    diagnostic = `Final acceptance IDs use ${FINAL_ACCEPTANCE_ID_BYTES_MAX + 1} serialized UTF-8 bytes; maximum is ${FINAL_ACCEPTANCE_ID_BYTES_MAX}`;
+  } else if (cap === "definitions") {
+    acceptance[0]!.command += " ".repeat(FINAL_ACCEPTANCE_MAX + 1 - continuationBytes(acceptance));
+    expect(continuationBytes(acceptance)).toBe(FINAL_ACCEPTANCE_MAX + 1);
+    diagnostic = `Final acceptance definitions use ${FINAL_ACCEPTANCE_MAX + 1} serialized UTF-8 bytes; maximum is ${FINAL_ACCEPTANCE_MAX}`;
+  } else {
+    diagnostic = `Final acceptance has ${cap} commands; maximum is ${FINAL_ACCEPTANCE_COUNT_MAX}`;
+  }
+  writeFileSync(first.path, JSON.stringify({ ...first.backlog, acceptance, lastApplied: null }));
+  const current = readBacklog(f.root, f.specId);
+  expect(current.backlog!.acceptance).toEqual(acceptance);
+  const prepared = await prepare({ ...f, invocation: base.invocation, loop: 2, expectedDigest: current.digest });
+  expect(prepared.backlog!.acceptance).toEqual(acceptance);
+  expect(prepared.digest).not.toBe(current.digest);
+  const before = readFileSync(first.path, "utf8");
+  expect(readBacklog(f.root, f.specId).backlog!.acceptanceHistory.at(-1)).toMatchObject({
+    kind: "human", digest: canonicalDigest(acceptance),
+  });
+  const request = { ...base, key: "next", loop: 2, expectedDigest: prepared.digest };
+  for (const select of ["one", null]) {
+    let rejected: unknown;
+    try {
+      apply({ ...request, director: { select, reason: "Select", changes: select === null
+        ? [{ kind: "obsolete", id: "one", reason: "Finished scope" }] : [] } });
+    } catch (error) { rejected = error; }
+    expect(rejected).toMatchObject({ selectionRejected: true, message: `${diagnostic}; replace acceptance within these limits (merge commands).` });
+    expect(rejected).not.toHaveProperty("code");
+    expect(readFileSync(first.path, "utf8")).toBe(before);
+  }
+  const director = { select: "one", changes: [], reason: "Merge acceptance commands into one gate" };
+  expect(() => apply({ ...request, director: { ...director, acceptance } })).toThrow(expect.objectContaining({
+    code: "execute-continuation-budget:backlog",
+  }));
+  expect(readFileSync(first.path, "utf8")).toBe(before);
+
+  const repaired = apply({ ...request, director: { ...director, acceptance: compliant } });
+  expect(repaired.selected?.id).toBe("one");
+  expect(repaired.backlog.acceptance).toEqual(compliant);
+  expect(readBacklog(f.root, f.specId).backlog!.acceptanceHistory.at(-1)).toMatchObject({
+    kind: "replace", reason: director.reason, digest: canonicalDigest(compliant),
+  });
+});
+
+test("apply marks a same-key legacy selection over the final acceptance cap as replayRejected", () => {
+  const f = fixture(), first = apply(initial(f.root));
+  const request = { root: f.root, specId: f.specId, key: "legacy-select", invocation: "exec1", loop: 2,
+    expectedDigest: first.digest, authority, director: { select: "one", changes: [], reason: "Select previously persisted work" } };
+  const legacy = { ...first.backlog, lastApplied: null,
+    acceptance: Array.from({ length: 7 }, (_, i) => ({ id: `legacy-${i}`, command: "true", cwd: "." })) };
+  // A pre-cap apply can have published the backlog before its result was recorded.
+  const bytes = JSON.stringify({ ...legacy, lastApplied: { key: request.key,
+    requestDigest: canonicalDigest(request), contentDigest: canonicalDigest(legacy) } });
+  writeFileSync(first.path, bytes);
+  expect(() => apply(request)).toThrow(expect.objectContaining({
+    selectionRejected: true, replayRejected: true,
+    message: expect.stringContaining("Final acceptance has 7 commands; maximum is 6"),
+  }));
+  expect(readFileSync(first.path, "utf8")).toBe(bytes);
 });
 
 test("at-cap final acceptance fits the gate wire and transport with the full binding band", async () => {

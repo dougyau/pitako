@@ -23,7 +23,7 @@ const { admitTaskReviewProjection, carriedTaskReview, copyWorkerKnowledgePosts, 
   await import("../../extensions/execute-state.ts");
 const { ADVANCE_DEMAND_REPLAY_RESERVE, ADVANCE_DRAIN_MAX, A_max, BOARD_PREVIEW_ITEMS_MAX, EXECUTE_PREVIEW_MAX, EXECUTE_PREVIEW_TARGET_EXTRA, EXECUTE_PREVIEW_TARGET_MIN,
   CLOSING_REVIEW_INVENTORY_MAX, EXECUTE_TRANSPORT_MAX, GROUPED_BOARD_VIEW_MAX, LOOP_SUMMARIES_BYTES_MAX, REQUEST_PAGE_MAX, REQUEST_PREVIEW_ITEMS_MAX, TASK_DELTA_PATHS_MAX, W_MAX,
-  assertAttemptBudget, assertClosingComplianceBudget, assertContinuationFits, assertDemandObservationBudget, assertFinalAcceptanceBudget, continuationBytes, gateTaskProgressSource, isContinuationBudgetCode,
+  assertAttemptBudget, assertClosingComplianceBudget, assertContinuationFits, assertDemandObservationBudget, assertFinalAcceptanceBudget, assertFinalAcceptanceSelectionBudget, continuationBytes, gateTaskProgressSource, isContinuationBudgetCode,
   selectedTaskProjection, throwContinuationBudget, unpackSelectedTask } = await import("./budget.ts");
 const { captureBaseline, checkpointTaskDelta, readCheckpointTaskBytes, sealCheckpointRequest, observeTaskReviewSeal } = await import("../../extensions/execute-checkpoint.ts");
 const { checkoutEvidence } = await import("../../extensions/spec-plans.ts");
@@ -166,7 +166,7 @@ function requestWindowObservation(page, taskId) {
 // bounded admission projections cross stdout; complete evidence remains on disk.
 export function receiptTransport(reference, outer = true, readProjection = readReceipt, stagedRows) {
   if (reference.replayOperation === "baseline") return copyWorkerKnowledgePosts(reference, sameOutputCopy);
-  if (reference.replayedDrain || reference.P?.prompt.closing) return reference;
+  if (reference.replayedDrain || reference.unlaunchedDrain || reference.P?.prompt.closing) return reference;
   const projection = readProjection(reference);
   const compact = JSON.parse(JSON.stringify(projection));
   for (const step of compact.steps) {
@@ -598,6 +598,15 @@ function committedSelectionReceipt(input, prefix, row, receipt) {
 export function replaySelectionRejection(input, request, error) {
   if (!input.refs?.director || !error.selectionRejected || error.rejectedDrain ||
       error.message.startsWith("backlog-conflict:")) return;
+  return selectionRejectionReceipt(input, { reason: error.message, replayRejected: error.replayRejected === true, plan: request.plan,
+    usage: request.usage, requestObservation: request.requestObservation,
+    ...(request.recoveries ? { recoveries: request.recoveries } : {}),
+    ...(request.rejectionArchive?.record.body.analysisCalls ? {
+      analysisCalls: request.rejectionArchive.record.body.analysisCalls } : {}),
+    ...(request.rejectionArchive?.previous ? { previous: request.rejectionArchive.previous } : {}) });
+}
+
+function selectionRejectionReceipt(input, selectionFailure) {
   const { store, scope } = executeStore(input.root, input.invocation);
   let prefix = store.read(scope, input.expectedHead);
   const advanceKey = prefix.P.control.operation?.key;
@@ -607,13 +616,7 @@ export function replaySelectionRejection(input, request, error) {
   if (receipt.seq !== prefix.head.seq) prefix = store.read(scope, { seq: receipt.seq, hash: receipt.digest });
   return { path: path.join(ledgerPath(input.root, input.invocation), "loop-io", "receipts",
     sha256(advanceKey), "000000.json"), digest: sha256(canonicalJSON(receipt.body)),
-    storeId: prefix.identity.storeId, head: prefix.head, P: prefix.P,
-    selectionFailure: { reason: error.message, replayRejected: error.replayRejected === true, plan: request.plan,
-      usage: request.usage, requestObservation: request.requestObservation,
-      ...(request.recoveries ? { recoveries: request.recoveries } : {}),
-      ...(request.rejectionArchive?.record.body.analysisCalls ? {
-        analysisCalls: request.rejectionArchive.record.body.analysisCalls } : {}),
-      ...(request.rejectionArchive?.previous ? { previous: request.rejectionArchive.previous } : {}) } };
+    storeId: prefix.identity.storeId, head: prefix.head, P: prefix.P, selectionFailure };
 }
 
 function boundNativeProducer(association, fail) {
@@ -640,9 +643,37 @@ function boundNativeProducer(association, fail) {
   return { native, children: mission.workflowChildren };
 }
 
-function priorSelectionRejection(base, records, { native, children }, fail) {
+function priorSelectionRejection(input, prefix, store, scope, base, records, { native, children }, fail) {
   const key = `${base}.selectionIO`;
   const row = records.find(record => record.opKey === `operation:${key}`);
+  if (!row) {
+    // A pure rejection has no selection row. Reconstruct the first proposal
+    // from its exact native original and prove it really exceeded a cap.
+    const advance = prefix.P.control.operation;
+    const receipt = prefix.records.findLast(row => row.kind === "receipt" && row.body.key === advance?.key);
+    const prepared = receipt?.body.result.steps.find(step => step.operation === "prepare")?.result;
+    if (advance?.operation !== "advance" || !prepared) throw fail("prior rejection lacks its exact advance");
+    const directorKey = `${base}.director`;
+    const source = native(directorKey, "pitako.execution-director");
+    const director = { key: directorKey, runId: source.result.runId };
+    const binding = canonicalDigest({ advance: advance.input, director: {
+      ...director, digest: canonicalDigest(selectionNativeRef(directorKey, source.result)),
+    } });
+    let inspector;
+    for (const child of children.filter(child => child.workflowRunId === source.child.workflowRunId &&
+        child.key?.startsWith(`${base}.recover`) && /\.recover[1-9]\d*$/.test(child.key))) {
+      const { result } = native(child.key, "pitako.execution-inspector", child.runId);
+      const line = result.results[0].task?.split("\n").find(line => line.startsWith("Selection source (data): "));
+      if (!line || canonicalDigest(JSON.parse(line.slice("Selection source (data): ".length))) !== binding) continue;
+      if (inspector) throw fail("ambiguous prior rejection inspector");
+      inspector = { key: child.key, runId: child.runId, digest: canonicalDigest(result.structuredOutput) };
+    }
+    return directorSelectionInput({ ...input, key, refs: {
+      input: advance.input, director, ...(inspector ? { inspector } : {}),
+      loop: advance.loop, consumedLoops: advance.loop, backlogDigest: prepared.digest,
+      reviewerMs: prefix.P.prompt.admission?.timeouts?.values.reviewerMs,
+    } }, prefix, store, scope, true);
+  }
   const previous = row?.body.request;
   const failed = children.filter(child => child.key?.replace(/\.r\d+$/, "") === key).at(-1);
   if (row?.kind !== "operation" || row.body.operation !== "selection" || previous?.key !== key ||
@@ -690,10 +721,9 @@ function retryDirectorContext(input, prefix, store, scope, request, receipt, cur
       throw fail("retry director is not the settled inspector source");
     settled = result;
   }
-  // The rejected operation is newer than the cursor; only the exact failed
-  // selection and its native settlement supply the retry context, not tip P.
+  // Recover from the exact rejected selection or director original, not tip P.
   const { records } = store.readRecords(scope);
-  const { previous, rejection } = priorSelectionRejection(base, records, producers, fail);
+  const { previous, rejection } = priorSelectionRejection(input, cursorPrefix, store, scope, base, records, producers, fail);
   if (!receipt || previous.plan.ref.key !== `${base}.director` || previous.apply.loop !== request.prepare.loop ||
       previous.apply.expectedDigest !== receipt.body.result.steps.find(step => step.operation === "prepare")?.result.digest)
     throw fail("retry director lacks its exact advance");
@@ -712,7 +742,7 @@ function retryDirectorContext(input, prefix, store, scope, request, receipt, cur
       throw fail("retry director cursor is not at its advance or verified demand originals");
     demandOriginalsVerified = true;
   }
-  const archive = previous.rejectionArchive?.record.body;
+  const archive = previous.rejectionArchive?.record.body ?? previous.rejectedContext;
   let analysisCalls = archive?.analysisCalls;
   if (demandSources.length) {
     // The first director saw this observation before the rejection; it is newer than the advance's demand ring.
@@ -740,7 +770,7 @@ function retryDirectorContext(input, prefix, store, scope, request, receipt, cur
   };
 }
 
-function directorSelectionInput(input, prefix, store, scope) {
+function directorSelectionInput(input, prefix, store, scope, requireLocalRejection = false) {
   const { root, invocation, key, refs } = input;
   const { director, inspector, input: anchor, loop, consumedLoops, backlogDigest } = refs;
   const { association, amendments } = prefix.P.prompt.admission ?? {};
@@ -758,6 +788,7 @@ function directorSelectionInput(input, prefix, store, scope) {
   const tip = store.readRecords(scope);
   const stored = tip.records.find(row => row.opKey === `operation:${key}`);
   if (stored) {
+    if (requireLocalRejection) throw fail("prior rejection is not a local rejection");
     const request = stored.body.request;
     const ref = request?.plan?.ref;
     if (stored.kind !== "operation" || stored.body.operation !== "selection" ||
@@ -863,13 +894,22 @@ function directorSelectionInput(input, prefix, store, scope) {
     if (canonicalDigest(request.apply.director) !== canonicalDigest(value)) throw fail("stored selection differs from its director");
     return request;
   }
+  let localRejection;
+  if (Array.isArray(value.acceptance)) {
+    try { assertFinalAcceptanceSelectionBudget(value.acceptance); } catch (error) {
+      if (!error.selectionRejected) throw error;
+      localRejection = error.message;
+    }
+  }
+  if (requireLocalRejection && !localRejection) throw fail("prior selection rejection is unavailable");
   const earlier = prefix.records.findLast(row => row.kind === "receipt" && row.body.key === advance.body.request.key);
   const prepared = earlier?.body.result.steps.find(step => step.operation === "prepare")?.result;
   if (!prepared || prepared.digest !== backlogDigest ||
       value.select !== null && !advance.body.request.candidate)
     throw fail("advance receipt does not bind the selected backlog");
-  const { previous, rejection } = key.endsWith(".d1") ? priorSelectionRejection(base, tip.records, producers, fail) : {};
-  let { analysisCalls, retired, analysisGenerations } = previous?.rejectionArchive?.record.body ?? {};
+  const { previous, rejection } = key.endsWith(".d1") ?
+    priorSelectionRejection(input, prefix, store, scope, base, tip.records, producers, fail) : {};
+  let { analysisCalls, retired, analysisGenerations } = previous?.rejectionArchive?.record.body ?? previous?.rejectedContext ?? {};
   let usage = previous?.usage ?? [];
   if (!previous) {
     const demandKey = [".g3", ".g2", ""].map(suffix => `${base}${suffix}.demand-observation`)
@@ -908,6 +948,24 @@ function directorSelectionInput(input, prefix, store, scope) {
         ? Math.max(count, Number(match[2])) : count;
     }, prefix.P.control.requestObservation);
   const specId = advance.body.request.prepare.specId;
+  const apply = { root, specId, expectedDigest: backlogDigest, key: key.replace(/\.selectionIO/, ".selection"), invocation, loop,
+    authority: { specDigest: association.digest, amendmentDigests: (amendments ?? []).map(item => item.sha256) },
+    director: value };
+  if (localRejection) {
+    const rejectedContext = {
+      ...(analysisCalls ? { analysisCalls } : {}), ...(retired ? { retired } : {}),
+      ...(analysisGenerations ? { analysisGenerations } : {}),
+    };
+    if (requireLocalRejection) return {
+      previous: { plan, usage, requestObservation, recoveries, apply, rejectedContext },
+      rejection: { diagnostic: localRejection.slice(0, 2000), rejectedRef: plan.ref },
+    };
+    return { replay: selectionRejectionReceipt(input, {
+      reason: localRejection, replayRejected: false, local: true, plan, usage, requestObservation,
+      ...(recoveries.length ? { recoveries } : {}), ...rejectedContext,
+      ...(rejection ? { previous: rejection } : {}),
+    }) };
+  }
   const lastConfirmed = prefix.P.control.lastConfirmed;
   const priorUnit = lastConfirmed?.kind === "unit" ? Object.fromEntries(
     ["taskId", "attempt", "resultRef", "checkpointRef", "digest"].map(field => [field, lastConfirmed[field]])) : null;
@@ -935,9 +993,7 @@ function directorSelectionInput(input, prefix, store, scope) {
   }
   return { root, invocation, key, plan, usage, ...(recoveries.length ? { recoveries } : {}),
     ...(rejectionArchive ? { rejectionArchive } : {}),
-    apply: { root, specId, expectedDigest: backlogDigest, key: key.replace(/\.selectionIO/, ".selection"), invocation, loop,
-      authority: { specDigest: association.digest, amendmentDigests: (amendments ?? []).map(item => item.sha256) },
-      director: value }, ...(baseline ? { baseline } : {}),
+    apply, ...(baseline ? { baseline } : {}),
     requestObservation,
     receipts: [{ path: path.join(ledgerPath(root, invocation), "loop-io", "receipts",
       sha256(earlier.body.key), "000000.json"), digest: sha256(canonicalJSON(earlier.body)) }],
@@ -1534,9 +1590,10 @@ function replayFinalGate(input, store, scope, anchor) {
   const gates = acceptance.map(command => ({ ...command, timeoutMs: Math.max(command.timeoutMs ?? 1800000, input.refs.gateFloorMs) }));
   const exec = gates.map(({ id, command, cwd, timeoutMs }) => ({ id, command, cwd, timeoutMs }));
   let reuse;
-  if (anchor.head.hash !== row.digest || input.refs.analyses && existing?.body.receipt.reused) {
+  const reuseSource = existing?.body.receipt.reused ?? existing?.body.receipt.rerunOf;
+  if (anchor.head.hash !== row.digest || input.refs.analyses && reuseSource) {
     const prior = anchor.head.hash !== row.digest ? anchor.records.at(-1) :
-      rows.find(record => record.kind === "final-gate" && record.body.producer === existing.body.receipt.reused.gateKey);
+      rows.find(record => record.kind === "final-gate" && record.body.producer === reuseSource.gateKey);
     const { producer, execDigest, receipt, receiptDigest } = prior?.body ?? {};
     const previousLoop = Number(producer?.match(/\.l([1-9]\d*)\.acceptance(?:\.g[23])?\.gate(?:\.r\d+)?$/)?.[1]);
     if (prior?.kind !== "final-gate" || prior.seq >= row.seq || !(previousLoop < loop) ||
@@ -1884,7 +1941,7 @@ export function resolveStoredGroupedInput(operation, input) {
         !input.refs || !["input", "closing,input", "input,reviewRecovery", "committed,input", "committed,gateFloorMs,input", "input,intent,worker",
           ...(operation === "advance" ? ["analyses,input", "cancellationDrain,input", "input,retryDirector"] : []),
           ...(operation === "gate" ? ["analyses,committed,gateFloorMs,input"] : []),
-          ...(operation === "drain" ? ["drain,input"] : []),
+          ...(operation === "drain" ? ["drain,input", "drain,input,unlaunched"] : []),
           ...(operation === "selection" ? ["input,uncertainWorker", "input,uncertainWorker,worker", "cancellationDrain,committed,input", "backlogDigest,consumedLoops,director,input,loop,reviewerMs",
             "backlogDigest,consumedLoops,director,input,loop,reviewerMs,spec",
             "backlogDigest,consumedLoops,director,input,inspector,loop,reviewerMs",
@@ -2014,6 +2071,12 @@ export function resolveStoredGroupedInput(operation, input) {
         candidate.kind === "receipt" && candidate.body.key === key);
       const drain = recorded ? row : tip.records.find(candidate => candidate.seq > row.seq &&
         candidate.opKey === `final-drain:${key}`);
+      if (!drain && !receipt && input.refs.unlaunched === true && row.body.operation === "advance" &&
+          input.refs.drain?.producer === null && /^[a-f0-9]{64}$/.test(input.refs.drain.digest)) {
+        const { children } = boundNativeProducer(admission.association, reason => new Error(`Final drain: ${reason}.`));
+        if (!children.some(child => child.key?.replace(/\.r\d+$/, "") === key))
+          return { replay: { unlaunchedDrain: key } };
+      }
       const request = drain?.body.request ?? nativeFinalDrain(admission, input);
       if (!request || request.finalDrain !== true && !pauseDrain(request) || request.key !== key ||
           request.root !== input.root || request.invocation !== input.invocation ||
@@ -2886,8 +2949,8 @@ export async function grouped(operation, input, hooks = {}) {
     }
   }
   if (selectionRequest) {
-    // The exact director changes are committed before apply, even if a later change replaces them.
-    // Oversized acceptance rejected here ends with execute-continuation-budget:backlog before any command or append; committed rows stay readable. readBacklog below rejects a backlog that already holds it, even on exact replay. Otherwise checkAcceptanceReplacementBudget below rejects an oversized replacement on non-exact replay; exact replay verifies the committed apply marker rather than reapplying. Committed selection receipts resolved by resolveStoredGroupedInput return earlier.
+    // Reject oversized replacements before recording the exact director request.
+    // Persisted acceptance can be repaired by a replacement before selectTask runs.
     const { backlog } = readBacklog(root, selectionRequest.specId);
     validateSelectionGateBudget(selectionRequest.director);
     if (!exactReplay) {

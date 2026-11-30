@@ -4,7 +4,7 @@ import { StoreError } from "./pitako-store.ts";
 import { A_max, CLOSING_COMPLIANCE_INVENTORY_MAX, CONTINUATION_BUDGET_CODE_PATTERN, CONTINUATION_BUDGET_PREFIX, DEMAND_OBSERVATION_MAX,
   EXECUTE_TRANSPORT_MAX, FOLDED_GATE_TAIL_MAX, SELECTED_TASK_MAX, SETTLEMENT_REMAINING_UNITS, TASK_REVIEW_PROJECTION_MAX,
   assertAttemptBudget, assertClosingComplianceBudget, assertDemandObservationBudget, assertTaskReviewProjectionBudget, continuationBudgetThrower,
-  decodeExecuteColumn, gateTaskProgressSource, isContinuationBudgetCode, progressHeaderBytes, progressSampleBytes,
+  decodeExecuteColumn, finalAcceptanceSelectionBudgetScript, gateTaskProgressSource, isContinuationBudgetCode, progressHeaderBytes, progressSampleBytes,
   readPackedTaskProgress, taskProgressColumnMax, unpackSelectedTask } from "../skills/execute/budget.ts";
 
 /** Native mission metadata and workflow state are separate files. */
@@ -305,6 +305,7 @@ ${StoreError.toString()}
 const throwContinuationBudget = (${continuationBudgetThrower.toString()})(StoreError);
 ${assertAttemptBudget.toString()}
 ${assertClosingComplianceBudget.toString()}
+${finalAcceptanceSelectionBudgetScript()}
 ${assertDemandObservationBudget.toString()}
 ${assertTaskReviewProjectionBudget.toString()}
 ${decodeExecuteColumn.toString()}

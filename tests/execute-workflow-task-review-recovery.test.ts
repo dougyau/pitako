@@ -428,6 +428,48 @@ test("reviewer candidate mutation fails the saved gate candidate check", async (
   expect(host.launches.filter(call => call.key.endsWith(".gate"))).toHaveLength(1);
 });
 
+test("legacy checkpoint mismatch replays with the original reason and digest through both halt routes", async () => {
+  const host = fixture(); host.setLimit(1);
+  const journaled = "a".repeat(64), actual = "b".repeat(64);
+  const paths = [{ path: "src/change1.ts", journaled, actual, partiallyApplied: false }];
+  const reason = `Checkpoint journal integrity conflict: src/change1.ts: journaled sha256 ${journaled}, actual sha256 ${actual}, last step partially applied: false.\nReturn the files to their journaled bytes before starting a new invocation.`;
+  let originalDigest = "";
+  host.setRespond((request, normal) => {
+    const result = normal();
+    if (request.agent !== "pitako.checkpoint-sealer") return result;
+    const { v, kind, candidate, capturedPaths } = JSON.parse(result.output!);
+    const observed = { v, kind, candidate, ...(capturedPaths === undefined ? {} : { capturedPaths }), outcome: "mismatch", paths };
+    originalDigest = canonicalDigest(observed);
+    return { ...result, output: JSON.stringify(observed) };
+  });
+  const output = await host.execute();
+  expect(output.status, output.reason).toBe("blocked");
+  expect(output.reason).toBe(reason);
+  const halt = output.loopReport.halt, cursor = copy(host.current());
+  expect(halt).toMatchObject({ code: "checkpoint-integrity", reason, originalDigest });
+  expect(cursor.halt).toEqual({ stage: "checkpoint-integrity", digest: canonicalDigest(halt) });
+  expect(cursor.inFlight).toContainEqual({ key: halt.ref.key, runId: halt.ref.runId, role: "checkpoint-sealer" });
+  const count = host.launches.length;
+  const retained = await host.execute();
+  expect(retained.reason).toBe(reason);
+  expect(retained.loopReport.halt).toEqual(halt);
+
+  // Replay an older task-review cursor that locates the sealer by the admitted
+  // reviewer action and native settlement instead of its own in-flight ref.
+  expect(cursor.action.role).toBe("reviewer");
+  expect(cursor.action.key).toEndWith(".task-synthesis");
+  await host.state.set("pitako-execute", { ...cursor, inFlight: cursor.inFlight.filter(
+    (ref: { role: string }) => ref.role !== "checkpoint-sealer") });
+  const before = host.statusCalls.length;
+  const reviewed = await host.execute();
+  expect(reviewed.reason).toBe(reason);
+  expect(reviewed.loopReport.halt).toEqual(halt);
+  expect(host.statusCalls.slice(before)).toContain(halt.ref.runId);
+  expect(host.current().halt).toEqual(cursor.halt);
+  expect(host.launches).toHaveLength(count);
+  noUnit(host);
+});
+
 test("a settled sealer cannot admit a checkout changed before replay", async () => {
   const host = fixture(undefined, { realCheckout: true }); host.setLimit(1);
   host.setFailSave(value => value.inFlight.some((ref: { role: string }) => ref.role === "checkpoint-sealer"));
