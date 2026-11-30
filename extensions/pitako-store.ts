@@ -2,8 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { canonicalDigest, canonicalJSON } from "./canonical.mjs";
+import { SqliteReadSafetyError } from "./board/sqlite-darwin-wal.ts";
 import { openSqliteSync, type SqlDatabase } from "./board/sqlite.ts";
 import { gitPort } from "./git-port.ts";
+import type { ContinuationBudgetCode } from "../skills/execute/budget.ts";
 
 export const STORE_VERSION = 1;
 export type StoreHead = { seq: number; hash: string } | null;
@@ -22,7 +24,7 @@ export interface StoreRecord {
 export type VerifiedStoreRecord = Readonly<Omit<StoreRecord, "body">> & { readonly body: unknown };
 export type StoreErrorCode = "store-busy" | "store-corrupt" | "store-unavailable" |
   "store-replaced" | "cursor-ahead" | "wrong-cwd" | "superseded" | "missing-record" |
-  "execute-continuation-incompatible";
+  "execute-continuation-incompatible" | "execute-continuation-integrity" | ContinuationBudgetCode;
 export class StoreError extends Error {
   readonly code: StoreErrorCode;
   recovery?: StoreIdentity & { quarantine?: string };
@@ -56,9 +58,9 @@ const headOf = (rows: readonly StoreRecord[]): StoreHead => {
 };
 const sameHead = (a: StoreHead, b: StoreHead) => a?.seq === b?.seq && a?.hash === b?.hash;
 function corrupt(message: string): never { throw new StoreError("store-corrupt", message); }
-const busy = (error: unknown) => error instanceof StoreError && error.code === "store-busy" ||
+const busy = (error: unknown) => error instanceof StoreError ? error.code === "store-busy" :
   /SQLITE_BUSY|SQLITE_LOCKED|database (?:is )?(?:busy|locked)/i.test(String(error));
-const corruptSql = (error: unknown) =>
+const corruptSql = (error: unknown) => !(error instanceof StoreError) &&
   /SQLITE_CORRUPT|SQLITE_NOTADB|not a database|database disk image is malformed|no such (?:table|column)/i.test(String(error));
 export const MAX_GATE_LOG_BYTES = 1024 * 1024;
 function blobDigest(bytes: Uint8Array, originalSize: number) {
@@ -261,8 +263,9 @@ export class PitakoStore<P = readonly StoreRecord[]> {
   commit(
     scope: string, expected: StoreHead | undefined, opKey: string, requestDigest: string,
     fn: (records: readonly StoreRecord[]) => { kind: string; body: unknown },
-    { admit = false, restore = false, admitIf }: { admit?: boolean; restore?: boolean;
-      admitIf?: (active: readonly StoreRecord[]) => boolean } = {},
+    { admit = false, restore = false, admitIf, validateAppend }: { admit?: boolean; restore?: boolean;
+      admitIf?: (active: readonly StoreRecord[]) => boolean;
+      validateAppend?: (rows: readonly StoreRecord[], project: () => P, identity: StoreIdentity) => void } = {},
   ): CommitResult<P> {
     const kind = scopeKind(scope), keyed = kind === "todo" || kind === "access";
     if (!opKey || !/^[a-f0-9]{64}$/i.test(requestDigest)) throw new Error("Invalid store operation identity.");
@@ -302,14 +305,17 @@ export class PitakoStore<P = readonly StoreRecord[]> {
         body: JSON.parse(body), bodyDigest: createHash("sha256").update(body).digest("hex"), prev: head?.hash ?? null, digest: "",
       };
       record.digest = recordHash(record);
+      records.push(immutable(record));
+      let projected: { P: P } | undefined;
+      const project = () => (projected ??= { P: this.projection(records) }).P;
+      validateAppend?.(records, project, identity);
       db.prepare("INSERT INTO records VALUES (?,?,?,?,?,?,?,?,?)").run(
         scope, record.seq, record.kind, opKey, requestDigest, body, record.bodyDigest, record.prev, record.digest,
       );
       if (admitGenesis)
         db.prepare("INSERT INTO active(kind,scope) VALUES (?,?) ON CONFLICT(kind) DO UPDATE SET scope=excluded.scope")
           .run(kind, scope);
-      records.push(immutable(record));
-      return { outcome: "appended", head: headOf(records), result: structuredClone(record.body), P: this.projection(records), identity };
+      return { outcome: "appended", head: headOf(records), result: structuredClone(record.body), P: project(), identity };
     });
   }
 
@@ -532,7 +538,8 @@ export class PitakoStore<P = readonly StoreRecord[]> {
         }
         return result;
       } catch (cause) {
-        const error = corruptSql(cause) ? new StoreError("store-corrupt", String(cause)) : cause;
+        const error = cause instanceof SqliteReadSafetyError ? new StoreError("store-unavailable", cause.message) :
+          corruptSql(cause) ? new StoreError("store-corrupt", String(cause)) : cause;
         let quarantine: string | undefined;
         try {
           if (writer && error instanceof StoreError && (error.code === "store-corrupt" || error.code === "cursor-ahead"))

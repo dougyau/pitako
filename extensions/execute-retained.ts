@@ -9,6 +9,7 @@ import { readExecuteAdmission, readExecuteProgress } from "./execute-progress.ts
 import { canonicalDigest } from "./canonical.mjs";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
 import { StoreError } from "./pitako-store.ts";
+import { FOLDED_GATE_TAIL_MAX } from "../skills/execute/budget.ts";
 import { nativeSettlementMatchesAgent, readWorkerOriginal } from "../skills/execute/loop.ts";
 import { planConflictReason, checkpointMismatchReason, settledBarrier, inspectorConflictReason, viewOverflowReason, checkpointWitnessIssue } from "../skills/execute/halt-evidence.mjs";
 import type { ExecuteIntentBody } from "./execute-intent.ts";
@@ -31,21 +32,32 @@ function readJson(file: string): unknown {
 	catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 }
 
-export function earlyAnalysisReplayGap(cursor: ExecuteCursor, missionPath: string, missionId: string) {
+export function earlyAnalysisReplayRole(cursor: ExecuteCursor) {
 	const { action, loop } = cursor;
 	if (cursor.halt || cursor.hostHalt || !loop || action.kind !== "launched" || action.role !== "reviewer")
 		return;
 	const prefix = `invoke-${cursor.invocation}${cursor.epoch ? `.e${cursor.epoch}` : ""}`;
 	const base = `${prefix}.l${loop.number}`;
-	const demand = loop.phase === "director" && loop.number > 1 &&
-		["", ".g2", ".g3"].some(generation => action.key === `${base}${generation}.demand-observation`);
+	if (loop.phase === "director" && loop.number > 1 &&
+		["", ".g2", ".g3"].some(generation => action.key === `${base}${generation}.demand-observation`)) return "demand";
 	const review = !loop.taskId && ["implementation", "review"].includes(loop.phase) &&
 		(/\.review\.(?:director-prepare|independent-[A-Za-z0-9_.-]+-r[12])$/.test(action.key) ||
 			(cursor.review?.generation ?? 1) > 1 && action.runId === null && action.key.endsWith(".review.director-synthesis"));
-	if (!demand && !review) return;
-	const kind = demand ? "demand" : "review";
+	if (review) return "review";
+}
+
+export function isEarlyReviewProducer(key: string, prefix: string) {
+	return key.startsWith(prefix) && /^(?:director-prepare|independent-[A-Za-z0-9_.-]+-r[12])$/.test(key.slice(prefix.length));
+}
+
+export function earlyAnalysisReplayGap(cursor: ExecuteCursor, missionPath: string, missionId: string) {
+	const kind = earlyAnalysisReplayRole(cursor);
+	if (!kind) return;
+	const prefix = `invoke-${cursor.invocation}${cursor.epoch ? `.e${cursor.epoch}` : ""}`;
+	const loop = cursor.loop!.number;
+	const base = `${prefix}.l${loop}`;
 	// Demand can replay either advance form, but both use the one early replay allowance.
-	const retryKeys = demand ? [`${base}.advance.r1`, `${prefix}.l${loop.number - 1}.nextAdvance.r1`]
+	const retryKeys = kind === "demand" ? [`${base}.advance.r1`, `${prefix}.l${loop - 1}.nextAdvance.r1`]
 		: [`${base}.acceptance.gate.r1`];
 	const mission = readJson(missionPath);
 	if (!record(mission) || mission.id !== missionId || !Array.isArray(mission.workflowChildren))
@@ -399,7 +411,7 @@ export function retainedExecuteHalt(root: string, value: ExecuteCursor) {
 		const diagnosis = observed?.mutated ? "Gate commands mutated the candidate."
 			: observed?.stalled ? "Three consecutive non-improving attempts; return the task to the director."
 			: observed?.gates.filter(entry => entry.status !== "pass").map(entry =>
-				`${entry.id}: ${entry.status}; ${entry.logRef}; ${entry.tail.slice(0, 128)}`).join("\n") ||
+				`${entry.id}: ${entry.status}; ${entry.logRef}; ${entry.tail.slice(0, FOLDED_GATE_TAIL_MAX)}`).join("\n") ||
 				worker.remaining.join("; ") || worker.work;
 		const { sha256: digest, ...ref } = original.reference;
 		// The root applies the same excerpt rule as ordinary worker admission.
@@ -546,6 +558,18 @@ function retainedProjection(root: string, source: string, digest: string, contex
 	if (pendingTaskReview && !Array.isArray(nativeMission.workflowChildren))
 		throw new Error("Task review recovery native child inventory unavailable.");
 	const children = Array.isArray(nativeMission.workflowChildren) ? nativeMission.workflowChildren.filter(record) : [];
+	if (earlyAnalysisReplayRole(cursor) === "review") {
+		// A cut can lose receipt saves for the entire independent review wave.
+		// Capture the same generation's native siblings that the gate replay verifies.
+		for (const child of children) {
+			const { key, runId } = child;
+			if (typeof key !== "string" || !isEarlyReviewProducer(key, reviewPrefix) ||
+				pitakoAgentFamily(child.agent) !== "reviewer" || typeof runId !== "string") continue;
+			const prior = subjects.get(key)?.runId;
+			if (prior && prior !== runId) throw new Error("Conflicting retained analysis producer references.");
+			subjects.set(key, { key, runId });
+		}
+	}
 	// Missing run ids attach only to the same native workflow as a receipted sibling.
 	const parents = new Set(children.filter(child => [...subjects.values()].some(ref =>
 		ref.runId && child.key === ref.key && child.runId === ref.runId)).map(child => child.workflowRunId));

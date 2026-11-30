@@ -5,6 +5,7 @@ import { applyCheckpoint, restoreCheckpoint, type CheckpointIntent } from "../ex
 import { readExecuteIntentContext } from "../extensions/execute-intent.ts";
 import { digest } from "../extensions/spec-plans.ts";
 import { copy, cutAt, executeControllerFixture } from "./fixtures/execute-workflow.ts";
+const { executeStore } = await import("../skills/execute/ledger.mjs");
 
 const { fixture } = executeControllerFixture();
 const initialMs = 14400000;
@@ -176,16 +177,21 @@ test.each(["before", "after"])("a cut %s durable retirement replays one fresh wo
   expect(workers(host).map(call => call.key.split(".").at(-1))).toEqual(["a1", "a2", "a3"]);
 });
 
-test("timeout renewal has three generations without bounding ordinary attempt numbers", async () => {
+test("timeout renewal cannot dispatch a worker beyond the slot's attempt budget", async () => {
   const host = await timedOutRestoration();
-  for (const workerMs of [initialMs + 1, initialMs + 2]) {
-    const outcome = await host.execute({ timeouts: { workerMs } });
-    expect(outcome.status, outcome.reason).toBe("partial");
-  }
-  expect(workers(host).map(call => call.key.split(".").at(-1))).toEqual(["a1", "a2", "a3", "a4"]);
-  expect(host.current().action.key).toBe("invoke-human-1.l1.t1.a4");
-  const outcome = await host.execute({ timeouts: { workerMs: initialMs + 3 } });
-  expect(outcome.status).toBe("partial");
-  expect(outcome.reason).toContain("use a new invocation");
-  expect(workers(host)).toHaveLength(4);
+  const renewed = await host.execute({ timeouts: { workerMs: initialMs + 1 } });
+  expect(renewed.status, renewed.reason).toBe("partial");
+  expect(host.current().action.key).toBe("invoke-human-1.l1.t1.a3");
+  const { store, scope } = executeStore(host.root, host.current().invocation);
+  const before = store.readRecords(scope);
+  const outcome = await host.execute({ timeouts: { workerMs: initialMs + 2 } });
+  expect(outcome).toMatchObject({ status: "blocked", code: "execute-continuation-budget:baseline" });
+  expect(outcome.reason).toContain("Attempt 4 exceeds the slot maximum of 3");
+  expect(workers(host).map(call => call.key.split(".").at(-1))).toEqual(["a1", "a2", "a3"]);
+  expect(store.readRecords(scope)).toEqual(before);
+  const launches = host.launches.length;
+  expect(await host.execute({ timeouts: { workerMs: initialMs + 3 } }))
+    .toMatchObject({ status: outcome.status, code: outcome.code, reason: outcome.reason });
+  expect(host.launches).toHaveLength(launches);
+  expect(store.readRecords(scope)).toEqual(before);
 });

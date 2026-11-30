@@ -5,6 +5,7 @@ import { executeStore } from "./ledger.mjs";
 // The ledger installs the owned Node TypeScript loader before this source closure.
 const { readNativeOriginal, readReviewOriginal } = await import("./loop.ts");
 const { verifyComplianceRenewal } = await import("../../extensions/execute-retained.ts");
+const { assertClosingComplianceBudget, isContinuationBudgetCode } = await import("./budget.ts");
 
 // Shared with the sandbox root: publication never depends on a root-only result body.
 export function closingCompliance(value, original, agent, candidate, cancelledScope = []) {
@@ -38,6 +39,8 @@ export function closingCompliance(value, original, agent, candidate, cancelledSc
     result.unresolved.push(...cancelled.map(task => ({ id: task.id, source: "main-session request",
       status: "gap", reason: task.cancel.reason })));
   }
+  // A blocked original cannot publish an archive.
+  if (value.status !== "blocked") assertClosingComplianceBudget(result);
   return result;
 }
 
@@ -103,6 +106,7 @@ export function resolveClosingPublication(root, request) {
       body: { record: closingArchive(seed, compliance, usage),
         ...(spec ? { spec } : {}) } };
   } catch (error) {
+    if (isContinuationBudgetCode(error.code)) throw error;
     throw new Error(`Closing original integrity mismatch: ${error.message}`);
   }
 }

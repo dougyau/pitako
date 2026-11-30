@@ -69,15 +69,6 @@ function retainNativeCall(promise) {
 }
 const utf8Bytes = value => encodeURIComponent(value).replace(/%[0-9A-F]{2}|[^%]/g, "x").length;
 const clone = value => JSON.parse(JSON.stringify(value));
-function retainedText(value, { units, bytes }) {
-  let result = "", remaining = bytes;
-  for (const point of typeof value === "string" ? value.toWellFormed() : "") {
-    const size = utf8Bytes(JSON.stringify(point)) - 2;
-    if (size > remaining || units !== undefined && result.length + point.length > units) break;
-    result += point; remaining -= size;
-  }
-  return result;
-}
 const excerpt = value => retainedText(value, { units: 360, bytes: 1080 });
 function same(a, b) {
   // JSON object key order is not part of the published definition.
@@ -96,8 +87,8 @@ function visitContinuationCopies(packet, worker, copy) {
     ? worker.value?.knowledge : undefined;
   const copyKnowledge = source => {
     for (const key of Object.keys(source?.workerKnowledge ?? {}))
-      source.workerKnowledge[key] = copy(source.workerKnowledge[key], ["worker", "value", "knowledge"],
-        key === workerKey ? knowledge : undefined);
+      source.workerKnowledge[key] = copyWorkerKnowledge(source.workerKnowledge[key],
+        key === workerKey ? knowledge : undefined, copy);
   };
   for (const intention of packet.intentions ?? []) {
     const record = intention.operation === "ledger" && intention.input.record;
@@ -107,6 +98,16 @@ function visitContinuationCopies(packet, worker, copy) {
       body.frame.intents = copy(body.frame.intents, ["taskFrame", "intents"], frame?.intents);
     if (body.result !== undefined)
       body.result = copy(body.result, ["taskState", "last"], packet.taskState?.last);
+    if (Array.isArray(body.results)) body.results = body.results.map(result => {
+      // Prior unsealed results can also belong to the frozen pending unit.
+      // Select only an in-packet result from the same task, never a live lookup.
+      const results = packet.results ?? [];
+      const index = Array.isArray(result?.same) ? result.same[1] :
+        results.findIndex(entry => entry.taskId === result?.taskId && entry.attempt === result?.attempt);
+      const target = Number.isSafeInteger(index) && index >= 0 && index < results.length &&
+        results[index].taskId === body.taskId && results[index].attempt < body.attempt ? results[index] : undefined;
+      return copy(result, ["results", index], target);
+    });
     if (body.checkpoint !== undefined)
       body.checkpoint = copy(body.checkpoint, ["lastConfirmed"], packet.lastConfirmed);
     copyKnowledge(body.frame);
@@ -121,6 +122,7 @@ function visitContinuationCopies(packet, worker, copy) {
       source?.key === sourceKey ? source : undefined);
   }
   copyKnowledge(frame);
+  for (const body of packet.drained ?? []) copyKnowledge(body.frame);
   return packet;
 }
 function encodeContinuation(packet, worker) {
@@ -130,14 +132,47 @@ function encodeContinuation(packet, worker) {
     return canonicalDigest(source) === digest ? { same: path, digest } : source;
   });
 }
-function decodeLoopIOOutput(receipt) {
+let liveBaselineHistory, retainedBaselineHistory;
+let liveCloseInputs = [];
+function verifiedBaselineHistory(packet, receipt, isBaseline) {
+  if (!packet) return;
+  const key = packet.attempt?.key;
+  const live = liveBaselineHistory?.key === key ? liveBaselineHistory : undefined;
+  const retained = retainedBaselineHistory?.sources.find(source => source.key === key);
+  const required = live ?? retained;
+  if (!(isBaseline && required) && !Object.hasOwn(packet, "history")) return;
+  const ref = packet.history;
+  const operation = receipt.P.control?.operation;
+  const baseline = operation?.operation === "baseline" && operation.key === `${key}.baseline`;
+  const fail = () => new StoreError("execute-continuation-integrity", "Missing or changed execute baseline history.");
+  if (!required || !ref || Object.keys(ref).sort().join(",") !== "contentDigest,digest,seq" ||
+      !Number.isSafeInteger(ref.seq) || ref.seq < 1 || !/^[a-f0-9]{64}$/.test(ref.digest) ||
+      receipt.head && ref.seq > receipt.head.seq ||
+      baseline && !same(operation.input, { seq: ref.seq, digest: ref.digest }) ||
+      required.ref && !same(required.ref, ref) || !required.ref && !baseline ||
+      isBaseline && Object.keys(required.facts).some(field => Object.hasOwn(packet, field)) ||
+      canonicalDigest(required.facts) !== ref.contentDigest)
+    throw fail();
+  required.ref ??= clone(ref);
+  delete packet.history;
+  return required.facts;
+}
+function restoreTaskReviewDelta(source, receipt, history) {
+  if (!source || !Object.hasOwn(source, "deltaRef")) return source;
+  const { deltaRef, ...rest } = source;
+  const context = history?.context;
+  if (!context || !deltaRef || Object.hasOwn(source, "delta") || !same(history.ref, deltaRef) ||
+      deltaRef.seq > receipt.head?.seq || context.key !== receipt.P?.prompt.execution?.checkpoint?.key ||
+      context.requestObservation !== source.requestObservation || canonicalDigest(context) !== deltaRef.contentDigest)
+    throw new StoreError("execute-continuation-integrity", "Missing or changed task review delta history.");
+  return { ...rest, delta: clone(context.delta) };
+}
+
+function decodeLoopIOOutput(receipt, closeInputs = retainedBaselineHistory?.closeInputs ?? [],
+  reviewContext = retainedBaselineHistory?.reviewContext) {
   const wire = receipt?.P?.prompt?.execution;
   const baselinePacket = readContinuation(wire?.continuation);
   const closePacket = readContinuation(wire?.foldedContinuation);
-  if (baselinePacket == null && closePacket == null) return receipt;
-  // Host timeout evidence can be checked again against its original wire digest.
-  const P = clone(receipt.P);
-  const execution = P.prompt.execution;
   const expand = (source, path, target) => {
     if (!source || typeof source !== "object" || Array.isArray(source)) return source;
     const keys = Object.keys(source);
@@ -152,20 +187,151 @@ function decodeLoopIOOutput(receipt) {
         { code: "execute-continuation-integrity" });
     return clone(target);
   };
+  const gateTask = receipt?.gateTask;
+  if (gateTask) {
+    const source = gateTaskProgressSource(receipt.P);
+    const task = { ...gateTask,
+      progress: expand(gateTask.progress, source.path, source.value),
+      metric: expand(gateTask.metric, ["P", "prompt", "selectedTask", "metric"], receipt.P?.prompt.selectedTask?.metric),
+    };
+    if (Object.hasOwn(task, "timeouts")) {
+      const { gates, timeouts } = task;
+      const definitions = receipt.P?.prompt.selectedTask?.gates;
+      if (!Array.isArray(timeouts) || !Array.isArray(definitions) || timeouts.length !== definitions.length ||
+          !timeouts.every(ms => Number.isSafeInteger(ms) && ms > 0))
+        throw new StoreError("execute-continuation-integrity", "Execute gate task timeouts integrity mismatch.");
+      const restored = expand(gates, ["P", "prompt", "selectedTask", "gates", "withTimeouts"],
+        definitions.map((gate, i) => ({ ...gate, timeoutMs: timeouts[i] })));
+      if (restored === gates)
+        throw new StoreError("execute-continuation-integrity", "Missing execute gate task pointer.");
+      task.gates = restored;
+      delete task.timeouts;
+    }
+    receipt = { ...receipt, gateTask: task };
+  }
+  const step = operation => {
+    const matches = Array.isArray(receipt?.projection?.steps)
+      ? receipt.projection.steps.filter(step => step?.operation === operation) : [];
+    return matches.length === 1 ? matches[0].result : undefined;
+  };
+  if (receipt?.projection?.operation === "advance") {
+    const drain = step("drain");
+    const applied = drain?.projection?.steps.find(entry => entry.operation === "apply")?.result;
+    for (const result of [applied, receipt.P?.prompt.transition?.drained]) {
+      const scope = result?.cancelledScope;
+      const restored = expand(scope, ["projection", "steps", "prepare", "result", "cancelledScope"],
+        step("prepare")?.cancelledScope);
+      if (restored !== scope) result.cancelledScope = restored;
+    }
+  }
+  if (receipt?.projection?.operation === "selection") {
+    const applied = step("apply");
+    if (applied?.selected)
+      applied.selected = unpackSelectedTask(expand(applied.selected, ["P", "prompt", "selectedTask"], receipt.P?.prompt.selectedTask));
+    const cancellation = receipt.selectionCancellation;
+    if (cancellation)
+      cancellation.cancelledScope = expand(cancellation.cancelledScope,
+        ["projection", "steps", "apply", "result", "cancelledScope"], applied?.cancelledScope);
+  }
+  if (receipt?.P?.prompt.selectedTask)
+    receipt = { ...receipt, P: { ...receipt.P, prompt: { ...receipt.P.prompt,
+      selectedTask: unpackSelectedTask(receipt.P.prompt.selectedTask) } } };
+  const gate = step("gate");
+  const restoreGateIds = source => {
+    if (!source || !Object.hasOwn(source, "gateIds")) return source;
+    const { gateIds, ...gate } = source;
+    const ids = expand(gateIds, ["P", "prompt", "selectedTask", "gates", "ids"],
+      receipt.P?.prompt.selectedTask?.gates?.map(entry => entry.id));
+    if (ids === gateIds || !Array.isArray(ids) || !Array.isArray(gate.gates) || ids.length !== gate.gates.length)
+      throw new StoreError("execute-continuation-integrity", "Execute continuation gate ID list integrity mismatch.");
+    return { ...gate, gates: gate.gates.map((entry, index) => ({ ...entry, id: ids[index] })) };
+  };
+  const sharedGate = expand(gate?.receipt, ["P", "prompt", "execution", "foldedContinuation", "gate", "receipt"], closePacket?.gate?.receipt);
+  if (sharedGate !== gate?.receipt) {
+    // Keep the grouped gate's tail-free API; only the repair fold uses the prefixes.
+    const restored = restoreGateIds(sharedGate);
+    const gateReceipt = { ...restored, gates: restored.gates.map(entry => ({ ...entry, tail: "" })) };
+    receipt = { ...receipt, projection: { ...receipt.projection, steps: receipt.projection.steps.map(entry =>
+      entry.operation === "gate" ? { ...entry, result: { ...gate, receipt: gateReceipt } } : entry) } };
+  }
+  if (!wire) return receipt ? copyWorkerKnowledgePosts(receipt, expand) : receipt;
+  // Host timeout evidence can be checked again against its original wire digest.
+  const P = baselinePacket != null || closePacket != null || wire.worker?.valueRef ||
+    wire.taskReviewRecovery?.deltaRef ? clone(receipt.P) : receipt.P;
+  const execution = P.prompt.execution;
+  if (receipt.reviewContext) {
+    const { delta, ...source } = receipt.reviewContext;
+    const { deltaRef, requestObservation } = source;
+    const invalidDelta = () => new StoreError("execute-continuation-integrity", "Missing or changed task review delta history.");
+    if (!deltaRef || Object.keys(deltaRef).sort().join(",") !== "contentDigest,digest,seq" ||
+        !Number.isSafeInteger(deltaRef.seq) || deltaRef.seq < 1 || !/^[a-f0-9]{64}$/.test(deltaRef.digest) ||
+        !Number.isSafeInteger(requestObservation) || requestObservation < 0)
+      throw invalidDelta();
+    if (Object.hasOwn(receipt.reviewContext, "delta")) {
+      const history = { ref: deltaRef, context: { key: wire.checkpoint?.key, delta, requestObservation } };
+      if (wire.checkpoint?.attempt !== 1 || !same(receipt.head, { seq: deltaRef.seq, hash: deltaRef.digest }) ||
+          reviewContext && !same(reviewContext, history))
+        throw invalidDelta();
+      reviewContext = history;
+    }
+    receipt = { ...receipt, reviewContext: restoreTaskReviewDelta(source, receipt, reviewContext) };
+  }
+  if (execution.taskReviewRecovery?.deltaRef)
+    execution.taskReviewRecovery = restoreTaskReviewDelta(execution.taskReviewRecovery, receipt, reviewContext);
+  if (execution.taskReviewRecovery && execution.worker?.valueRef) {
+    // The saved cursor's verified gate marker supplies W, off the recovery wire.
+    const { valueRef, ...worker } = execution.worker;
+    const source = retainedBaselineHistory?.reviewWorker;
+    if (!source || !same(source.ref, valueRef) || !same(source.reference, worker.reference) ||
+        Object.hasOwn(worker, "value") || canonicalDigest(source.value) !== valueRef.contentDigest ||
+        valueRef.seq > receipt.head?.seq || !same(execution.taskReviewRecovery.gate, P.control.operation.input))
+      throw new StoreError("execute-continuation-integrity", "Missing or changed task review recovery worker original.");
+    execution.worker = { ...worker, value: clone(source.value) };
+  }
   const folded = execution.foldedContinuation;
   if (folded) {
-    const step = operation => {
-      const matches = Array.isArray(receipt.projection?.steps)
-        ? receipt.projection.steps.filter(step => step?.operation === operation) : [];
-      return matches.length === 1 ? matches[0].result : undefined;
-    };
+    if (folded.closeInput || (!folded.history && (folded.taskState?.same || folded.results?.same))) {
+      const key = folded.attempt?.key;
+      const ref = folded.closeInput;
+      const operation = P.control?.operation;
+      const live = liveCloseInputs.find(source => source.key === key);
+      const source = closeInputs.find(source => source.key === key && same(source.ref, ref)) ??
+        (live && same(live.ref ?? (operation?.operation === "close" && operation.key === `${key}.close` ? operation.input : null), ref)
+          ? live : undefined);
+      const fail = () => new StoreError("execute-continuation-integrity", "Missing or changed execute close input history.");
+      if (!source || !ref || ref.seq >= folded.ref.seq || receipt.head && folded.ref.seq > receipt.head.seq) throw fail();
+      for (const field of ["taskState", "results"]) {
+        const value = expand(folded[field], ["closeInput", field], source.facts[field]);
+        if (value === folded[field]) throw fail();
+        folded[field] = value;
+      }
+      source.ref ??= clone(ref);
+      delete folded.closeInput;
+    }
+    const checkpointAuthority = checkpoint => checkpoint?.association ? { ...checkpoint,
+      association: expand(checkpoint.association, ["admission", "association"], P.prompt.admission?.association),
+      planRef: expand(checkpoint.planRef, ["execution", "plan", "ref"], execution.plan?.ref),
+    } : checkpoint;
+    execution.checkpoint = checkpointAuthority(execution.checkpoint);
+    if (folded.attempt?.checkpoint !== undefined)
+      folded.attempt.checkpoint = checkpointAuthority(expand(folded.attempt.checkpoint, ["execution", "checkpoint"], execution.checkpoint));
+    if (folded.gate?.receipt) folded.gate.receipt = restoreGateIds(folded.gate.receipt);
     for (const field of ["worker", "checkpoint"])
       if (folded[field] !== undefined)
         folded[field] = expand(folded[field], ["execution", field], execution[field]);
-    if (folded.attempt?.checkpoint !== undefined)
-      folded.attempt.checkpoint = expand(folded.attempt.checkpoint, ["execution", "checkpoint"], execution.checkpoint);
+    if (folded.lastConfirmed !== undefined)
+      folded.lastConfirmed = expand(folded.lastConfirmed, ["control", "lastConfirmed"], P.control?.lastConfirmed);
     if (folded.requests !== undefined)
       folded.requests = expand(folded.requests, ["projection", "steps", "nextRequests", "result"], step("nextRequests"));
+    if (folded.requestWindow !== undefined) {
+      const page = expand(folded.requestWindow, ["projection", "steps", "nextRequests", "result"], step("nextRequests"));
+      if (page === folded.requestWindow ||
+          (page.observed ? page.observed.count !== folded.requests?.count || page.observed.next !== folded.requests?.next :
+            folded.requestWindow.digest !== folded.requests?.digest))
+        throw Object.assign(new Error("Execute continuation request window integrity mismatch."),
+          { code: "execute-continuation-integrity" });
+      delete folded.requestWindow;
+    }
     if (folded.seal !== undefined)
       folded.seal = expand(folded.seal, ["projection", "steps", "seal", "result", "receipt"], step("seal")?.receipt);
   }
@@ -173,7 +339,33 @@ function decodeLoopIOOutput(receipt) {
     if (!packet) continue;
     visitContinuationCopies(packet, packet.worker ?? execution.worker, expand);
   }
-  return { ...receipt, P };
+  // Resolve Board copies before adding off-wire facts, which were not eligible
+  // targets when the CLI encoded the view.
+  const decoded = copyWorkerKnowledgePosts({ ...receipt, P }, expand);
+  const baseline = decoded.P.prompt.execution.continuation;
+  const facts = verifiedBaselineHistory(baseline, receipt, true);
+  if (facts) {
+    Object.assign(baseline, clone(facts));
+    visitContinuationCopies(baseline, execution.worker, expand);
+  }
+  if (folded) {
+    const history = verifiedBaselineHistory(folded, receipt, false);
+    for (const field of ["results", "taskState"])
+      if (folded[field] !== undefined)
+        folded[field] = expand(folded[field], ["baselineHistory", field], history?.[field]);
+    for (const body of folded.drained ?? []) {
+      const intentions = history?.intentions ?? [];
+      const index = intentions.findIndex(intention => {
+        const record = intention.input?.record;
+        return intention.operation === "ledger" && record?.kind === "unit" && record.loop === folded.attempt?.checkpoint?.loop &&
+          record.body.taskId === body.result.taskId && record.body.attempt === body.result.attempt;
+      });
+      for (const field of ["reviewProjections", "workerKnowledge"])
+        if (body.frame?.[field] !== undefined)
+          body.frame[field] = expand(body.frame[field], ["baselineHistory", index, field], intentions[index]?.input.record.body.frame?.[field]);
+    }
+  }
+  return decoded;
 }
 // Pure policy: a retained worker is useful only on this exact, unhalted continuation.
 function decideRevival(prev, cfg, peak) {
@@ -538,14 +730,14 @@ function checkAdmissionBinding(current) {
 function capture(current, proof = refreshedTimeoutAdmission ?? config) {
   const preliminary = checkAdmissionBinding(current);
   const readFailure = current.storeFailure ?? proof.preliminaryStoreFailure;
-  if (readFailure && !recoveredEpochCursor)
+  if (readFailure && (!recoveredEpochCursor || isContinuationBudgetCode(readFailure.code)))
     throw Object.assign(new Error(readFailure.reason), { code: readFailure.code });
   if (!recoveredEpochCursor && (proof.recovery?.digest !== current.recoveryDigest ||
       current.recoveryDigest !== undefined && !/^[a-f0-9]{64}$/.test(current.recoveryDigest)))
     throw new Error(`Retained recovery originals changed between preliminary capture and native admission; expected ${proof.recovery?.digest ?? "unavailable"}, observed ${current.recoveryDigest ?? "unavailable"}. Preserve exact producer references and the admitted snapshot; inspect those originals and reconcile the exact pending operation, never redispatch or silently recapture.`);
   if (!recoveredEpochCursor && (proof.timeoutRecovery?.digest !== current.timeoutDigest ||
       proof.timeoutRecovery && (canonicalDigest(proof.timeoutRecovery.packet) !== current.timeoutDigest ||
-        utf8Bytes(JSON.stringify(proof.timeoutRecovery.packet)) > 61440)))
+         utf8Bytes(JSON.stringify(proof.timeoutRecovery.packet)) > EXECUTE_TRANSPORT_MAX)))
     throw new Error("Timeout projection preliminary/native digest integrity mismatch.");
   const witness = recoveredEpochCursor ? undefined : current.checkpointObservation;
   if (witness !== undefined && (!witness || typeof witness !== "object" || Array.isArray(witness) ||
@@ -809,10 +1001,11 @@ function observeMainRequests(cursor = 0, records = [], settling = false, supplie
   if (supplied) return admitRequests(supplied, cursor, records, settling);
   invocation.requestObservation = (invocation.requestObservation ?? 0) + 1;
   const observerKey = `${key}.l${loop.number}.requests-${invocation.requestObservation}`;
+  const taskReview = !!loop.attempt?.taskReview?.synthesis;
   const task = JSON.stringify({ invocation: config.invocation, cursor,
       storeId: invocation.storeId, expectedHead: clone(invocation.head),
       ...(invocation.epoch > 0 ? { epoch: invocation.epoch } : {}),
-      ...(loop.attempt?.taskReview?.synthesis ? { observation: { key: observerKey,
+      ...(taskReview ? { observation: { key: observerKey,
         number: invocation.requestObservation, input: storeProjection.P.control.operation.input } } : {}) });
   const observe = (retry = 0) => dispatch([{ key: retry ? `${observerKey}.r${retry}` : observerKey, agent: "pitako.request-observer",
     context: "fresh", cwd: config.root, task,
@@ -830,15 +1023,22 @@ function observeMainRequests(cursor = 0, records = [], settling = false, supplie
     const page = JSON.parse(result.output);
     if (page?.code === "store-busy" && retry < 2) return observe(retry + 1);
     if (page?.code) throw Object.assign(new Error(page.reason), { code: page.code, recovery: page.recovery });
+    if (taskReview) {
+      if (page.version !== 1 || page.ok !== true || page.invocation !== config.invocation)
+        throw new Error("Invalid task review request observation.");
+      return admitRequestSnapshot(page.snapshot, page.cancellation, settling, cursor);
+    }
     return admitRequests(page, cursor, records, settling);
   });
   return save().then(() => observe());
 }
+function validExecuteRequest(request) {
+  return request?.v === 1 && request.invocation === config.invocation && text(request.requestId) &&
+    text(request.taskId) && ["cancel", "delete"].includes(request.kind) && /^[a-z][a-z0-9_-]{0,31}$/.test(request.origin ?? "");
+}
 function admitRequests(page, cursor = 0, records = [], settling = false) {
     if (page.version !== 1 || page.ok !== true || page.invocation !== config.invocation ||
-        !Array.isArray(page.requests) || page.requests.some(request => request.v !== 1 ||
-          request.invocation !== config.invocation || !text(request.requestId) || !text(request.taskId) ||
-          !["cancel", "delete"].includes(request.kind) || !/^[a-z][a-z0-9_-]{0,31}$/.test(request.origin ?? "")) ||
+        !Array.isArray(page.requests) || !page.requests.every(validExecuteRequest) ||
         !(page.next === null || Number.isSafeInteger(page.next) && page.next === cursor + page.requests.length && page.next > cursor))
       throw new Error(`Invalid execute request observation: ${page.reason ?? "invalid page"}; no worker dispatched.`);
     if (page.observed && (Object.keys(page.observed).sort().join(",") !== "count,next,requested,taskId" ||
@@ -848,7 +1048,23 @@ function admitRequests(page, cursor = 0, records = [], settling = false) {
       throw new Error("Invalid execute request wire window; no worker dispatched.");
     records.push(...page.requests);
     if (page.next !== null) return observeMainRequests(page.next, records, settling);
-    invocation.lastRequestPage = { ...page, requests: clone(records) };
+    invocation.lastRequestSnapshot = summarizeRequestPage({ ...page, requests: records }, 0, canonicalDigest);
+    return reconcileRequests(records, settling);
+}
+function admitRequestSnapshot(snapshot, cancellation, settling, cursor = 0) {
+  if (!snapshot || Object.keys(snapshot).sort().join(",") !== "count,cursor,digest,next" ||
+      snapshot.cursor !== 0 || !/^[a-f0-9]{64}$/.test(snapshot.digest ?? "") ||
+      !Number.isSafeInteger(snapshot.count) || snapshot.count < cursor ||
+      !(snapshot.next === null || snapshot.next === snapshot.count && snapshot.next > cursor) ||
+      cancellation !== null && (!snapshot.count || !validExecuteRequest(cancellation) || cancellation.taskId !== loop.task?.id))
+    throw new StoreError("execute-continuation-integrity", "Invalid task review request observation.");
+  // Bound observations commit their windows; the existing next observer
+  // resolves the complete prefix again instead of carrying it in the sandbox.
+  if (snapshot.next !== null) return observeMainRequests(snapshot.next, [], settling);
+  invocation.lastRequestSnapshot = clone(snapshot);
+  return reconcileRequests(cancellation ? [cancellation] : [], settling);
+}
+function reconcileRequests(records, settling) {
     for (const request of records) {
       const taskId = loop.task?.id ?? invocation.transitionReplay?.taskId;
       const retained = request.taskId === taskId && invocation.tasks[taskId];
@@ -878,16 +1094,18 @@ function persistCancellations() {
       queueApply("cancellation", loop.cancellationInput);
       return save().then(() => groupedIO(`cancellationDrain${invocation.requestObservation}`, { operation: "drain" }));
     }).then(() => {
-      const value = loop.cancellation.receipt;
-      invocation.backlogDigest = value.digest; invocation.currentView = null;
-      invocation.excludedScope = Object.fromEntries(value.cancelledScope.map(task => [task.id, task]));
-      for (const task of value.cancelledScope) {
-        if (invocation.tasks[task.id]) invocation.tasks[task.id].cancel = clone(task.cancel);
-      }
-      invocation.pendingCancellations = [];
-      delete loop.cancellation; delete loop.cancellationInput;
+      admitCancellation(loop.cancellation.receipt);
       return save();
     });
+}
+function admitCancellation(value) {
+  invocation.backlogDigest = value.digest; invocation.currentView = null;
+  invocation.excludedScope = Object.fromEntries(value.cancelledScope.map(task => [task.id, task]));
+  for (const task of value.cancelledScope) {
+    if (invocation.tasks[task.id]) invocation.tasks[task.id].cancel = clone(task.cancel);
+  }
+  invocation.pendingCancellations = [];
+  delete loop.cancellation; delete loop.cancellationInput;
 }
 // Advisory notice only: designated workflow gates, never worker-reported evidence.
 function recordOriginalProblem(task, receipt, descriptor) {
@@ -1039,6 +1257,11 @@ function admitFinalReview(receipt, request, target, observedAgent) {
       input: { seq: seed.input.seq, digest: seed.input.digest }, compliance: null },
     usage: clone(seed.body.usage), analysisCalls: clone(seed.body.analysisCalls),
   });
+  if (receipt.head) {
+    const fields = closingArchiveFields(seed.body);
+    target.closingArchiveSource = { ref: { seq: receipt.head.seq, digest: receipt.head.hash,
+      contentDigest: canonicalDigest(fields) }, fields };
+  }
   delete receipt.P.prompt.closingSeed;
 }
 function compactIntegratedReview() {
@@ -1720,9 +1943,14 @@ function advanceLoop(slot = "advance", number = loop.number) {
 }
 // Runtime operations have durable intentions and fresh retry keys, like gate.
 function loopIO(slot, input, owner = loop) {
-  if (input.operation === "baseline" && !input.refs)
+  if (input.operation === "baseline" && !input.refs) {
     input = { ...input, requestObservation: invocation.requestObservation ?? 0 };
+    const facts = baselineHistoryFacts(input.continuation);
+    if (facts) liveBaselineHistory = { key: input.intent.key, facts: clone(facts) };
+  }
   const pending = owner[slot] ??= { key: slot === "baselineIO" ? `${input.intent.key}.baseline` : `${key}.l${loop.number}.${slot}${slot === "selection" && loop.directorRetry ? ".d1" : ""}`, retry: 0, stage: "intention" };
+  const maxRetries = 2;
+  const retryKey = retry => pending.key + (retry ? `.r${retry}` : "");
   if (["close", "drain"].includes(input.operation) && pending.stage !== "receipt")
     dispatchedAction = { kind: "pending", op: input.operation, opKey: pending.key,
       ...(input.operation === "drain" && input.refs ? { input: clone(input.refs.input) } : {}),
@@ -1734,12 +1962,25 @@ function loopIO(slot, input, owner = loop) {
     return save().then(() => loopIO(slot, input, owner));
   }
   if (pending.stage === "receipt") {
+    if (input.operation === "taskDelta" && pending.recovered) return recoveredDeltaReceipt();
     if (slot !== "selection") return Promise.resolve(pending.receipt);
     assertSelection();
     return Promise.resolve({ ...pending.receipt, selected: loop.task });
   }
+  function recoveredDeltaReceipt(retry = 0) {
+    // The committed context proves the receipt, but does not name the native retry that produced it.
+    const childKey = retryKey(retry);
+    return observeStatus(childKey, true).then(observed => {
+      const cause = barrier(observed, childKey) ?? (observed?.runId ? barrier(observed, observed.runId) : null);
+      if (cause) throw nativeBarrier(cause, nativeReference(childKey, observed));
+      if (observed?.agent && pitakoAgentFamily(observed.agent) !== "loop-io" ||
+          observed?.key && ![childKey, observed.runId].includes(observed.key))
+        throw new StoreError("execute-continuation-integrity", "Task review delta producer identity mismatch.");
+      return retry < maxRetries ? recoveredDeltaReceipt(retry + 1) : pending.receipt;
+    });
+  }
   function run() {
-    const childKey = pending.key + (pending.retry ? `.r${pending.retry}` : "");
+    const childKey = retryKey(pending.retry);
     return Promise.resolve().then(() => {
       if (!pending.dispatched || budgetRejected(childKey)) return;
       return observeStatus(pending.ref?.runId ?? pending.ref?.key ?? childKey, true).then(observed => {
@@ -1760,13 +2001,13 @@ function loopIO(slot, input, owner = loop) {
         { nativeFailure: result.nativeFailure });
       let receipt;
       const last = result.output?.trim().split("\n").at(-1);
-      try { if (utf8Bytes(last ?? "") <= 61440) receipt = JSON.parse(last); } catch (_) { /* Missing transport output is retried. */ }
+      try { if (utf8Bytes(last ?? "") <= EXECUTE_TRANSPORT_MAX) receipt = JSON.parse(last); } catch (_) { /* Missing transport output is retried. */ }
       // With no committed head, the first advance can retry its original input
       // against the replacement store without charging another loop.
       const firstAdvanceQuarantined = slot === "advance" && !invocation.head &&
         receipt?.code === "store-corrupt" && receipt.recovery?.root === config.root &&
         text(receipt.recovery.storeId) && text(receipt.recovery.quarantine);
-      if (receipt?.error === "loop-io" && (receipt.code === "store-busy" || firstAdvanceQuarantined) && pending.retry < 2) {
+      if (receipt?.error === "loop-io" && (receipt.code === "store-busy" || firstAdvanceQuarantined) && pending.retry < maxRetries) {
         pending.retry++; delete pending.ref; pending.dispatched = false;
         return save().then(run);
       }
@@ -1788,8 +2029,9 @@ function loopIO(slot, input, owner = loop) {
         }
         loopIOViewOverflow(receipt, pending.ref);
         const semantic = receipt.selectionRejected || receipt.replayRejected ||
-          /backlog-conflict:|integrity|digest mismatch|replay differs|completed .* changed|exceeds 61440/.test(receipt.reason ?? "");
-        if (!semantic && pending.retry < 2) {
+          /backlog-conflict:|integrity|digest mismatch|replay differs|completed .* changed/.test(receipt.reason ?? "") ||
+          String(receipt.reason ?? "").includes(`exceeds ${EXECUTE_TRANSPORT_MAX}`);
+        if (!semantic && pending.retry < maxRetries) {
           pending.retry++; delete pending.ref; return save().then(run);
         }
         const backlogConflict = receipt.reason?.startsWith("backlog-conflict:");
@@ -1804,7 +2046,7 @@ function loopIO(slot, input, owner = loop) {
           } : {}) });
       }
       if (!terminalLoopIOResult(result, childKey, input.operation) || !receipt) {
-        if (pending.retry >= 2) throw new Error(`loop-io ${slot} has no terminal receipt: ${result.error ?? childKey}`);
+        if (pending.retry >= maxRetries) throw new Error(`loop-io ${slot} has no terminal receipt: ${result.error ?? childKey}`);
         pending.retry++; delete pending.ref; return save().then(run);
       }
       receipt = decodeLoopIOOutput(receipt);
@@ -1888,7 +2130,7 @@ function loopIO(slot, input, owner = loop) {
       }
       return save().then(() => slot === "selection" ? { ...projection, selected: loop.task } : projection);
     }).catch(error => {
-      if (persistenceFailed || error.nativeFailure?.code !== "native-dispatch" || pending.retry >= 2) throw error;
+      if (persistenceFailed || error.nativeFailure?.code !== "native-dispatch" || pending.retry >= maxRetries) throw error;
       return observeStatus(pending.ref?.runId ?? childKey, true).then(observed => {
         if (text(observed?.runId)) {
           pending.ref = nativeReference(childKey, observed);
@@ -1901,7 +2143,7 @@ function loopIO(slot, input, owner = loop) {
       });
     });
   }
-  const previousKey = pending.key + (pending.retry ? `.r${pending.retry}` : "");
+  const previousKey = retryKey(pending.retry);
   if (input.operation === "taskDelta") return run();
   if (pending.dispatched && !budgetRejected(previousKey)) {
     return observeStatus(pending.ref?.runId ?? previousKey, true).then(observed => {
@@ -1926,7 +2168,7 @@ function settleTask() {
     expectedDigest: invocation.backlogDigest, key: `${key}.l${loop.number}.settlement`,
     invocation: config.invocation, loop: loop.number, authority: backlogAuthority(), settle: true,
     director: { select: null, changes: [], reason: result.diagnosis },
-    progress: { taskId: loop.task.id, progress: loop.metricSeries, remaining: result.remaining.join("; ").slice(0, 256) },
+    progress: { taskId: loop.task.id, progress: loop.metricSeries, remaining: result.remaining.join("; ").slice(0, SETTLEMENT_REMAINING_UNITS) },
     ...(result.status === "complete" ? { confirmedUnit: { taskId: loop.task.id, kind: "unit", workerStatus: "complete", receipt } } : {}),
   };
   queueApply("settlement", input);
@@ -2034,7 +2276,8 @@ current human decisions and limits. Follow relevant provenance, not an exhaustiv
 Do not find general product defects, design additional tests, or publish another plan.
 NEW CAUSAL SOURCES (exact original references): ${JSON.stringify(sources)}
 PREVIOUS OBSERVATIONS AND ORIGINALS: ${JSON.stringify(demandHistory())}
-Return memo, evidenceLimits and observations with source reference, demand and reason.
+Return memo, evidenceLimits and observations with source reference, demand and reason,
+within ${DEMAND_OBSERVATION_MAX} UTF-8 bytes of serialized JSON for the whole observation.
 Empty observations and analytical uncertainty are valid advice, not veto, approval,
 certification, removal orders, investigation/tests or extra human approval. Preserve necessary
 work in mixed tasks, explicit requirements, admitted gates and whole-spec sufficiency.`,
@@ -2044,6 +2287,7 @@ work in mixed tasks, explicit requirements, admitted gates and whole-spec suffic
           !value.evidenceLimits.every(text) || !Array.isArray(value.observations) ||
           value.observations.some(item => !text(item?.source) || !text(item.demand) || !text(item.reason)))
         throw new Error("Demand observation lacks a usable structured original.");
+      assertDemandObservationBudget(utf8Bytes(JSON.stringify(value)));
       const ref = { ...loop.analysisCalls.find(call => call.key === childKey).ref, ...nativeReference(childKey, result) };
       // Constant-size ring of refs; the closed loop itself is archived without it.
       retainDemandObservation(invocation, loop.number, ref);
@@ -2288,12 +2532,27 @@ function frameIntent(sourceKey) {
   if (!intent) throw new Error("Missing authenticated checkpoint source intent.");
   return intent;
 }
-function retainFrameIntent(intent, list, first = false) {
+function frameRestoreSources(keys) {
+  return invocation.taskFrame.intents?.through
+    ? { through: clone(invocation.taskFrame.intents.through), keys: clone(keys) }
+    : keys.map(key => clone(frameIntent(key)));
+}
+function retainFrameIntent(intent, reference, list, first = false) {
   const frame = invocation.taskFrame;
-  const intents = frame.intents ??= {};
-  if (intents[intent.key] && !same(intents[intent.key], intent))
-    throw new Error("Checkpoint source intent conflicts with retained bytes.");
-  intents[intent.key] ??= clone(intent);
+  // Keep already-committed inline frames replayable; new slots retain a
+  // single prefix endpoint and only the ordered keys used for restoration.
+  if (frame.intents && !frame.intents.through) {
+    if (frame.intents[intent.key] && !same(frame.intents[intent.key], intent))
+      throw new Error("Checkpoint source intent conflicts with retained bytes.");
+    frame.intents[intent.key] ??= clone(intent);
+  } else {
+    const retained = frame.intents?.through;
+    const through = committedIntentReference(reference, invocation.head);
+    if (retained && (through.seq < retained.seq || through.seq === retained.seq && !same(retained, through)))
+      throw new Error("Checkpoint source intent conflicts with retained reference.");
+    frame.intents = { through };
+    if (list === "reviewIntents") return;
+  }
   const keys = frame[list] ??= [];
   if (!keys.includes(intent.key)) first ? keys.unshift(intent.key) : keys.push(intent.key);
 }
@@ -2372,7 +2631,7 @@ function checkpointFallback(observed, ref, task, timeoutRenewal = false) {
     const { taskId, attempt, resultRef, ...receipt } = invocation.lastConfirmed ?? {};
     const result = loopResults().find(item => item.taskId === taskId && item.attempt === attempt && same(item.ref, resultRef));
     if (descriptor.pauseSource && (!same(descriptor.pauseSource.confirmation, receipt) ||
-        descriptor.pauseSource.checkpoint.key !== result?.checkpoint?.key))
+        (descriptor.pauseSource.key ?? descriptor.pauseSource.checkpoint?.key) !== result?.checkpoint?.key))
       throw new Error("Confirmed pause source conflicts with admitted pending progress.");
     if (taskId !== task.id || !["blocked", "continue", "gaps"].includes(result?.status) || !(result.remainingCount > 0) ||
         receipt.kind !== "pause" || !same(receipt, result.checkpoint?.confirmation) ||
@@ -2398,16 +2657,17 @@ function checkpointFallback(observed, ref, task, timeoutRenewal = false) {
     const failure = restorationPendingFailure(ref, descriptor.restore && ref.runId && barrier(observed, ref.runId) === "interrupted");
     throw Object.assign(new Error(failure.reason), { nativeFailure: failure });
   }
+  assertAttemptBudget(descriptor.number + 1);
   checkpointObservation = undefined;
   const manifest = `${config.root}/.pi/subagents/checkpoints/${descriptor.checkpoint.key}/manifest.json`;
   // The modifying worker reads and validates these exact bytes through the owned
   // helper before any effect. No model inspector/result rescue is a prerequisite.
   const checkpoint = { key: descriptor.checkpoint.key, manifest };
-  const sources = [clone(descriptor.checkpoint), ...(frame.sources ?? []).filter(sourceKey => sourceKey !== descriptor.checkpoint.key)
-    .map(frameIntent)].sort((a, b) => b.attempt - a.attempt);
+  const sources = [descriptor.checkpoint.key, ...(frame.sources ?? []).filter(key => key !== descriptor.checkpoint.key)]
+    .sort((a, b) => Number(b.split(".a").at(-1)) - Number(a.split(".a").at(-1)));
   const confirmedUnit = descriptor.restore?.authority?.confirmedUnit ?? confirmedUnitForPending();
-  const observations = sources.map(source => ({ key: source.key,
-    manifest: `${config.root}/.pi/subagents/checkpoints/${source.key}/manifest.json` }));
+  const observations = sources.map(key => ({ key,
+    manifest: `${config.root}/.pi/subagents/checkpoints/${key}/manifest.json` }));
   if (confirmedUnit) observations.push({ key: confirmedUnit.checkpointRef.split("/").at(-2),
     manifest: confirmedUnit.checkpointRef.replace(/unit\.json$/, "manifest.json") });
   descriptor.fallback = { stage: "admitted", source: clone(ref),
@@ -2419,7 +2679,7 @@ function checkpointFallback(observed, ref, task, timeoutRenewal = false) {
     timeoutMs: effectiveTimeouts().workerMs,
     key: `${key}.l${loop.number}.t${loop.cursor + 1}.a${descriptor.number + 1}`, stage: "intention",
     continuationRef: descriptor.result?.ref ?? null, ...(descriptor.pauseSource ? { pauseSource: clone(descriptor.pauseSource) } : {}), restore: { undispatched: true,
-      sourceKeys: sources.map(source => source.key), evidence, observation: checkpoint, observations,
+      sourceKeys: sources, evidence, observation: checkpoint, observations,
       producer: clone(ref), authority: { pending: true, stop: false, permissionDenied: false,
         activeWriter: null, references: [ref.runId ?? ref.key, manifest],
         ...(confirmedUnit ? { confirmedUnit } : {}),
@@ -2430,10 +2690,10 @@ function checkpointFallback(observed, ref, task, timeoutRenewal = false) {
   frame.operations.push({ key: loop.attempt.key, evidence,
     confirmedPause: clone(loop.attempt.restore.authority.confirmedPause ?? null) });
   if (evidence && !frame.evidence.includes(evidence)) frame.evidence.push(evidence);
-  // Unsealed interrupted sources have no admitted manifest digest; retain their full v2 intents.
-  for (const source of sources) if (!frame.restorationKeys.includes(source.key)) {
-    frame.restorationKeys.push(source.key);
-    retainFrameIntent(source, "sources");
+  // Unsealed interruptions still require the exact committed intent.
+  if (!frame.restorationKeys.includes(descriptor.checkpoint.key)) {
+    frame.restorationKeys.push(descriptor.checkpoint.key);
+    retainFrameIntent(descriptor.checkpoint, descriptor.intent, "sources");
   }
   // New material checkpoint evidence resolves only the prior technical suspension.
   // Native Stop/permission barriers were checked above and are never cleared here.
@@ -2513,10 +2773,12 @@ function workerValue(result, descriptor, task, statusRef, observed) {
   }
   // These summaries are workflow-owned projections for the existing ledger/report.
   value.workDone = value.work;
+  // Repair diagnosis reads the committed prefixes, not the tail-free grouped gate.
+  const diagnosisGates = descriptor.gate?.diagnosisGates ?? receipt?.gates;
   value.diagnosis = receipt?.mutated ? "Gate commands mutated the candidate."
     : receipt?.stalled ? "Three consecutive non-improving attempts; return the task to the director."
-    : receipt?.gates.filter(gate => gate.status !== "pass").map(gate =>
-      `${gate.id}: ${gate.status}; ${gate.logRef}; ${gate.tail.slice(0, 128)}`).join("\n").slice(0, 4096) || value.remaining.join("; ") || value.work;
+    : diagnosisGates?.filter(gate => gate.status !== "pass").map(gate =>
+      `${gate.id}: ${gate.status}; ${gate.logRef}; ${gate.tail.slice(0, FOLDED_GATE_TAIL_MAX)}`).join("\n").slice(0, 4096) || value.remaining.join("; ") || value.work;
   if (observed && value.status === "continue" && !value.remaining.length)
     value.remaining = [checksCurrent ? "Worker has not reported completion." : "Resolve workflow gate failures."];
   value.usefulProgress = !receipt?.stalled;
@@ -2542,7 +2804,7 @@ function workerValue(result, descriptor, task, statusRef, observed) {
 }
 
 function admitWorker(result, descriptor, task, recoveryRef, statusRef, observed, structural) {
-  retainFrameIntent(descriptor.checkpoint, "reviewIntents");
+  retainFrameIntent(descriptor.checkpoint, descriptor.intent, "reviewIntents");
   let parsed;
   // A report that breaks the result contract is a rejected attempt, not a root
   // halt. Its original stays in the native record; nothing from it is admitted.
@@ -2591,7 +2853,9 @@ function admitWorker(result, descriptor, task, recoveryRef, statusRef, observed,
   descriptor.revival = { ...(descriptor.revival ?? { decision: "fresh", code: peak === null ? "missing-peak" : "fresh-dispatch" }),
     opinion: value?.continuation.mode ?? "fresh", reason: value?.continuation.reason ?? "", peak };
   descriptor.capturedPaths = observed?.capturedPaths ?? 0;
-  if (!parsed.rejection) (invocation.taskFrame.workerKnowledge ??= {})[descriptor.key] = clone(value.knowledge);
+  if (!parsed.rejection) (invocation.taskFrame.workerKnowledge ??= {})[descriptor.key] =
+    descriptor.closedKnowledge ? clone(descriptor.closedKnowledge) :
+      original ? workerKnowledgeReference(original, value.knowledge, canonicalDigest) : clone(value.knowledge);
   projected.revival = clone(descriptor.revival);
   if (recoveryRef) projected.ref = { ...projected.ref, ...descriptor.launch,
     recovery: { ref: recoveryRef, field: "structuredOutput.workerResult" } };
@@ -2637,11 +2901,6 @@ function admitWorker(result, descriptor, task, recoveryRef, statusRef, observed,
 // Recovery cache only: larger native results still follow normal admission.
 // HUMAN #2885: 24 KiB is >5x the measured current-schema worker maximum.
 const RECEIVED_RESULT_LIMIT = 24 * 1024;
-function normalizedWorkerKnowledge(knowledge) {
-  const bounded = content => retainedText(content, { bytes: 2048 });
-  return { findings: Array.isArray(knowledge?.findings) ? knowledge.findings.filter(text).slice(0, 8).map(bounded) : [],
-    handoff: bounded(knowledge?.handoff) };
-}
 function workerKnowledge(result) {
   const reference = result?.knowledge;
   if (!reference?.key) return reference;
@@ -2790,7 +3049,7 @@ function verifyAttempt(descriptor, task, value, reuse) {
       let receipt;
       if (typeof result?.output === "string") {
         const last = result.output.trim().split("\n").at(-1);
-        if (utf8Bytes(last ?? "") <= 61440) {
+        if (utf8Bytes(last ?? "") <= EXECUTE_TRANSPORT_MAX) {
           try { receipt = JSON.parse(last); } catch (_) { /* Malformed output is not gate evidence. */ }
         }
       }
@@ -2948,11 +3207,7 @@ function closeAttemptInput(descriptor, task, value) {
   const sealed = clone(next); sealed.progress.previous = null;
   const nextBaselines = descriptor.close?.input?.nextBaseline ?? { sealed, observed: next };
   const seal = { v: 1, intent: descriptor.checkpoint,
-    ...(descriptor.restore ? { restoreSources: descriptor.restore.sourceKeys.map(sourceKey => {
-      const source = frameIntent(sourceKey);
-      if (!source) throw new Error("Missing authenticated restoration source intent.");
-      return source;
-    }) } : {}) };
+    ...(descriptor.restore ? { restoreSources: frameRestoreSources(descriptor.restore.sourceKeys) } : {}) };
   // Compare to the committed original, not the possibly normalized received result.
   // A close without a prior gate needs no fallback: its frame hasn't admitted this worker's knowledge yet.
   const workerOriginal = storeProjection?.P.prompt?.execution?.worker;
@@ -3002,6 +3257,27 @@ function recordWorkerClose(descriptor, result, task) {
     ...(op === "gate" ? { gateTimeouts: task.gates.map(gate => gate.timeoutMs ?? 1800000),
       gateMetricMs: task.metric ? 1800000 : 0 } : {}) };
 }
+function committedCloseSuccessor(transport, descriptor, workerStatus) {
+  if (descriptor.number < A_max) return false;
+  const execution = transport.P?.prompt.execution;
+  const folded = execution?.foldedContinuation;
+  const baseline = groupedStep(transport, "nextBaseline");
+  if (baseline.captured === false && !(execution?.checkpoint?.attempt > descriptor.number) &&
+      !(folded?.attempt?.key === descriptor.key && folded.checkpoint?.attempt > descriptor.number)) return false;
+  const seal = groupedStep(transport, "seal");
+  const outcome = seal.receipt?.outcome;
+  if (baseline.captured !== true || baseline.variant !== outcome || baseline.sealOutcome !== outcome ||
+      seal.kind !== "pause" || seal.workerStatus !== workerStatus || workerStatus === "blocked" ||
+      !["sealed", "observed"].includes(outcome) ||
+      folded?.attempt?.key !== descriptor.key || folded.attempt.number !== descriptor.number ||
+      !same(folded.ref, { seq: transport.head.seq, digest: transport.head.hash }) ||
+      folded.checkpoint?.attempt !== descriptor.number + 1 ||
+      folded.checkpoint.key !== descriptor.key.replace(/\.a\d+$/, `.a${descriptor.number + 1}`) ||
+      !same(folded.checkpoint, execution.checkpoint) || !same(folded.checkpoint.baseline, baseline.candidate) ||
+      !same(folded.intent, committedIntentReference(baseline.intent, transport.head)))
+    throw new StoreError("execute-continuation-integrity", "Committed close next-baseline capture differs from its continuation.");
+  return true;
+}
 function closeAttempt(descriptor, task, value) {
   if (descriptor.close?.input?.refs) {
     // Reference conversion happens only after all close decisions and request effects settle.
@@ -3016,6 +3292,10 @@ function closeAttempt(descriptor, task, value) {
   }
   const savedReceipt = descriptor.close?.stage === "receipt";
   const input = closeAttemptInput(descriptor, task, value);
+  // Both the receipt and later gate outputs can cite this exact close input.
+  const { taskState, results } = input.continuation;
+  if (taskState.last && !liveCloseInputs.some(source => source.key === descriptor.key))
+    liveCloseInputs = [...liveCloseInputs.slice(-1), { key: descriptor.key, facts: clone({ taskState, results }) }];
   const gateTask = input.gate.task;
   const nextBaselines = input.nextBaseline;
   const gateKey = input.gate.key;
@@ -3047,7 +3327,10 @@ function closeAttempt(descriptor, task, value) {
         !same(candidate(selected.after), candidate(gate.receipt.after)))
       throw new Error("Close seal selection differs from workflow evidence.");
     receiptReference(selected.gate);
+    const folded = storeProjection && same(storeProjection.head, transport.head) &&
+      storeProjection.P.prompt.execution?.foldedContinuation;
     descriptor.gate = { key: gateKey, stage: "receipt", ref: clone(descriptor.close.ref),
+      ...(folded?.attempt.key === descriptor.key ? { diagnosisGates: folded.gate.receipt.gates } : {}),
       receipt: { ...gate.receipt, contextPeak: transport.projection.contextPeak } };
     const requests = groupedStep(transport, "nextRequests"), baseline = groupedStep(transport, "nextBaseline");
     const earlier = groupedStep(transport, "requests");
@@ -3061,7 +3344,9 @@ function closeAttempt(descriptor, task, value) {
         (observed?.count ?? requests.requests.length) < earlier.count)
       throw Object.assign(new Error("Close request snapshot integrity conflict."), { checkpointIntegrity: true });
     const outcome = selected.receipt.outcome;
-    const variant = kind === "pause" && value.status !== "blocked" && ["sealed", "observed"].includes(outcome) &&
+    const replayedCapture = committedCloseSuccessor(transport, descriptor, value.status);
+    const variant = (descriptor.number < A_max || replayedCapture) &&
+      kind === "pause" && value.status !== "blocked" && ["sealed", "observed"].includes(outcome) &&
       (observed ? observed.next === null && !observed.requested :
         requests.next === null && !requests.requests.some(request => request.taskId === task.id)) ? outcome : null;
     if (baseline.variant !== variant || baseline.sealOutcome !== outcome || baseline.captured !== (variant !== null))
@@ -3069,6 +3354,9 @@ function closeAttempt(descriptor, task, value) {
     if (variant && (storeProjection?.head.seq !== transport.head?.seq ||
         storeProjection.P.prompt.execution?.checkpoint.key !== nextBaselines[variant].key))
       throw Object.assign(new Error("Close continuation reference integrity mismatch."), { checkpointIntegrity: true });
+    if (replayedCapture && !same({ ...nextBaselines[variant], baseline: baseline.candidate },
+      transport.P.prompt.execution.checkpoint))
+      throw new StoreError("execute-continuation-integrity", "Committed close next-baseline capture differs from its intention.");
     if (savedReceipt && !same(currentCandidate, candidate(gate.receipt.after))) {
       const reason = "Current candidate differs from the saved close gate receipt; recovery required, gates must not be rerun.";
       loop.halt = { status: "blocked", code: "recovery", reason, ref: clone(descriptor.close.ref) };
@@ -3097,7 +3385,6 @@ const taskReviewFinding = object({
   evidence: string,
 });
 taskReviewFinding.properties.predatesTask = { type: "boolean" };
-const TASK_REVIEW_FINDINGS_MAX = 8;
 const taskReviewAnswer = object({
   verdict: string, score: { type: "integer", minimum: 0, maximum: 10 },
   findings: { type: "array", maxItems: TASK_REVIEW_FINDINGS_MAX, items: taskReviewFinding },
@@ -3109,31 +3396,6 @@ const taskReviewSchema = object({
 Object.assign(taskReviewSchema.properties, {
   remaining: list(string), diagnosis: string, revival: string,
 });
-function taskReviewProjection(value, reference, carried) {
-  const questions = ["completeness", "correctness", "scope"];
-  const scores = {}, blocking = [], notes = [];
-  for (const name of questions) {
-    const answer = value?.[name];
-    if (!Number.isInteger(answer?.score) || answer.score < 0 || answer.score > 10 ||
-        !text(answer.verdict) || !Array.isArray(answer.findings) || answer.findings.length > TASK_REVIEW_FINDINGS_MAX ||
-        answer.score < 10 && !answer.findings.length) throw new Error("Invalid anchored task review answer.");
-    scores[name] = answer.score;
-    for (const finding of answer.findings) {
-      if (!text(finding.summary) || !text(finding.evidence) ||
-          typeof finding.introducedByDelta !== "boolean" || typeof finding.affectsTask !== "boolean")
-        throw new Error("Invalid task review finding.");
-      (finding.introducedByDelta || finding.affectsTask || carried && finding.predatesTask !== true
-        ? blocking : notes).push(retainedText(finding.summary, { units: 256, bytes: 768 }));
-    }
-  }
-  if (typeof value.conflict !== "boolean") throw new Error("Invalid task review conflict.");
-  return { scores, admitted: Object.values(scores).every(score => score >= 9) && !blocking.length && !value.conflict,
-    blocking, conflict: value.conflict, notes: notes.length ? reference : null,
-    ...(Array.isArray(value.remaining) && value.remaining.every(text)
-      ? { remaining: value.remaining.slice(0, 4).map(item => retainedText(item, { units: 256, bytes: 768 })) } : {}),
-    ...(text(value.diagnosis) ? { diagnosis: excerpt(value.diagnosis) } : {}),
-    ...(text(value.revival) ? { revival: excerpt(value.revival) } : {}) };
-}
 function reviewProjection(reference) {
   if (!reference) return undefined;
   // Retained pre-deduplication intentions and ledger bodies keep their original bytes.
@@ -3147,6 +3409,12 @@ function taskReviewRepair() {
   const verdict = reviewProjection(repair.source);
   return { ...repair, blocking: verdict.blocking, remaining: verdict.remaining ?? verdict.blocking,
     diagnosis: verdict.diagnosis ?? "", revival: verdict.revival ?? "" };
+}
+function retainTaskReviewRepair(frame, reference, projection) {
+  if (projection.admitted) return;
+  const repair = frame.reviewRepair;
+  frame.reviewRepair = { ...(repair?.attempt ? { attempt: repair.attempt } : {}), source: reference,
+    exhausted: !!repair?.attempt || projection.conflict };
 }
 function reviewTask(descriptor, task) {
   const review = descriptor.taskReview ??= {};
@@ -3167,11 +3435,14 @@ function reviewTask(descriptor, task) {
       }), Promise.resolve()));
   })() : Promise.resolve();
   descriptor.delta ??= { key: `${descriptor.key}.delta`, retry: 0, stage: "intention" };
-  const intents = [...new Map([...(invocation.taskFrame.reviewIntents ?? []).map(frameIntent),
+  const legacy = invocation.taskFrame.intents && !invocation.taskFrame.intents.through;
+  const intents = legacy ? [...new Map([...(invocation.taskFrame.reviewIntents ?? []).map(frameIntent),
     ...(invocation.taskFrame.sources ?? []).map(frameIntent), descriptor.checkpoint]
-    .map(intent => [intent.key, intent])).values()].sort((a, b) => a.attempt - b.attempt);
+    .map(intent => [intent.key, intent])).values()].sort((a, b) => a.attempt - b.attempt)
+    : { through: clone(descriptor.intent) };
   return access.then(() => loopIO("delta", { operation: "taskDelta", root: config.root, invocation: config.invocation,
-    requestObservation: invocation.requestObservation ?? 0, intents }, descriptor)).then(delta => {
+    requestObservation: invocation.requestObservation ?? 0, intents,
+    ...(!legacy ? { key: descriptor.key } : {}) }, descriptor)).then(delta => {
     if (delta.unsettled === true) { review.unsettled = true; return; }
     if (!Array.isArray(delta.touched) || !Array.isArray(delta.netChanged) || delta.netChanged.length > 200 ||
         ![...delta.touched, ...delta.netChanged].every(text)) throw new Error("Invalid task delta evidence.");
@@ -3183,13 +3454,13 @@ function reviewTask(descriptor, task) {
         ![diff.bytes, diff.lines, diff.omitted].every(value => Number.isSafeInteger(value) && value >= 0) ||
         diff.lines < 1 : diff !== null) throw new Error("Invalid task delta evidence.");
     if (!delta.touched.length) return;
-    const carried = !!task.remaining?.length || (task.progress?.last5?.length ?? 0) > 0 ||
-      (task.progress?.nonImproving ?? 0) > 0;
+    const carried = carriedTaskReview(task);
     const brief = `Read-only per-task review. Read the complete immutable spec and its Scope and Exclusions:
 ${invocation.association.source} (SHA-256 ${invocation.association.digest}).
 ${fullContext()}
 Frozen amendments: ${canonicalJSON(invocation.amendments ?? [])}.
 Task definition: ${canonicalJSON(task)}.
+Backlog audit history stays in ${invocation.backlogPath}; if needed, verify the admitted backlog digest ${loop.taskBacklogDigest} and task ID ${JSON.stringify(task.id)} before relying on it.
 Delta reference: ${canonicalJSON(diff)}.
 a/ = slot baseline before attempt 1, b/ = current candidate.
 Read the record with pitako_store (op: record, storeId, scope, seq); page it fully and match its digest.
@@ -3208,6 +3479,9 @@ Distinguish correctness from sufficiency; verify every required task outcome aga
 For each question give a verdict, score 0-10, and concrete source-evidenced findings.
 Return at most ${TASK_REVIEW_FINDINGS_MAX} findings per question. Above that cap, consolidate related findings
 without dropping blocking outcomes or their evidence; cite complete originals for supporting detail.
+For relaunch recovery, keep the decision summary (including blocking summaries and repair guidance)
+concise: its projection and producer reference must fit ${TASK_REVIEW_PROJECTION_MAX} UTF-8 bytes.
+Cite sources rather than quoting them at length.
 Anchors: 10 = fully satisfied, no finding; 9 = satisfied with minor concrete non-blocking findings;
 7-8 = material unmet outcome; 4-6 = major defects; 0-3 = absent or fundamentally wrong.
 Every score below 10 requires a concrete finding. Every finding states introducedByDelta,
@@ -3241,14 +3515,10 @@ Admit only if all three scores >=9 and no introduced or task-outcome finding blo
         if (!path || !text(result.runId)) throw new Error("Task review original was not published.");
         const body = clone(result.structuredOutput);
         const reference = { key: childKey, runId: result.runId, path, digest: canonicalDigest(body) };
-        const projection = taskReviewProjection(body, reference, carried);
+        const { projection } = admitTaskReviewProjection(body, reference, result.agent, carried);
         (invocation.taskFrame.reviewProjections ??= {})[childKey] = projection;
         review[stage] = reference;
-        if (stage === "synthesis" && !projection.admitted) {
-          const repair = invocation.taskFrame.reviewRepair;
-          invocation.taskFrame.reviewRepair = { ...(repair?.attempt ? { attempt: repair.attempt } : {}), source: reference,
-            exhausted: !!repair?.attempt || projection.conflict };
-        }
+        if (stage === "synthesis") retainTaskReviewRepair(invocation.taskFrame, reference, projection);
         return save();
       });
     }), Promise.resolve());
@@ -3280,8 +3550,10 @@ function sealAndAdmit(result, descriptor, task, recoveryRef, statusRef) {
     // Ineligible attempts retain the grouped close, including its request observation.
     if (!descriptor.taskReview?.synthesis && !descriptor.taskReview?.unsettled && !descriptor.seal)
       return closeAttempt(descriptor, task, structural.value).then(receipt => { groupedSeal = receipt; });
-    return (descriptor.recoveredRequests
-      ? admitRequests(descriptor.recoveredRequests, 0, [], true)
+    const recovered = descriptor.recoveredRequests;
+    return (recovered ? Array.isArray(recovered.requests.requests)
+      ? admitRequests(recovered.requests, 0, [], true)
+      : admitRequestSnapshot(recovered.requests, recovered.cancellation, true)
       : observeMainRequests(0, [], true)).then(() => {
       if (invocation.intentions?.length) return groupedIO("finishDrain", { operation: "drain" }, invocation);
     });
@@ -3314,11 +3586,8 @@ function sealAndAdmit(result, descriptor, task, recoveryRef, statusRef) {
     return (groupedSeal ? save().then(() => []) : reusedSealer ? Promise.resolve([reusedSealer.result]) :
       save().then(() => dispatch([{ key: sealKey, agent: "pitako.checkpoint-sealer",
         task: canonicalJSON({ v: 1, intent, kind,
-          ...(descriptor.restore ? { restoreSources: descriptor.restore.sourceKeys.map(sourceKey => {
-            const source = frameIntent(sourceKey);
-            if (!source) throw new Error("Missing authenticated restoration source intent.");
-            return source;
-          }) } : {}) }), cwd: config.root, context: "fresh", output: false, outputMode: "inline",
+          ...(descriptor.restore ? { restoreSources: frameRestoreSources(descriptor.restore.sourceKeys) } : {}) }),
+        cwd: config.root, context: "fresh", output: false, outputMode: "inline",
         outputSchema: false, reads: false, progress: false }]))).then(([sealed]) => {
       if (!groupedSeal) {
         ref = { ...nativeReference(sealKey, sealed), agent: "pitako.checkpoint-sealer" };
@@ -3336,7 +3605,7 @@ function sealAndAdmit(result, descriptor, task, recoveryRef, statusRef) {
             item.exitCode !== undefined && item.exitCode !== 0)))
         throw nativeBarrier("Checkpoint sealer lacks successful terminal stdout.", ref);
       let observed = groupedSeal?.receipt;
-      if (typeof sealed?.output === "string" && utf8Bytes(sealed.output) <= 61440) {
+      if (typeof sealed?.output === "string" && utf8Bytes(sealed.output) <= EXECUTE_TRANSPORT_MAX) {
         try { observed = JSON.parse(sealed.output); } catch (_) { /* Invalid stdout is a barrier, not evidence. */ }
       }
       if (!groupedSeal && text(observed?.code) && text(observed.reason) &&
@@ -3429,6 +3698,8 @@ function sealAndAdmit(result, descriptor, task, recoveryRef, statusRef) {
     if (settled) inFlight.set(ref.key, { key: ref.key, role: "checkpoint-sealer", runId: ref.runId });
     return (settled ? save() : Promise.resolve()).then(() => {
       const admitted = admitWorker(result, descriptor, task, recoveryRef, statusRef, observed, structural.rejection ? structural : undefined);
+      if (!structural.rejection && inFlight.get(descriptor.key)?.runId === descriptor.launch?.runId)
+        inFlight.delete(descriptor.key);
       for (const [key, child] of inFlight)
         if (child.role === "checkpoint-sealer" && key.startsWith(`${descriptor.key}.seal`))
           inFlight.delete(key);
@@ -3800,6 +4071,7 @@ function finish(status, reason, drained = false) {
       delete invocation.finishDrain.input;
       return save().then(() => finish(status, reason, true));
     }).catch(error => {
+      if (isContinuationBudgetCode(error.code)) return stopForContinuationBudget(error);
       if (error.code === "superseded") return finish("partial", error.message, true);
       if (error.recovery || error.code === "wrong-cwd") throw error;
       if (canSaveBudgetExhaustion(error))
@@ -3848,6 +4120,28 @@ function finish(status, reason, drained = false) {
     originalProblem: originalProblem(),
   };
 }
+function continuationBudgetHalt(cursor, stage, reason) {
+  return { stage, reason, digest: canonicalDigest({ action: clone(cursor.action), stage, reason }) };
+}
+function continuationBudgetDisposition(disposition, code) {
+  return { ...disposition, code, action: { ...disposition.action, actor: "human",
+    operation: "resolve the budget violation before authorizing a new invocation" } };
+}
+function stopForContinuationBudget(error, cursor) {
+  let reason = excerpt(String(error.message));
+  // Use the admitted cursor, not partially staged state from the rejected operation.
+  return Promise.resolve().then(() => cursor ?? (invocation?.head ? state.get(stateKey) : null))
+    .then(saved => {
+      cursor = saved;
+      if (cursor?.invocation === config.invocation && matchesCursorRequest(cursor)) {
+        const halt = continuationBudgetHalt(cursor, error.code, reason);
+        return persistState(stateKey, { ...cursor, halt });
+      }
+    }).catch(saveError => {
+      reason += ` Essential persistence failed; budget halt could not be retained: ${String(saveError.message ?? saveError)}`;
+    }).then(() => continuationBudgetDisposition(cursor?.invocation === config.invocation
+      ? cursorDisposition(cursor, "blocked", reason) : finish("blocked", reason, true), error.code));
+}
 function retainedTimeoutDisposition(cursor, halt) {
   const action = { actor: "foreground", operation: halt.reason, reason: halt.reason,
     references: [halt.ref], started: false };
@@ -3872,16 +4166,19 @@ function cursorDisposition(cursor, status, reason) {
 }
 function nextWorkerAttempt(task) {
   const previous = loop.attempt.result;
-  let pauseSource = confirmedPausePending() ? { checkpoint: clone(loop.attempt.checkpoint),
+  const legacy = invocation.taskFrame.intents && !invocation.taskFrame.intents.through;
+  let pauseSource = confirmedPausePending() ? {
+    ...(legacy ? { checkpoint: clone(loop.attempt.checkpoint) } : { key: loop.attempt.checkpoint.key }),
     confirmation: clone(previous.checkpoint.confirmation) } : loop.attempt.pauseSource && clone(loop.attempt.pauseSource);
   if (loop.attempt.restore && !confirmedPausePending() && loop.attempt.restore.authority?.confirmedPause) {
-    const source = pauseSource ?? { checkpoint: clone(frameIntent(invocation.taskFrame.sources.at(-1))),
+    const key = invocation.taskFrame.sources.at(-1);
+    const source = pauseSource ?? { ...(legacy ? { checkpoint: clone(frameIntent(key)) } : { key }),
       confirmation: clone(loop.attempt.restore.authority.confirmedPause) };
     pauseSource = source;
   }
   if (pauseSource && !invocation.taskFrame.restorationKeys.includes(loop.attempt.checkpoint.key)) {
     invocation.taskFrame.restorationKeys.unshift(loop.attempt.checkpoint.key);
-    retainFrameIntent(loop.attempt.checkpoint, "sources", true);
+    retainFrameIntent(loop.attempt.checkpoint, loop.attempt.intent, "sources", true);
   }
   const source = loop.attempt;
   loop.taskReviewCursor = executeCursor().review;
@@ -3906,33 +4203,56 @@ function nextWorkerAttempt(task) {
       intent: clone(source.foldedNextBaseline.intent), foldedBaseline: clone(source.foldedNextBaseline) } : {}),
     ...(pauseSource ? { pauseSource } : {}) };
 }
+function restoreClosedWorkerValue(packet) {
+  const worker = packet.worker;
+  // Retained v11 outputs can still carry the decision inline.
+  if (worker?.value && !Object.hasOwn(worker, "valueRef")) return worker.value;
+  const ref = worker?.valueRef;
+  const source = retainedBaselineHistory?.closedWorker;
+  if (!source || !ref || Object.hasOwn(worker, "value") || !same(source.ref, ref) ||
+      ref.seq !== packet.ref.seq || ref.digest !== packet.ref.digest ||
+      !same(source.reference, worker.reference) ||
+      worker.reference.key !== packet.attempt.key || worker.reference.runId !== packet.attempt.launch?.runId ||
+      canonicalDigest(source.value) !== ref.contentDigest)
+    throw new StoreError("execute-continuation-integrity", "Missing or changed execute closed worker decision.");
+  return clone(source.value);
+}
 function restoreCloseContinuation(packet) {
   const current = loop.attempt;
+  const reviewProjections = current.reviewRecovered && invocation.taskFrame.reviewProjections;
   const task = loop.task;
   if (packet.checkpoint.key !== current.key || packet.checkpoint.attempt !== current.number ||
       packet.attempt.number + 1 !== current.number)
     throw new Error("Close continuation attempt integrity mismatch.");
+  const workerValue = restoreClosedWorkerValue(packet);
   invocation.tasks[task.id] = clone(packet.taskState);
   invocation.taskFrame = clone(packet.taskFrame);
   invocation.lastConfirmed = clone(packet.lastConfirmed);
   invocation.intentions = [];
-  invocation.lastRequestPage = clone(packet.requests);
+  invocation.lastRequestSnapshot = clone(packet.requests);
   loop.results = clone(packet.results);
   loop.recoveries = clone(packet.recoveries);
   loop.metricSeries = clone(packet.gate.receipt.progress);
   loop.attempt = { ...clone(packet.attempt), stage: "launched",
+    ...(packet.worker.knowledgeRef ? { closedKnowledge: clone(packet.worker.knowledgeRef) } : {}),
     gate: { stage: "receipt", receipt: { ...clone(packet.gate.receipt), contextPeak: packet.gate.contextPeak } },
     foldedNextBaseline: { checkpoint: clone(packet.checkpoint), intent: clone(packet.intent) } };
   currentCandidate = candidate(packet.gate.receipt.after);
   for (const body of packet.drained) compactSealedAttempts(body);
   const source = loop.attempt;
-  admitWorker({ ...clone(source.launch), ok: true, structuredOutput: packet.worker.value },
+  admitWorker({ ...clone(source.launch), ok: true, structuredOutput: workerValue },
     source, task, undefined, source.launch.runId, packet.seal);
   if (invocation.sealPending) queueSeal(invocation.sealPending);
   nextWorkerAttempt(task);
   const regenerated = loop.attempt;
   loop.attempt = { ...regenerated, ...current, continuationRef: regenerated.continuationRef,
     revival: regenerated.revival, ...(regenerated.pauseSource ? { pauseSource: regenerated.pauseSource } : {}) };
+  // The predecessor's folded frame predates the successor's settled reviews.
+  if (reviewProjections) {
+    Object.assign(invocation.taskFrame.reviewProjections ??= {}, reviewProjections);
+    const synthesis = current.taskReview?.synthesis;
+    if (synthesis) retainTaskReviewRepair(invocation.taskFrame, synthesis, reviewProjection(synthesis));
+  }
   if (current.gate?.stage === "receipt") loop.metricSeries = clone(current.gate.receipt.progress);
   if (current.stage === "launched") delete loop.attempt.undispatched;
 }
@@ -3949,7 +4269,7 @@ function checkoutTerminalObservation(observed, childKey, association, number, co
       !text(observed.externalAdapter?.outputArtifacts?.stdoutPath) ||
       !text(observed.externalAdapter?.outputArtifacts?.stderrPath))
     throw new Error(`Closing observation ${childKey} lacks successfully published terminal evidence (${observed?.error ?? "status/artifacts unavailable or invalid"}). Inspect the exact native run and output references; reconcile capture, publication or native capacity before continuation, never infer completion or redispatch.`);
-  if (typeof observed.output !== "string" || utf8Bytes(observed.output) > 61440)
+  if (typeof observed.output !== "string" || utf8Bytes(observed.output) > EXECUTE_TRANSPORT_MAX)
     throw new Error(`Invalid closing stdout for ${childKey}; inspect its native stdout reference, not a preview or truncated tail.`);
   try { observation = JSON.parse(observed.output); }
   catch { throw new Error(`Invalid closing JSON document for ${childKey}; retain stdout/stderr and reconcile the exact native producer without redispatch.`); }
@@ -3965,6 +4285,9 @@ function checkoutTerminalObservation(observed, childKey, association, number, co
       !validSummaries(observation.summaries, number) || !candidate(observation.checkout) ||
       Object.keys(observation.checkout ?? {}).sort().join(",") !== "fingerprint,head")
     throw new Error(`Invalid closing observation or physical workspace mismatch for ${childKey}; expected ${association.root} / ${association.commonDir}, observed ${observation?.root ?? "unavailable"} / ${observation?.commonDir ?? "unavailable"}. ${observation?.ok === false ? [observation.reason, observation.nextStep].filter(text).join(" ") : "Inspect the exact native stdout/stderr and designated cwd; preserve the snapshot and pending intention."}`);
+  const closing = observation.store?.P?.prompt.closing;
+  if (closing) restoreClosingArchiveBody(closing, observation.store.head,
+    loop?.closingArchiveSource ?? config.closingArchiveSource);
   // Retain only the validated candidate/workspace projection, not potentially large Git status text.
   observation = { version: 1, ok: true, root: observation.root, commonDir: observation.commonDir,
     checkout: candidate(observation.checkout), ledger: observation.ledger, summaries: observation.summaries,
@@ -4133,7 +4456,7 @@ function restoreClosingCursor(cursor, receipt, checkoutKey, observed) {
   if (!observed?.ok || !text(observed.runId))
     throw new Error("Closing replay producer integrity mismatch.");
   const ref = nativeReference(checkoutKey, observed);
-  const { observation, ...body } = packet.body;
+  const { observation, ...body } = restoreClosingArchiveBody(packet, receipt.head, config.closingArchiveSource);
   if (observation?.root !== cursor.root || observation.commonDir !== admission.association.commonDir)
     throw new Error("Invalid closing replay workspace evidence.");
   let reviewSynthesis;
@@ -4203,7 +4526,7 @@ function replayTaskReviewHalt(cursor) {
         halt = closingInterruptionHalt({ ...ref, role: "checkpoint-sealer" }, cause);
     } else if (cursor.halt.stage === "checkpoint-integrity" && !cause && sealed.ok) {
       let observed;
-      try { observed = typeof sealed.output === "string" && utf8Bytes(sealed.output) <= 61440
+      try { observed = typeof sealed.output === "string" && utf8Bytes(sealed.output) <= EXECUTE_TRANSPORT_MAX
         ? JSON.parse(sealed.output) : null; }
       catch { throw new Error("Sealer settlement stdout integrity failure."); }
       if (observed?.outcome === "mismatch" && Array.isArray(observed.paths))
@@ -4305,7 +4628,7 @@ function replayGateTimeout(cursor) {
         }).then(([result]) => {
           const last = result.output?.trim().split("\n").at(-1);
           let receipt;
-          try { if (last && utf8Bytes(last) <= 61440) receipt = JSON.parse(last); } catch (_) { /* Native errors need not be JSON. */ }
+          try { if (last && utf8Bytes(last) <= EXECUTE_TRANSPORT_MAX) receipt = JSON.parse(last); } catch (_) { /* Native errors need not be JSON. */ }
           if (receipt?.code === "store-busy" && retry < 2 && !analysisBarrier(result, childKey))
             return renew(retry + 1);
           return { result, receipt, childKey };
@@ -4522,10 +4845,8 @@ function replayReviewerTimeout(cursor) {
           const reference = { key: slot.key, runId: slot.runId, path, digest: canonicalDigest(result.structuredOutput) };
           attempt.taskReview[stage] = reference;
           const task = restored.loop.task;
-          const carried = !!task.remaining?.length || (task.progress?.last5?.length ?? 0) > 0 ||
-            (task.progress?.nonImproving ?? 0) > 0;
           (restored.taskFrame.reviewProjections ??= {})[slot.key] =
-            taskReviewProjection(result.structuredOutput, reference, carried);
+            taskReviewProjection(result.structuredOutput, reference, carriedTaskReview(task));
           restored.loop.analysisCalls.push({ key: slot.key, stage: "receipt", ref: nativeReference(slot.key, result) });
           analysisResults.set(slot.key, result);
         }
@@ -4601,7 +4922,7 @@ function replayLoopIO(childKey, input, timeoutMs, maxRetries = 2) {
       const cause = barrier(result, currentKey);
       const last = result.output?.trim().split("\n").at(-1);
       let receipt;
-      try { if (last && utf8Bytes(last) <= 61440) receipt = JSON.parse(last); } catch (_) { /* Native errors need not be JSON. */ }
+      try { if (last && utf8Bytes(last) <= EXECUTE_TRANSPORT_MAX) receipt = JSON.parse(last); } catch (_) { /* Native errors need not be JSON. */ }
       if (cause) throw nativeBarrier(cause, nativeReference(currentKey, result), result);
       if (receipt?.code === "store-busy" && retry < maxRetries) return issue(retry + 1);
       loopIOViewOverflow(receipt, nativeReference(currentKey, result));
@@ -4680,7 +5001,7 @@ function replayDirectorSelection(cursor, inspection, observedDirector) {
   }).then(observation => {
     if (!observation.storeFailure && !config.preliminaryStoreFailure) return observation;
     const failure = observation.storeFailure ?? config.preliminaryStoreFailure;
-    if (failure.code === EXECUTE_CONTINUATION_INCOMPATIBLE)
+    if (failure.code === EXECUTE_CONTINUATION_INCOMPATIBLE || isContinuationBudgetCode(failure.code))
       throw new StoreError(failure.code, failure.reason);
     if (observation.storeFailure?.code === "superseded")
       throw Object.assign(new Error(observation.storeFailure.reason), { code: "superseded" });
@@ -4871,7 +5192,7 @@ function replayFinalAcceptance(cursor, early) {
       })).then(() => { throw new Error("Final acceptance store check did not resolve the missing cursor head."); });
     }
     const admissionObservation = { ...observation, storeFailure: undefined };
-    capture(admissionObservation, { ...config, preliminaryStoreFailure: undefined });
+    const { metadata } = capture(admissionObservation, { ...config, preliminaryStoreFailure: undefined });
     const retryKey = `${opKey}.r1`;
     return replayLoopIO(retryKey, childKey => {
       const request = finalGateReplayRequest(cursor, childKey);
@@ -4885,7 +5206,7 @@ function replayFinalAcceptance(cursor, early) {
         throw new Error("Renewed review synthesis lacks its verified access receipt.");
       // A renewed prepare intention can identify the generation without a settled producer.
       const originals = early.generation > 1 ? early.refs.filter(ref => ref.runId) : early.refs;
-      return admitEarlyAnalyses(saved.analyses, originals).then(calls => {
+      return admitEarlyAnalyses(saved.analyses, originals, metadata.retainedAnalyses).then(calls => {
         restored.loop.analysisCalls = calls;
         if (early.generation > 1) restored.loop.analysisGenerations = { "final-review": early.generation };
         restored.loop.replayedReviewAccess = saved.reviewAccess;
@@ -4950,15 +5271,18 @@ function restoreFinalAcceptance(cursor, saved, gateRef, admissionObservation, ac
         boardTopicId: receipt.view.topicId, currentView: receipt.view,
       };
 }
-function admitEarlyAnalyses(originals, refs) {
+function admitEarlyAnalyses(originals, refs, retained) {
   if (!Array.isArray(originals) || refs.some(ref => !originals.some(({ reference, digest }) =>
     reference.key === ref.key && (!ref.runId || reference.runId === ref.runId) &&
     (!ref.digest || digest === ref.digest))))
     throw new Error("Early analysis replay receipt lacks its exact producers.");
   return Promise.all(originals.map(({ reference, digest, result }) => {
     const { key, runId, path, sha256 } = reference;
+    const restored = retained?.find(original => original.key === key && original.runId === runId);
+    const value = retained ? restored?.structuredOutput : result.structuredOutput;
     if (!result.ok || !text(runId) || result.runId !== runId || pitakoAgentFamily(result.agent) !== "reviewer" ||
-        !/^[a-f0-9]{64}$/.test(sha256) || canonicalDigest(clone(result.structuredOutput)) !== digest ||
+        retained && (!restored?.ok || restored.agent !== result.agent) ||
+        !/^[a-f0-9]{64}$/.test(sha256) || !value || canonicalDigest(clone(value)) !== digest ||
         !result.results?.some(item => item.savedOutputPath === path || item.structuredOutputPath === path))
       throw new Error(`Early analysis replay receipt integrity mismatch for ${key}.`);
     return observeStatus(runId, true).then(observed => {
@@ -4968,7 +5292,7 @@ function admitEarlyAnalyses(originals, refs) {
           observed?.agent && observed.agent !== result.agent || !analysisSettled(observed, reference) ||
           observed?.structuredOutput && canonicalDigest(clone(observed.structuredOutput)) !== digest)
         throw new Error(`Early analysis producer integrity mismatch for ${key}.`);
-      analysisResults.set(key, result);
+      analysisResults.set(key, { ...result, structuredOutput: value });
       inFlight.delete(key);
       return { key, stage: "receipt", ref: nativeReference(key, result) };
     });
@@ -5355,7 +5679,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         restored.head = packet.head;
         storeProjection = { head: packet.head, P: packet.P };
         Object.assign(target, seed.body, { phase: "compliance", replayedFinalReview: true });
-        admitFinalReview({ storeId: packet.storeId, P: { prompt: { closingSeed: clone(seed) } } },
+        admitFinalReview({ storeId: packet.storeId, head: packet.head, P: { prompt: { closingSeed: clone(seed) } } },
           { storeId: cursor.storeId, invocation: cursor.invocation,
             refs: { input: seed.input, originals: seed.body.integratedReview.originals } }, target);
         target.analysisCalls.push(call);
@@ -5924,6 +6248,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
     const closedPacket = pendingClose && !pendingCloseReplay ? execution?.foldedContinuation : null;
     if (pendingClose && !pendingCloseReplay && closedPacket?.attempt.number !== cursor.loop.attempt.number)
       throw new Error(`Committed close continuation integrity mismatch: expected attempt ${cursor.loop.attempt.number}, observed ${closedPacket?.attempt.number ?? "missing"}.`);
+    if (closedPacket) committedCloseSuccessor(receipt, closedPacket.attempt, closedPacket.worker.value?.status);
     if (closedPacket && closedPacket.attempt.number === cursor.loop.attempt.number) {
       execution = { ...execution, checkpoint: closedPacket.attempt.checkpoint, worker: closedPacket.worker };
       continuation = closedPacket;
@@ -5953,7 +6278,10 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       throw new Error("Execute replay lacks its bound admission and unimpeded director position.");
     const requests = replayedBaseline ? continuation?.requests :
       pendingGate ? { requests: [], next: null } : groupedStep(receipt, workerLaunch || closedReceipt || replayedClose ? "nextRequests" : "requests");
-    if ((requests.requests.length || requests.next !== null) && !receipt.P.prompt.transition && !selectionReplay)
+    const requestCount = Array.isArray(requests?.requests) ? requests.requests.length : requests?.count;
+    if (!Number.isSafeInteger(requestCount) || requestCount < 0)
+      throw new StoreError("execute-continuation-integrity", "Invalid execute replay request count.");
+    if ((requestCount || requests.next !== null) && !receipt.P.prompt.transition && !selectionReplay)
       throw new Error("Execute advance replay requires reconciliation of its committed request page.");
     const { view, ...prepareReceipt } = prepared;
     storeProjection = { head: receipt.head, P: receipt.P };
@@ -6007,10 +6335,11 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
           launch: { key: worker.key, agent: "pitako.worker", runId: worker.runId,
             outputReference: execution.worker.reference.path },
           received: { ok: true, agent: "pitako.worker", key: worker.key, runId: worker.runId,
-            structuredOutput: execution.worker.value } }),
+            structuredOutput: execution.worker.value },
+          ...(closedPacket?.worker.knowledgeRef ? { closedKnowledge: clone(closedPacket.worker.knowledgeRef) } : {}) }),
           ...(pendingGate ? { gate: { key: action.opKey, stage: "receipt", retry: 0,
             ref: nativeReference(childKey, result),
-            receipt: Object.fromEntries(Object.entries(receipt).filter(([key]) => !["head", "P", "storeId"].includes(key))) } } :
+            receipt: Object.fromEntries(Object.entries(receipt).filter(([key]) => !["head", "P", "storeId", "reviewContext"].includes(key))) } } :
             recoveringWorker && execution.worker?.value.status === "complete" ? {
               gate: { key: `${worker.key}.gate`, stage: "intention", retry: 0,
                 gateFloorMs: cursor.timeouts.gateFloorMs, task: {
@@ -6028,7 +6357,9 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
           throw new Error("Execute worker continuation differs from its committed intent.");
         restoredLoop.results = clone(continuation.results);
         restoredLoop.recoveries = clone(continuation.recoveries);
-        restoredLoop.usage = clone(continuation.usage ?? execution.usage ?? []);
+        // A committed gate adds the current worker to the baseline's usage.
+        restoredLoop.usage = clone((closedPacket ? continuation.usage : execution.usage) ??
+          continuation.usage ?? []);
         restoredLoop.metricSeries = clone(continuation.metricSeries);
         restoredLoop.attempt = { ...clone(continuation.attempt), ...restoredLoop.attempt };
         if (workerLaunch && !restorationBaseline) {
@@ -6043,14 +6374,15 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         delete restoredLoop.attempt.undispatched;
         if (restoredLoop.attempt.restore) delete restoredLoop.attempt.restore.undispatched;
       }
-      if (savedGate) {
+      if (pendingGate) {
         restoredLoop.metricSeries = clone(receipt.progress);
-        restoredLoop.attempt.boardPostIds = clone(receipt.boardPostIds);
-        restoredLoop.attempt.gate.task = clone(receipt.gateTask);
+        if (receipt.boardPostIds) restoredLoop.attempt.boardPostIds = clone(receipt.boardPostIds);
+        if (receipt.gateTask) restoredLoop.attempt.gate.task = clone(receipt.gateTask);
       }
-      if (pendingGate && receipt.reviewContext) restoredLoop.attempt.delta = {
-        key: `${worker.key}.delta`, retry: 0, stage: "receipt", receipt: clone(receipt.reviewContext.delta),
-      };
+      if (pendingGate && receipt.reviewContext) {
+        restoredLoop.attempt.delta = { key: `${worker.key}.delta`, retry: 0,
+          stage: "receipt", receipt: clone(receipt.reviewContext.delta), recovered: true };
+      }
       if (reviewRecovery) {
         restoredLoop.taskReviewCursor = clone(cursor.review);
         restoredLoop.metricSeries = clone(receipt.progress);
@@ -6061,14 +6393,14 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
           const observed = reviewedNative.get(reference.key);
           const producerAgent = agent ?? observed?.agent;
           if (reference.key !== reviewRefs[index].key || reference.runId !== reviewRefs[index].runId ||
-              canonicalDigest(body) !== reference.digest ||
+              body !== undefined && canonicalDigest(body) !== reference.digest ||
               observed?.digest && observed.digest !== reference.digest ||
               observed?.agent && observed.agent !== producerAgent ||
               producerAgent && pitakoAgentFamily(producerAgent) !== "reviewer")
             throw new Error("Task review recovery original integrity mismatch.");
           restoredLoop.attempt.taskReview[index ? "synthesis" : "reviewer"] = clone(reference);
           const original = { ok: true, key: reference.key, agent: producerAgent,
-            runId: reference.runId, structuredOutput: body, results: [{ savedOutputPath: reference.path }] };
+            runId: reference.runId, results: [{ savedOutputPath: reference.path }] };
           analysisResults.set(reference.key, original);
           return { key: reference.key, stage: "receipt", ref: nativeReference(reference.key, original) };
         });
@@ -6077,7 +6409,8 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
           restoredLoop.replayedDrainAnchor = { head: clone(cursor.head), input: clone(cursor.action.input) };
         restoredLoop.attempt.delta = { key: `${worker.key}.delta`, retry: 0, stage: "receipt",
           receipt: clone(execution.taskReviewRecovery.delta) };
-        restoredLoop.attempt.recoveredRequests = clone(execution.taskReviewRecovery.requests);
+        const { requests, cancellation } = execution.taskReviewRecovery;
+        if (requests) restoredLoop.attempt.recoveredRequests = clone({ requests, cancellation });
         restoredLoop.attempt.recoveryRef = nativeReference(childKey, result);
         if (execution.taskReviewRecovery.baseline)
           restoredLoop.attempt.foldedNextBaseline = clone(execution.taskReviewRecovery.baseline);
@@ -6108,6 +6441,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         gate.receipt = readTaskGateWire(gate.receipt, selected.gates, gate.workerOriginal);
         restoredLoop.metricSeries = clone(gate.receipt.progress);
         restoredLoop.attempt.gate = { key: `${worker.key}.gate`, stage: "receipt",
+          diagnosisGates: closedPacket.gate.receipt.gates,
           receipt: { ...gate.receipt, view: receipt.projection.view, contextPeak: gate.contextPeak } };
         restoredLoop.attempt.close.input = { operation: "close", refs: { input: receipt.P.control.operation.input } };
         if (closedPacket?.checkpoint.attempt === cursor.loop.attempt.number + 1) restoredLoop.attempt.foldedNextBaseline = {
@@ -6125,16 +6459,12 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       { taskId: prepared.selected?.id, identities: [], evidence: [], operations: [], restorationKeys: [] };
     if (reviewRecovery) {
       const task = prepared.selected;
-      const carried = !!task.remaining?.length || (task.progress?.last5?.length ?? 0) > 0 ||
-        (task.progress?.nonImproving ?? 0) > 0;
+      const carried = carriedTaskReview(task);
       restoredFrame.reviewProjections ??= {};
-      for (const { reference, body } of execution.taskReviewRecovery.originals) {
-        const projection = taskReviewProjection(body, reference, carried);
+      for (const { reference, body, projection = taskReviewProjection(body, reference, carried) } of execution.taskReviewRecovery.originals) {
         restoredFrame.reviewProjections[reference.key] = projection;
         if (reference.key.endsWith(".task-synthesis")) {
-          if (!projection.admitted) restoredFrame.reviewRepair = {
-            ...(restoredFrame.reviewRepair?.attempt ? { attempt: restoredFrame.reviewRepair.attempt } : {}),
-            source: reference, exhausted: !!restoredFrame.reviewRepair?.attempt || projection.conflict };
+          retainTaskReviewRepair(restoredFrame, reference, projection);
           const observed = clone(execution.taskReviewRecovery.seal);
           const retainedSealer = cursor.inFlight.find(ref => ref.role === "checkpoint-sealer" &&
             (ref.key === sealerKey(worker.key, 0) || ref.key.startsWith(`${worker.key}.seal.r`)));
@@ -6174,7 +6504,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         finishDrain: { ...clone(receipt.P.control.finishDrain), admitted: true, stage: "receipt" },
       } : {}),
       lastConfirmed: receipt.admittedPause?.checkpoint ?? continuation?.lastConfirmed ?? receipt.P.control.lastConfirmed,
-      ...(continuation ? { intentions: clone(continuation.intentions ?? []), lastRequestPage: clone(continuation.requests) } : {}),
+      ...(continuation ? { intentions: clone(continuation.intentions ?? []), lastRequestSnapshot: clone(continuation.requests) } : {}),
       usageTotals: receipt.P.preview.usage,
       tasks: workerPosition ? { [prepared.selected.id]: continuation
         ? clone(continuation.taskState) : { admitted: [], completed: null, last: null } } : {},
@@ -6189,7 +6519,8 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       root: cursor.root, epoch: cursor.epoch, head: receipt.head, storeId: receipt.storeId,
       receiptReference: reviewRecovery ? execution.taskReviewRecovery.receiptReference :
         replayedBaseline ? continuation.receiptReference ?? null :
-        pendingGate ? savedGate ? receiptReference(receipt.receiptReference) : null : receiptReference(receipt),
+        pendingGate ? continuation?.receiptReference ??
+          (receipt.receiptReference ? receiptReference(receipt.receiptReference) : null) : receiptReference(receipt),
       backlogDigest: prepared.digest, backlogPath: prepared.path ?? execution?.backlogPath,
       boardTopicId: view.topicId, currentView: view,
       excludedScope: Object.fromEntries((prepared.cancelledScope ?? []).map(task => [task.id, task])),
@@ -6273,6 +6604,9 @@ try {
       return { ...cursorDisposition(retainedCursor, "blocked", reason), code: EXECUTE_CONTINUATION_INCOMPATIBLE };
     }
     validateExecuteCursor(stateKey, retainedCursor);
+    if (config.baselineHistory?.storeId === retainedCursor.storeId &&
+        same(config.baselineHistory.cursorHead, retainedCursor.head))
+      retainedBaselineHistory = config.baselineHistory;
     if (retainedCursor.root !== config.root)
       return cursorDisposition(retainedCursor, "blocked", "Execute cursor belongs to the wrong cwd.");
     if (retainedCursor.epoch > 0) key += `.e${retainedCursor.epoch}`;
@@ -6282,6 +6616,17 @@ try {
           hostHaltCursor(retainedCursor, { stage, reason }).digest !== digest)
         return cursorDisposition(retainedCursor, "blocked", "Retained host halt integrity failure; no replay or dispatch.");
       return hostHaltDisposition(retainedCursor, hostHaltReport(retainedCursor.action, retainedCursor.hostHalt));
+    }
+    if (isContinuationBudgetCode(retainedCursor.halt?.stage)) {
+      const { stage, reason, digest } = retainedCursor.halt;
+      if (!text(reason) || !matchesCursorRequest(retainedCursor) ||
+          continuationBudgetHalt(retainedCursor, stage, reason).digest !== digest)
+        return cursorDisposition(retainedCursor, "blocked", "Retained budget halt integrity failure; no replay or dispatch.");
+      // Verify the admitted chain and amendments, without a recovery writer or relaunch.
+      const observed = await host(config.inspections[0]);
+      if (observed.error) throw new Error(`${observed.error}${observed.next ? ` ${observed.next}` : ""}`);
+      capture(observed);
+      return continuationBudgetDisposition(cursorDisposition(retainedCursor, "blocked", reason), stage);
     }
     if (retainedCursor.action.kind === "terminal" && !retainedCursor.halt) {
       if (!matchesCursorRequest(retainedCursor))
@@ -6321,6 +6666,7 @@ try {
       }
     }
     catch (error) {
+      if (isContinuationBudgetCode(error.code)) return await stopForContinuationBudget(error, retainedCursor);
       if (error.hostHalt && (!retainedCursor.halt ||
           retainedCursor.halt.stage === "timeout" && reviewerTimeoutAction(retainedCursor.action) &&
           matchesCursorRequest(retainedCursor))) {
@@ -6414,16 +6760,22 @@ try {
     const nextLoop = loop;
     loop = { number: replay.number, phase: "implementation", cursor: 0, archived: true,
       outcome: "gaps", results: [], recoveries: [], usage: [],
-      ...(replay.drained ? { cancellation: { stage: "receipt", receipt: replay.drained } } : {}),
       nextAdvance: { stage: "receipt", receipt: replay.receipt } };
     invocation.loop = loop;
     invocation.consumedLoops--;
     invocation.tasks = replay.tasks;
-    invocation.requestObservation = replay.requestObservation + 1;
     invocation.lastRequestReceipt = replay.receipt;
     dispatchedAction = { kind: "pending", op: "advance", opKey: `${key}.l${loop.number}.nextAdvance` };
-    await admitRequests(replay.requests);
-    if (replay.drained) invocation.receiptReference = receiptReference(replay.drainedReference);
+    if (replay.drained) {
+      // The writer verified the complete observation chain that committed this drain.
+      invocation.requestObservation = storeProjection.P.control.requestObservation;
+      admitCancellation(replay.drained);
+      invocation.receiptReference = receiptReference(replay.drainedReference);
+      await save();
+    } else {
+      invocation.requestObservation = replay.requestObservation + 1;
+      await admitRequests(replay.requests);
+    }
     if (!invocation.currentView) delete nextLoop.advance;
     invocation.tasks = {};
     invocation.consumedLoops++;
@@ -6835,6 +7187,13 @@ Publish one selection with the native output binding then END. Native permission
         invocation.excludedScope = Object.fromEntries(saved.cancelledScope.map(task => [task.id, task]));
         invocation.tasks[loop.task.id].cancel = clone(invocation.excludedScope[loop.task.id].cancel);
         await save();
+      } else if (replayedSelection?.pendingSelectionCancellation) {
+        const { number, snapshot, cancellation } = replayedSelection.pendingSelectionCancellation;
+        // Keep the pending drain anchor if a save succeeds but the drain does not run yet.
+        dispatchedAction = clone(retainedCursor.action);
+        invocation.requestObservation = number;
+        await save();
+        await admitRequestSnapshot(snapshot, cancellation, false);
       } else {
         await save();
         await observeGroupedRequests(loop.selectionRequests.reference, false, loop.selectionRequests.page);
@@ -6885,6 +7244,7 @@ Publish one selection with the native output binding then END. Native permission
             loop.cursor++; loop.attempt = null; invocation.taskFrame = null; await save(); continue;
           }
           if (!previous.usefulContinuation) break;
+          assertAttemptBudget(previous.attempt + 1);
           nextWorkerAttempt(task);
           await save();
         } else if (loop.attempt && !loop.attempt.undispatched && !loop.attempt.restore?.undispatched && !budgetRejected(loop.attempt.key)) {
@@ -6922,6 +7282,7 @@ Publish one selection with the native output binding then END. Native permission
         if (invocation.tasks[task.id]?.cancel) {
           loop.cursor++; loop.attempt = null; invocation.taskFrame = null; await save(); continue;
         }
+        assertAttemptBudget(loop.attempt.number);
         // Essential intention before dispatch; only the writer's published
         // preimages turn this pointer into a recoverable checkpoint.
         if (!loop.attempt.checkpoint) {
@@ -6937,7 +7298,7 @@ Publish one selection with the native output binding then END. Native permission
             taskFrame: clone(invocation.taskFrame), results: clone(loop.results), recoveries: clone(loop.recoveries),
             usage: clone(loop.usage),
             metricSeries: clone(loop.metricSeries ?? task.progress), view: clone(invocation.currentView),
-            requests: clone(invocation.lastRequestPage),
+            requests: clone(invocation.lastRequestSnapshot),
             receiptReference: clone(invocation.receiptReference ?? null),
             intentions: clone(invocation.intentions ?? []), lastConfirmed: clone(invocation.lastConfirmed ?? null) }) }, loop.attempt);
         const admitted = folded ?? admitBaseline(loop.attempt.checkpoint, { ...baseline, captured: true }, baseline.head);
@@ -6979,11 +7340,11 @@ Publish one selection with the native output binding then END. Native permission
         loop.attempt.stage = "launched";
         await save();
         const descriptor = clone(loop.attempt);
-        if (descriptor.restore) descriptor.restore.checkpoint = descriptor.restore.sourceKeys.map(sourceKey => {
-          const source = frameIntent(sourceKey);
-          if (!source) throw new Error("Missing authenticated restoration source intent.");
-          return clone(source);
-        });
+        if (descriptor.restore) {
+          const sources = frameRestoreSources(descriptor.restore.sourceKeys);
+          descriptor.restore.checkpoint = Array.isArray(sources) ? sources :
+            { ...sources, root: config.root, invocation: config.invocation };
+        }
         let result = await collect(descriptor.key, "pitako.worker",
           { label: task.title ?? task.id, phase: "implementation" }, descriptor.resume
           ? revivalDelta(descriptor, invocation.tasks[task.id]?.last, newPosts, loop.metricSeries ?? task.progress)
@@ -7015,7 +7376,7 @@ Writer observation is best-effort, not a terminal certificate. Missing receipts 
 Your FIRST checkout effect MUST be the owned helper restore operation for restore.checkpoint
 with restore.authority, including its confirmedPause or confirmedUnit when present. That exact admitted seal
 is the saved WIP baseline, NOT the original pre-unit bytes. Never omit or replace it.
-When restore.checkpoint is an ordered array, pass it intact: the helper
+Pass restore.checkpoint intact as the request's intent: the helper
 selects the newest existing manifest and falls back ONLY on absence, never corruption/conflict.
 An interrupted restore dispatch may not have captured its own unit; older exact sources remain
 necessary. Never invent a backup at its nominal attempt key. It retains partial bytes before
@@ -7049,7 +7410,7 @@ Restore only journal-attributable effects, retaining partial bytes first; never 
 or roll back consumed slots/history. Returned position is for existing root state reconciliation,
 not permission to overwrite native mission state or promote stale checks.
 ORIGINAL COMPLETE PLAN REFERENCES (fallback, never previews): ${canonicalJSON(clone(loop.plan.ref))}
-If the selected task is unavailable inline, read it from ${invocation.backlogPath}; verify its ID ${JSON.stringify(task.id)}
+Backlog audit history is not part of the inline task definition. If needed, or if the task is unavailable inline, read it from ${invocation.backlogPath}; verify its ID ${JSON.stringify(task.id)}
 and admitted backlog digest ${invocation.backlogDigest} before effects. Never reconstruct a task from director previews.
 No definition => report blocked, never reconstruct scopes. Continuation reads the exact preceding result
 ${canonicalJSON(descriptor.continuationRef)} and addresses only useful diagnosed pending work on THIS task.
@@ -7072,7 +7433,7 @@ Return structured_output after all owned journaled writes settle.`,
         if (descriptor.resume && rejectedResume(result)) {
           const rejection = { ref: nativeReference(descriptor.key, result), reason: excerpt(result.error ?? result.output) };
           // A refused child has no writes, but its authenticated baseline still belongs to the slot.
-          retainFrameIntent(descriptor.checkpoint, "reviewIntents");
+          retainFrameIntent(descriptor.checkpoint, descriptor.intent, "reviewIntents");
           loop.results.push({ ...projection(descriptor.key, result), taskId: task.id, attempt: descriptor.number,
             status: "rejected", revival: { ...descriptor.revival, decision: "fresh", code: "resume-rejected" },
             diagnosis: rejection.reason });
@@ -7438,7 +7799,7 @@ no unresolved material gaps and this SAME candidate. Otherwise gaps or blocked. 
                intention.ref?.agent !== "pitako.checkout-observer" ||
                !text(intention.ref?.externalAdapter?.outputArtifacts?.stdoutPath) ||
                !text(intention.ref?.externalAdapter?.outputArtifacts?.stderrPath) ||
-               utf8Bytes(JSON.stringify(observation)) > 61440 || observation.version !== 1 || observation.ok !== true ||
+               utf8Bytes(JSON.stringify(observation)) > EXECUTE_TRANSPORT_MAX || observation.version !== 1 || observation.ok !== true ||
                Object.keys(observation).sort().join(",") !== "checkout,commonDir,ledger,ok,root,store,summaries,version" ||
                observation.root !== invocation.association.root || observation.commonDir !== invocation.association.commonDir ||
                Object.keys(observation.checkout ?? {}).sort().join(",") !== "fingerprint,head" ||
@@ -7527,6 +7888,7 @@ no unresolved material gaps and this SAME candidate. Otherwise gaps or blocked. 
   }
 } catch (error) {
   let reason = String(error?.message ?? error);
+  if (isContinuationBudgetCode(error?.code)) return await stopForContinuationBudget(error);
   if (error?.code === EXECUTE_CONTINUATION_INCOMPATIBLE)
     return { ...finish("blocked", reason, true), code: error.code };
   if (invocation?.head && error?.recovery) {

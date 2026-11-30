@@ -441,8 +441,14 @@ test.each([2, 3])("terminal worker attempt %s reads its folded intent and replay
 test.each([2, 3].flatMap(attempt => ["pending", "committed", "saved"].flatMap(seam =>
   ["continue", "blocked"].map(status => ({ attempt, seam, status })))))(
   "later pending $status close attempt $attempt resumes at $seam with identical requests", async ({ attempt, seam, status }) => {
+  const failure = "Failing gate diagnosis";
+  const omitted = "Beyond the repair prefix";
   const setup = () => {
-    const host = fixture(); host.setLimit(1);
+    const host = fixture(undefined, { gateTail: key => key.endsWith(`.a${attempt}.gate`)
+      ? `${failure}${" ".repeat(128)}${omitted}` : undefined });
+    host.setLimit(1);
+    // Fail the target close in each case; the a3 run must stall rather than dispatch a4.
+    host.setTaskGatePass(key => attempt === 2 && !key.includes(".a2."));
     host.setRespond((request, normal) => request.agent === "pitako.worker" &&
       Number(request.key.match(/\.a(\d+)$/)?.[1]) <= attempt
       ? host.result(request, { ...host.worker(request, "pause"),
@@ -506,7 +512,7 @@ test.each([2, 3].flatMap(attempt => ["pending", "committed", "saved"].flatMap(se
     expect(recoveries[0]!.key).toBe(`${closeKey}.r1`);
     expect(JSON.parse(recoveries[0]!.task).refs.committed).toBe(true);
   }
-  expect(host.launches.filter(call => call.agent === "pitako.worker")).toHaveLength(attempt + (status === "blocked" ? 0 : 1));
+  expect(host.launches.filter(call => call.agent === "pitako.worker")).toHaveLength(attempt + (status === "continue" && attempt === 2 ? 1 : 0));
   const nativeAdmissions = (value: typeof host) => new Set(value.launches
     .filter(call => value.native.has(call.key)).map(call => call.key)).size;
   expect(nativeAdmissions(host)).toBe(nativeAdmissions(uninterrupted) + 1);
@@ -520,6 +526,10 @@ test.each([2, 3].flatMap(attempt => ["pending", "committed", "saved"].flatMap(se
     .replace(/admitted backlog digest [a-f0-9]{64}/g, "admitted backlog digest <root-bound>")
     .replace(/(ledgerPath\\":\\"[^"]+\\",\\"head\\":\\")[a-f0-9]{64}/g, "$1<root-bound>");
   expect(workerRequests(host)).toBe(workerRequests(uninterrupted));
+  if (attempt === 2 && status === "continue") {
+    expect(workerRequests(host).includes(failure)).toBe(true);
+    expect(workerRequests(host).includes(omitted)).toBe(false);
+  }
   expect(unitBodies(host)).toEqual(unitBodies(uninterrupted));
   for (const value of host.snapshots)
     expect(Buffer.byteLength(JSON.stringify({ [EXECUTE_CURSOR_KEY]: value }, null, 2)))
@@ -664,6 +674,10 @@ test.each(validators)("the closed execute cursor fits 16384 bytes at its maximum
   expect(pending.action.gateTimeouts).toHaveLength(16);
   expect(() => validate(EXECUTE_CURSOR_KEY, pending)).not.toThrow();
   expect(Buffer.byteLength(JSON.stringify({ [EXECUTE_CURSOR_KEY]: pending }, null, 2)))
+    .toBeLessThanOrEqual(EXECUTE_CURSOR_MAX_BYTES);
+  const pendingBudget = { ...pending, halt: diagnostic.halt, hostHalt: null };
+  expect(() => validate(EXECUTE_CURSOR_KEY, pendingBudget)).not.toThrow();
+  expect(Buffer.byteLength(JSON.stringify({ [EXECUTE_CURSOR_KEY]: pendingBudget }, null, 2)))
     .toBeLessThanOrEqual(EXECUTE_CURSOR_MAX_BYTES);
   function inspect(schema: any) {
     if (schema.type === "object") {
@@ -859,11 +873,12 @@ test("the root refuses a baseline without a committed intent before worker dispa
   expect(host.launches.some(call => call.agent === "pitako.worker")).toBe(false);
 });
 
-function transitionFixture(cancellation = false) {
+function transitionFixture(cancellation = false, followOn = false) {
   const host = fixture(undefined, {
     taskCount: cancellation ? 2 : 1,
     humanPosts: [{ id: 1, type: "HUMAN", content: "Context ".repeat(750) }] });
   host.setLimit(2);
+  host.setTaskGatePass(key => !key.includes(".l1."));
   host.storage.set("unrelated", { content: "u".repeat(10000) });
   const saves: { bytes: number; value: any }[] = [];
   host.setSaveObserver((value, bytes, serialized) => {
@@ -882,7 +897,11 @@ function transitionFixture(cancellation = false) {
     if (cancellationRequested && request.agent === "pitako.request-observer") {
       const page = JSON.parse(result.output!);
       page.requests = [{ v: 1, requestId: "cancel-1", invocation: "human-1",
-        taskId: "change1", kind: "cancel", origin: "model" }];
+        taskId: "change1", kind: "cancel", origin: "model", at: "1" }];
+      if (followOn && request.key === "invoke-human-1.l1.nextAdvance.requests") {
+        page.requests[0] = { ...page.requests[0], taskId: "unrelated", requestId: "unrelated" };
+        page.next = 1;
+      }
       result.output = JSON.stringify(page);
     }
     return result;
@@ -1147,7 +1166,8 @@ const cuts = {
 
 test.each(Object.entries(cuts))("transition replays after the %s essential save cut", async (name, predicate) => {
   const cancellation = name.startsWith("cancellation-");
-  const { host, saves } = transitionFixture(cancellation);
+  const followOn = name === "cancellation-drain";
+  const { host, saves } = transitionFixture(cancellation, followOn);
   host.setFailSave(predicate);
   const interrupted = await host.execute();
   expect(interrupted.reason).toContain("Essential persistence failed");
@@ -1155,7 +1175,7 @@ test.each(Object.entries(cuts))("transition replays after the %s essential save 
   const resumed = await host.execute();
   expect(host.current().loop.number, resumed.reason).toBe(2);
   if (cancellation) {
-    const uninterrupted = transitionFixture(true).host;
+    const uninterrupted = transitionFixture(true, followOn).host;
     await uninterrupted.execute();
     expect(host.launches.length).toBe(uninterrupted.launches.length + 1);
     expect(host.launches.filter(call => pitakoAgentFamily(call.agent) === "loop-io" && /\.r\d+$/.test(call.key))).toHaveLength(1);
@@ -1192,6 +1212,42 @@ test.each(Object.entries(cuts))("transition replays after the %s essential save 
     const evidence = diskReceipt(JSON.parse(host.native.get(drain.key)!.output!));
     expect(evidence.steps.find((step: any) => step.operation === "apply").result.cancelledScope)
       .toEqual(resumed.loopReport.cancelledScope);
+    if (name === "cancellation-drain") {
+      const replayKey = "invoke-human-1.l1.nextAdvance.r1";
+      const reply = host.native.get(replayKey)!.output!;
+      expect(Buffer.byteLength(reply)).toBeLessThanOrEqual(61_440);
+      const applied = evidence.steps.find((step: any) => step.operation === "apply").result;
+      const replay = JSON.parse(reply);
+      const initial = JSON.parse(host.native.get("invoke-human-1.l1.nextAdvance")!.output!);
+      const observation = initial.P.control.requestObservation;
+      expect(initial.projection.steps.find((step: any) => step.operation === "requests").result.next).toBe(1);
+      expect(host.launches.filter(call => call.key === `invoke-human-1.l1.requests-${observation + 1}`)
+        .map(call => JSON.parse(call.task!).cursor)).toEqual([1]);
+      expect(drain.key).toBe(`invoke-human-1.l1.cancellationDrain${observation + 1}`);
+      const { operation, ...input } = JSON.parse(host.launches.find(call => call.key === replayKey)!.task!);
+      expect(() => resolveStoredGroupedInput(operation, { ...input,
+        refs: { ...input.refs, cancellationDrain: `invoke-human-1.l1.cancellationDrain${observation + 2}` },
+      })).toThrow("Cancellation drain differs from its committed advance");
+      expect(replay.P.prompt.transition.drained).toEqual({ digest: applied.digest, cancelledScope: applied.cancelledScope });
+      expect(replay.projection.steps.find((step: any) => step.operation === "prepare").result.cancelledScope)
+        .not.toEqual(applied.cancelledScope);
+      const followingDirector = (run: typeof host) => run.snapshots.find(cursor =>
+        cursor.action.role === "execution-director" && cursor.action.key === "invoke-human-1.l2.director")!;
+      for (const run of [host, uninterrupted]) {
+        const publishedDrain = run.launches.find(call => call.key.includes(".cancellationDrain"))!;
+        const raw = diskReceipt(JSON.parse(run.native.get(publishedDrain.key)!.output!));
+        expect(followingDirector(run).backlogDigest)
+          .toBe(raw.steps.find((step: any) => step.operation === "apply").result.digest);
+        // Demand replay is anchored to the fresh prepare after cancellation, not nextAdvance.
+        const demand = run.snapshots.find(cursor => cursor.action.kind === "launched" &&
+          cursor.action.key === "invoke-human-1.l2.demand-observation")!;
+        const { store, scope } = executeStore(run.root, "human-1");
+        const row = store.read(scope, { seq: demand.action.input.seq, hash: demand.action.input.digest }).records.at(-1);
+        expect(row?.opKey).toBe("operation:invoke-human-1.l2.advance");
+      }
+      expect(host.launches.filter(call => call.key !== replayKey).map(call => call.key))
+        .toEqual(uninterrupted.launches.map(call => call.key));
+    }
   }
   const published = JSON.parse(host.native.get("invoke-human-1.l1.nextAdvance")!.output!);
   const reference = { path: published.path, digest: published.digest };

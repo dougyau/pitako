@@ -1,13 +1,13 @@
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 
 // Node >=22.19 supports these hooks. Native stripping alone rejects node_modules.
 // Only the owned runtime-agent and inspector source closure is loaded here, never package dependencies.
-const require = createRequire(import.meta.url);
 const sources = new Set([
+  "./budget.ts",
   "./loop.ts",
   "../../extensions/board/store.ts",
   "../../extensions/board/sqlite.ts",
+  "../../extensions/board/sqlite-darwin-wal.ts",
   "../../extensions/board/author.ts",
   "./inspect.ts",
   "./observe.ts",
@@ -33,12 +33,7 @@ if (!process.versions.bun) {
     load(url, context, nextLoad) {
       if (!sources.has(url)) return nextLoad(url, context);
       return { format: "module", shortCircuit: true,
-        // Board's parameter property needs transformation; Node 26 only supports stripping.
-        source: url.endsWith("/board/store.ts")
-          ? require("typescript").transpileModule(readFileSync(new URL(url), "utf8"), {
-            compilerOptions: { target: "ES2022", module: "ESNext" }, fileName: new URL(url).pathname,
-          }).outputText
-          : stripTypeScriptTypes(readFileSync(new URL(url), "utf8"), { sourceUrl: url }) };
+        source: stripTypeScriptTypes(readFileSync(new URL(url), "utf8"), { sourceUrl: url }) };
     },
   });
 }

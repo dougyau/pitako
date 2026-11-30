@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, statSync, watch } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +13,10 @@ import { MAX_GATE_LOG_BYTES, PitakoStore } from "../extensions/pitako-store.ts";
 import { gitFakeFixture } from "./fixtures/git-fake-fixture.ts";
 import { gitFakeBootstrap } from "./fixtures/git-fake-env.ts";
 import { childResponse } from "./fixtures/plan-execute-composition.ts";
+import { recordBaselineInput, runOperation, transportOutput } from "../skills/execute/loop-io.mjs";
+import { commitExecute } from "../skills/execute/ledger.mjs";
+import { EXECUTE_TRANSPORT_MAX, FINAL_ACCEPTANCE_COUNT_MAX, FINAL_ACCEPTANCE_ID_BYTES_MAX, FINAL_ACCEPTANCE_MAX, continuationBytes } from "../skills/execute/budget.ts";
+import { EXECUTE_STATE_VERSION } from "../extensions/execute-state.ts";
 
 const { canonicalDigest } = createRequire(import.meta.url)("../extensions/canonical.mjs") as { canonicalDigest(value: unknown): string };
 
@@ -405,13 +409,13 @@ test("director omits only done-task findings without changing worker views or st
 });
 
 test("gate classifies failures/errors, detects product mutation, ignores metadata/build outputs and bounds logs/receipt", async () => {
-  const f = fixture(); const t = task();
+  const f = fixture(); const t = task(), timeoutMs = 5000;
   t.gates = [
-    { id: "pass", command: "mkdir -p cache; printf built > cache/build; printf meta > .pi/meta", cwd: ".", timeoutMs: 1000 },
-    { id: "fail", command: "printf failure >&2; exit 7", cwd: ".", timeoutMs: 1000 },
-    { id: "error", command: "true", cwd: "missing-dir", timeoutMs: 1000 },
-    { id: "mutate", command: "printf changed > product", cwd: ".", timeoutMs: 1000 },
-    { id: "large", command: "head -c 9000000 /dev/zero", cwd: ".", timeoutMs: 1000 },
+    { id: "pass", command: "mkdir -p cache; printf built > cache/build; printf meta > .pi/meta", cwd: ".", timeoutMs },
+    { id: "fail", command: "printf failure >&2; exit 7", cwd: ".", timeoutMs },
+    { id: "error", command: "true", cwd: "missing-dir", timeoutMs },
+    { id: "mutate", command: "printf changed > product", cwd: ".", timeoutMs },
+    { id: "large", command: "head -c 9000000 /dev/zero", cwd: ".", timeoutMs },
   ];
   const receipt = await gate(attempt(f, { task: t, knowledge: { findings: false, handoff: 42 } }));
   expect(receipt.gates.map(g => g.status)).toEqual(["pass", "fail", "error", "pass", "pass"]);
@@ -430,18 +434,45 @@ test("gate classifies failures/errors, detects product mutation, ignores metadat
   await expect(gate(attempt(f, { writerSettled: false as never }))).rejects.toThrow("settled worker");
 });
 
+test.each([
+  ["group gone", false, "fail", "output"],
+  ["group still unconfirmed", true, "error", "Gate process group signal failed: kill EPERM"],
+] as const)("runCommand classifies cleanup EPERM with %s", async (_scenario, persistent, status, tail) => {
+  const { root } = fixture(), pidFile = path.join(root, "gate.pid"), kill = process.kill;
+  let injected = false;
+  const signal = spyOn(process, "kill").mockImplementation((pid, kind) => {
+    if ((!injected || persistent) && kind === "SIGKILL" && existsSync(pidFile) && pid === -Number(readFileSync(pidFile, "utf8"))) {
+      injected = true;
+      throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    }
+    return kill(pid, kind);
+  });
+  try {
+    const { result } = await runCommand(root, { id: "signal", command: "printf '%s' \"$$\" > gate.pid; printf output; exit 7",
+      cwd: ".", timeoutMs: 5000 }, new PitakoStore(root));
+    expect(injected).toBe(true);
+    expect(result).toMatchObject({ status, exit: 7, tail });
+  } finally { signal.mockRestore(); }
+});
+
+function processSettled(pid: number) {
+  const state = spawnSync("/bin/ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8" });
+  expect(state.error).toBeUndefined();
+  expect(state.stderr).toBe("");
+  return state.status === 0 ? state.stdout.trim().startsWith("Z") : state.status === 1;
+}
+
 test("a timed-out command kills its grandchild group and still produces a receipt; metric timeout stalls", async () => {
   const f = fixture(), t = task();
-  t.gates = [{ id: "timeout", command: "sleep 100 & child=$!; printf '%s\\n' \"$child\"; wait", cwd: ".",
+  // Reap the grandchild after group SIGTERM rather than leaving a zombie-only group.
+  t.gates = [{ id: "timeout", command: "trap 'wait \"$child\"; exit 143' TERM; sleep 100 & child=$!; printf '%s\\n' \"$child\"; wait", cwd: ".",
     // macOS process startup can exceed 100 ms before the pid is printed.
     timeoutMs: process.platform === "darwin" ? 1000 : 100 }];
   const receipt = await gate(attempt(f, { task: t })); expect(receipt.gates[0]!.status).toBe("timeout");
   expect(receipt.progress.nonImproving).toBe(1);
   const pid = Number(new PitakoStore(f.root).readBlob(receipt.gates[0]!.logRef).bytes.toString("utf8").trim()); expect(pid).toBeGreaterThan(0);
-  // A reparented zombie is settled, not a surviving running command.
-  let state = ""; try { state = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[0]!; } catch (error) { expect((error as NodeJS.ErrnoException).code).toBe("ENOENT"); }
-  expect(["", "Z"]).toContain(state);
-  const metric = { ...task(), metric: { command: "printf 1; sleep 100", target: 0, unit: "count" }, progress: { nonImproving: 2, last5: [] } };
+  expect(processSettled(pid)).toBe(true);
+  const metric = { ...task(), metric: { command: "printf 1; exec sleep 100", target: 0, unit: "count" }, progress: { nonImproving: 2, last5: [] } };
   const timed = await gate(attempt(f, { task: metric, workerStatus: "continue", metricTimeoutMs: 100 }));
   expect(timed.metric!.value).toBeNull(); expect(timed.metric!.error).toContain("timeout"); expect(timed.stalled).toBe(true);
 });
@@ -458,10 +489,6 @@ test("SIGTERM to the real loop-io gate kills its background grandchild", async (
       return true;
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     return false;
-  };
-  const settled = (pid: number) => {
-    try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[0] === "Z"; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; return true; }
   };
   // Match the production external-cli runner's process.execPath, avoiding a second
   // runtime's TypeScript startup. Node loading remains covered by the stdin cases.
@@ -490,7 +517,7 @@ test("SIGTERM to the real loop-io gate kills its background grandchild", async (
     expect(grandchildPid).toBeGreaterThan(0);
     expect(child.kill("SIGTERM")).toBe(true);
     await closed;
-    expect(settled(grandchildPid)).toBe(true);
+    expect(processSettled(grandchildPid)).toBe(true);
   } finally {
     clearTimeout(readyTimer!); watcher?.close();
     child.kill("SIGTERM");
@@ -500,9 +527,14 @@ test("SIGTERM to the real loop-io gate kills its background grandchild", async (
       readPids(); // A readiness failure can race with the command's pid publication.
       // Keep a failing forwarding assertion from leaking the test-owned command group.
       if (shellPid) {
-        try { process.kill(-shellPid, "SIGKILL"); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-        released = settled(shellPid) && settled(grandchildPid);
+        if (!processSettled(shellPid) || !processSettled(grandchildPid)) {
+          try { process.kill(-shellPid, "SIGKILL"); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH" &&
+                !(processSettled(shellPid) && processSettled(grandchildPid))) throw error;
+          }
+        }
+        released = processSettled(shellPid) && processSettled(grandchildPid);
       } else {
         // Without command PIDs, only an unreserved gate proves no spawn.
         released = !existsSync(path.join(f.root, ".pi/subagents/execute/exec1/gates/attempt1.gate"));
@@ -969,6 +1001,8 @@ test("shared binding band rejects prepare overflow and leaves room for the gate 
     // Exercise maximal result fields without waiting for real timeouts. Seed a
     // verified diagnostic at a second key; the real gate path must replay it.
     const replayInput = attempt(f, { ...input, attempt: 2, key: "maximal", knowledge: {} });
+    recordBaselineInput({ intent: replayInput.checkpoint, continuation: { version: EXECUTE_STATE_VERSION,
+      view: (await prepare(f)).view } });
     const contextPeak = Number.MAX_SAFE_INTEGER;
     recordContextPeak(replayInput.checkpoint!, contextPeak);
     const workerOriginal = readWorkerOriginal(replayInput, false).reference;
@@ -1008,7 +1042,7 @@ test("gate receipt overhead overflow is explicitly marked by loop-io", () => {
   input.task.gates = Array.from({ length: 17 }, (_, n) => ({
     id: `gate-${n}-${"x".repeat(512)}`, command: "true", cwd: ".", timeoutMs: 1000,
   }));
-  const result = spawnSync("node", [path.resolve("skills/execute/loop-io.mjs")], {
+  const result = spawnSync(process.execPath, ["--preload", gitFakeBootstrap, path.resolve("skills/execute/loop-io.mjs")], {
     cwd: f.root, input: JSON.stringify({ operation: "gate", ...input }), encoding: "utf8",
   });
   expect(result.status).toBe(1);
@@ -1021,6 +1055,89 @@ test("gate receipt overhead overflow is explicitly marked by loop-io", () => {
     .toEqual(input.task.gates.map(({ id }) => ({ id, status: "pass" })));
 });
 
+test("at-cap final acceptance fits the gate wire and transport with the full binding band", async () => {
+  const f = fixture(), prepared = await prepare(f), board = await openBoard(f.dbPath);
+  const workspace = repositoryIdentity(f.root), topicId = prepared.view.topicId;
+  let binding;
+  try {
+    const base = board.post(workspace, { topicId, type: "DECISION", content: "x" });
+    const prototype = { ...base, id: base.id + 1, metadata: { supersedes: base.id } };
+    const padding = BINDING_BAND_BYTES - continuationBytes([viewEntry(prototype)]);
+    binding = board.post(workspace, { topicId, type: "DECISION", content: "x".repeat(padding + 1), metadata: prototype.metadata });
+    expect(continuationBytes([viewEntry(binding)])).toBe(BINDING_BAND_BYTES);
+  } finally { board.close(); }
+  fake!.set(f.root, ["rev-parse", "HEAD", "--abbrev-ref", "HEAD"], { stdout: `${"a".repeat(64)}\nmain\n`, stderr: "", status: 0 });
+  const acceptance = Array.from({ length: FINAL_ACCEPTANCE_COUNT_MAX }, (_, i) => ({
+    id: `final-${i}-\x01é`, command: `printf ${i} >> .pi/acceptance-runs; printf '%2048s' ${i}`, cwd: ".", timeoutMs: 1000,
+  }));
+  acceptance[0]!.id += "x".repeat(FINAL_ACCEPTANCE_ID_BYTES_MAX - acceptance.reduce((sum, { id }) => sum + continuationBytes(id), 0));
+  acceptance[0]!.command += " ".repeat(FINAL_ACCEPTANCE_MAX - continuationBytes(acceptance));
+  expect(continuationBytes(acceptance)).toBe(FINAL_ACCEPTANCE_MAX);
+  const input = attempt(f, { key: "final.gate", task: { id: "final-acceptance", metric: null, progress: empty,
+    gates: structuredClone(acceptance) } });
+  // Without a retained selection, the submitted gates are the definitions.
+  const store = new PitakoStore(f.root);
+  const runs = path.join(f.root, ".pi/acceptance-runs");
+  for (const field of ["id", "command"] as const) {
+    input.task.gates[0]![field] += "x";
+    await expect(runOperation("gate", input)).rejects.toMatchObject({ code: "execute-continuation-budget:gate",
+      message: expect.stringContaining(field === "id" ? "Final acceptance IDs" : "Final acceptance definitions") });
+    expect(existsSync(store.file)).toBe(false);
+    expect(existsSync(runs)).toBe(false);
+    input.task.gates[0]![field] = acceptance[0]![field];
+  }
+
+  const applied = apply({ ...initial(f.root), acceptance,
+    director: { select: null, changes: [], reason: "Final candidate" } });
+  expect(applied.backlog.acceptance).toEqual(acceptance);
+  const output = transportOutput("gate", await runOperation("gate", input));
+  expect(Buffer.byteLength(output)).toBeLessThanOrEqual(EXECUTE_TRANSPORT_MAX);
+  const { finalGate, storeId, receiptDigest, ...wire } = JSON.parse(output) as GateReceipt & {
+    finalGate: unknown; storeId: string; receiptDigest: string;
+  };
+  expect(finalGate).toBeDefined();
+  expect(continuationBytes(wire)).toBeLessThanOrEqual(viewBudget(0));
+  expect(wire.view.posts).toEqual([viewEntry(binding)]);
+  expect(wire.gates.map(({ id, status }) => ({ id, status }))).toEqual(acceptance.map(({ id }) => ({ id, status: "pass" })));
+  expect(readFileSync(runs, "utf8")).toBe(acceptance.map((_, i) => String(i)).join(""));
+  for (const [i, result] of wire.gates.entries())
+    expect(store.readBlob(result.logRef).bytes.toString()).toBe(String(i).padStart(2048));
+});
+
+test("fresh final gates reject an over-cap retained acceptance even when the timeout is the only excess", async () => {
+  const f = fixture(), { root } = f;
+  const invocation = "exec1", base = `invoke-${invocation}.l1`, key = `${base}.selectionIO`;
+  const gateKey = `${base}.acceptance.gate`;
+  const definition = { id: "suite", command: "printf run >> .pi/acceptance-runs", cwd: "." };
+  definition.command += " ".repeat(FINAL_ACCEPTANCE_MAX - continuationBytes([definition]));
+  expect(continuationBytes([definition])).toBe(FINAL_ACCEPTANCE_MAX);
+  const acceptance = [{ ...definition, timeoutMs: 1000 }];
+  expect(continuationBytes(acceptance)).toBeGreaterThan(FINAL_ACCEPTANCE_MAX);
+
+  // Before the cap, selection could commit this acceptance without a final gate receipt.
+  const request = { root, invocation, key, apply: { key: `${base}.selection`, specId: f.specId },
+    requests: { cursor: 0 }, requestObservation: 0 };
+  const requestDigest = canonicalDigest({ operation: "selection", ...request });
+  const source = commitExecute(root, invocation, `operation:${key}`, requestDigest, "operation", { operation: "selection", request });
+  const result = { invocation, operation: "selection", steps: [
+    { operation: "apply", result: { selected: null, acceptance } },
+    { operation: "requests", result: { version: 1, ok: true, invocation, requests: [], next: null } },
+  ] };
+  const selected = commitExecute(root, invocation, `loop-io:loop-io/receipts/${createHash("sha256").update(key).digest("hex")}/000000.json`,
+    requestDigest, "receipt", { key, seq: 0, requestDigest, result, resultDigest: canonicalDigest(result) });
+  const store = new PitakoStore(root), scope = `exec:${invocation}.e0`;
+  const storeId = store.readRecords(scope).identity.storeId;
+  const direct = attempt(f, { key: gateKey, task: { id: "final-acceptance", metric: null, progress: empty,
+    gates: acceptance } });
+  const resumed = { root, invocation, key: `${gateKey}.r1`, scope, storeId, expectedHead: source.head,
+    refs: { input: { seq: source.head!.seq, digest: source.head!.hash }, committed: true, gateFloorMs: 2000 } };
+  for (const input of [direct, resumed]) {
+    await expect(runOperation("gate", input)).rejects.toMatchObject({ code: "execute-continuation-budget:gate" });
+    expect(store.readRecords(scope).head).toEqual(selected.head);
+    expect(existsSync(path.join(root, ".pi", "acceptance-runs"))).toBe(false);
+    expect(existsSync(path.join(root, ".pi/subagents/execute", invocation, "gates"))).toBe(false);
+  }
+});
 
 test("gate receipt carries the attempt's durable context peak, or explicit absence", async () => {
   const f = fixture();

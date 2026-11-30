@@ -8,9 +8,11 @@ import { readContextPeak, type CheckpointIntent } from "../../extensions/execute
 import { checkoutEvidence } from "../../extensions/spec-plans.ts";
 import { repositoryIdentity } from "../../extensions/board/workspace.ts";
 import { EXECUTE_TASK_GATES_MAX } from "../../extensions/execute-cursor.ts";
-import { MAX_GATE_LOG_BYTES, PitakoStore } from "../../extensions/pitako-store.ts";
+import { MAX_GATE_LOG_BYTES, PitakoStore, StoreError } from "../../extensions/pitako-store.ts";
 import { pitakoAgentFamily } from "../agent-names.mjs";
 import { openBoard, viewEntry, viewBudget, GATE_RESERVE, BINDING_BAND_BYTES, BOARD_VIEW_AUTHORITY, type Board, type Post } from "../../extensions/board/store.ts";
+import { ACCEPTANCE_HISTORY_ENTRIES_MAX, ACCEPTANCE_HISTORY_MAX, CANCELLED_SCOPE_MAX, COMPLETED_TASKS_MAX, GATE_TASK_MAX, GROUPED_BOARD_VIEW_MAX,
+  SELECTED_TASK_MAX, W_MAX, assertFinalAcceptanceBudget, decodeExecuteColumn, isContinuationBudgetCode, packTaskProgress, readPackedTaskProgress, selectedTaskBudgetBytes, throwContinuationBudget } from "./budget.ts";
 
 const require = createRequire(import.meta.url);
 const { canonicalDigest } = require("../../extensions/canonical.mjs") as { canonicalDigest(value: unknown): string };
@@ -79,16 +81,7 @@ export function taskGateWire<T extends GateReceipt>(receipt: T) {
     results.writeDoubleBE(ms, offset + 3);
     results.write(logRef, offset + 11, 32, "hex");
   });
-  const series = Buffer.alloc(16 + 64 * progress.last5.length);
-  series.writeDoubleBE(progress.stalls ?? 0);
-  series.writeDoubleBE(progress.nonImproving, 8);
-  progress.last5.forEach(({ fingerprint, value, best, gatesPassed, gatesTotal }, i) => {
-    assert(digest(fingerprint), "Invalid task gate sample fingerprint");
-    const offset = 16 + 64 * i;
-    series.write(fingerprint, offset, 32, "hex");
-    [value, best, gatesPassed, gatesTotal].forEach((n, j) => series.writeDoubleBE(n ?? NaN, offset + 32 + 8 * j));
-  });
-  return { ...envelope, ...payload, gates: results.toString("base64"), progress: series.toString("base64") };
+  return { ...envelope, ...payload, gates: results.toString("base64"), progress: packTaskProgress(progress) };
 }
 
 /** Pure decoder embedded in the workflow sandbox (no Buffer or filesystem). */
@@ -96,40 +89,18 @@ export function readTaskGateWire<T extends { gates?: unknown; progress?: unknown
   receipt: T, definitions: readonly Pick<Command, "id">[], workerOriginal?: GateReceipt["workerOriginal"],
 ) {
   if (typeof receipt?.gates !== "string") return receipt;
-  const decode = (encoded: unknown, max: number) => {
-    if (typeof encoded !== "string" || encoded.length > max ||
-        !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) || encoded.length % 4 !== 0)
-      throw new Error("Invalid packed task gate receipt.");
-    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const data = new Uint8Array(Math.floor(encoded.replace(/=+$/, "").length * 6 / 8));
-    let pending = 0, bits = 0, i = 0;
-    for (const char of encoded.replace(/=+$/, "")) {
-      pending = (pending << 6) | alphabet.indexOf(char);
-      bits += 6;
-      if (bits >= 8) data[i++] = pending >> (bits -= 8);
-    }
-    return new DataView(data.buffer);
-  };
   const hex = (view: DataView, offset: number) => Array.from(
     new Uint8Array(view.buffer, offset, 32), byte => byte.toString(16).padStart(2, "0"),
   ).join("");
-  const results = decode(receipt.gates, 920), series = decode(receipt.progress, 448);
-  if (results.byteLength !== 0 && results.byteLength !== 43 * definitions.length ||
-      series.byteLength < 16 || (series.byteLength - 16) % 64 !== 0)
+  const results = decodeExecuteColumn(receipt.gates, 920);
+  if (results.byteLength !== 0 && results.byteLength !== 43 * definitions.length)
     throw new Error("Invalid packed task gate receipt.");
   const gates = results.byteLength === 0 ? [] : definitions.map(({ id }, i) => {
     const offset = 43 * i, exit = results.getInt16(offset + 1);
     return { id, status: ["pass", "fail", "timeout", "error"][results.getUint8(offset)],
       exit: exit === -1 ? null : exit, ms: results.getFloat64(offset + 3), tail: "", logRef: hex(results, offset + 11) };
   });
-  const last5 = [];
-  for (let offset = 16; offset < series.byteLength; offset += 64) {
-    const value = series.getFloat64(offset + 32), best = series.getFloat64(offset + 40);
-    last5.push({ fingerprint: hex(series, offset), value: Number.isNaN(value) ? null : value,
-      best: Number.isNaN(best) ? null : best, gatesPassed: series.getFloat64(offset + 48),
-      gatesTotal: series.getFloat64(offset + 56) });
-  }
-  return { ...receipt, gates, progress: { stalls: series.getFloat64(0), nonImproving: series.getFloat64(8), last5 },
+  return { ...receipt, gates, progress: readPackedTaskProgress(receipt.progress),
     ...(workerOriginal ? { workerOriginal } : {}) };
 }
 
@@ -148,6 +119,53 @@ function command(value: unknown, timed: boolean) {
 function authority(value: unknown) {
   assert(record(value) && digest(value.specDigest) && Array.isArray(value.amendmentDigests) && value.amendmentDigests.every(digest), "Invalid backlog authority");
 }
+function validateGateTaskBudget(taskId: unknown, gates: unknown) {
+  if (typeof taskId !== "string" || !Array.isArray(gates)) return;
+  const gateBytes = bytes(gates);
+  if (gateBytes > GATE_TASK_MAX)
+    throwContinuationBudget("backlog", `Task ${taskId} gate definitions use ${gateBytes} UTF-8 bytes; maximum is ${GATE_TASK_MAX}.`);
+}
+export function validateSelectionGateBudget(director: unknown) {
+  if (!record(director) || !Array.isArray(director.changes)) return;
+  const checkTask = (task: unknown) => {
+    if (record(task)) validateGateTaskBudget(task.id, task.gates);
+  };
+  for (const change of director.changes) {
+    if (!record(change)) continue;
+    if (change.kind === "add") checkTask(change.task);
+    else if (change.kind === "split" && Array.isArray(change.tasks)) change.tasks.forEach(checkTask);
+    else if (change.kind === "update" && record(change.patch)) validateGateTaskBudget(change.id, change.patch.gates);
+  }
+}
+function validateAcceptanceHistoryBudget(history: AcceptanceHistory[]) {
+  if (history.length > ACCEPTANCE_HISTORY_ENTRIES_MAX)
+    throwContinuationBudget("backlog", `acceptanceHistory has ${history.length} entries; maximum is ${ACCEPTANCE_HISTORY_ENTRIES_MAX}.`);
+  const size = bytes(history);
+  if (size > ACCEPTANCE_HISTORY_MAX)
+    throwContinuationBudget("backlog", `acceptanceHistory uses ${size} UTF-8 bytes; maximum is ${ACCEPTANCE_HISTORY_MAX}.`);
+}
+// Used before grouped effects and again at the backlog writer. Preflight and
+// publication must account for the same human audit and director replacement.
+export function nextAcceptanceHistory(backlog: Backlog | null, input: {
+  invocation?: string; loop?: number; director?: Selection; acceptance?: Backlog["acceptance"];
+}) {
+  const entries = backlog?.acceptanceHistory ?? [];
+  const history = [...entries];
+  const invocation = input.invocation ?? "prepare", loop = input.loop ?? 1;
+  const digest = backlog ? canonicalDigest(backlog.acceptance) : null;
+  if (digest && entries.at(-1)?.digest !== digest)
+    history.push({ invocation, loop, kind: "human", reason: "Acceptance list edited outside workflow apply", digest });
+  const acceptance = input.director?.acceptance ?? input.acceptance;
+  const reason = input.director?.reason;
+  if (Array.isArray(acceptance) && text(reason)) {
+    const replacement = canonicalDigest(acceptance);
+    if (replacement !== digest)
+      history.push({ invocation, loop, kind: backlog ? "replace" : "init", reason, digest: replacement });
+  }
+  const retained = history.length === entries.length ? entries : history.slice(-ACCEPTANCE_HISTORY_ENTRIES_MAX);
+  validateAcceptanceHistoryBudget(retained);
+  return retained;
+}
 export function validateBacklog(value: unknown): asserts value is Backlog {
   assert(record(value) && value.version === 1, "Expected backlog version 1"); key(value.specId); authority(value.authority);
   assert(value.lastApplied === null || record(value.lastApplied) && text(value.lastApplied.key) && digest(value.lastApplied.requestDigest) && digest(value.lastApplied.contentDigest), "Invalid lastApplied");
@@ -155,7 +173,9 @@ export function validateBacklog(value: unknown): asserts value is Backlog {
     command(c, false);
     assert(c.exception === undefined || record(c.exception) && Number.isSafeInteger(c.exception.humanRef) && Number(c.exception.humanRef) > 0 && text(c.exception.reason), "Invalid acceptance exception: expected positive humanRef and reason");
   });
-  assert(Array.isArray(value.acceptanceHistory) && value.acceptanceHistory.length <= 8, "Invalid acceptanceHistory");
+  assertFinalAcceptanceBudget("backlog", value.acceptance);
+  assert(Array.isArray(value.acceptanceHistory), "Invalid acceptanceHistory");
+  validateAcceptanceHistoryBudget(value.acceptanceHistory);
   for (const entry of value.acceptanceHistory) assert(record(entry) && text(entry.invocation) && Number.isSafeInteger(entry.loop) && Number(entry.loop) >= 1 &&
     ["init", "replace", "human"].includes(String(entry.kind)) && text(entry.reason) && digest(entry.digest), "Invalid acceptance history entry");
   assert(Array.isArray(value.tasks), "Invalid tasks");
@@ -170,6 +190,7 @@ export function validateBacklog(value: unknown): asserts value is Backlog {
     assert(task.gates.length <= EXECUTE_TASK_GATES_MAX,
       `Task ${task.id} has ${task.gates.length} gates; maximum is ${EXECUTE_TASK_GATES_MAX}`);
     assert(new Set(task.gates.map(c => c.id)).size === task.gates.length, `Duplicate gates for ${task.id}`);
+    validateGateTaskBudget(task.id, task.gates);
     assert(task.metric === null || record(task.metric) && text(task.metric.command) && text(task.metric.unit) && typeof task.metric.target === "number" && Number.isFinite(task.metric.target), `Invalid metric for ${task.id}`);
     assert(task.parent === null || text(task.parent), `Invalid parent for ${task.id}`);
     assert(typeof task.remaining === "string" && Buffer.byteLength(task.remaining) <= 1024, `Invalid remaining for ${task.id}`);
@@ -182,6 +203,12 @@ export function validateBacklog(value: unknown): asserts value is Backlog {
     assert(Array.isArray(task.history) && task.history.length <= 8, `Invalid history for ${task.id}`);
     for (const h of task.history) assert(record(h) && text(h.invocation) && Number.isSafeInteger(h.loop) && Number(h.loop) >= 1 && text(h.event) && text(h.reason) &&
       (h.definitionDigest === undefined || digest(h.definitionDigest)) && (h.event !== "stall" || digest(h.definitionDigest)), `Invalid history entry for ${task.id}`);
+    // Tombstones and ungated findings cannot enter the selected-task wire.
+    if (task.gates.length && (task.status === "pending" || task.status === "blocked")) {
+      const selectedBytes = selectedTaskBudgetBytes(task as unknown as Task);
+      if (selectedBytes > SELECTED_TASK_MAX)
+        throwContinuationBudget("backlog", `Task ${task.id} uses ${selectedBytes} UTF-8 bytes with settlement reserve; maximum is ${SELECTED_TASK_MAX}.`);
+    }
   }
   for (const task of value.tasks as Task[]) {
     for (const entry of task.history.filter(h => ["cancel", "late-cancel"].includes(h.event))) {
@@ -202,6 +229,7 @@ export function readBacklog(root: string, specId: string) {
     return { path: file, digest: hash(raw), backlog };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { path: file, digest: null, backlog: null };
+    if (error instanceof StoreError) throw new StoreError(error.code, `${error.message} (${file})`, error.recovery);
     throw new Error(`${file}: ${error instanceof Error ? error.message : error}`);
   }
 }
@@ -209,7 +237,7 @@ export function topicOwner(root: string, specId: string) { key(specId); return `
 function assertViewFits(ok: boolean, message: string, topicId: number): void {
   if (!ok) throw Object.assign(new Error(message), { viewOverflow: true, topicId });
 }
-export function boardView(board: Board, workspace: string, topicId: number, { taskId, maxBytes = 12 * 1024, doneTaskIds = [] }: { taskId?: string; maxBytes?: number; doneTaskIds?: readonly string[] } = {}): BoardView {
+export function boardView(board: Board, workspace: string, topicId: number, { taskId, maxBytes = GROUPED_BOARD_VIEW_MAX, doneTaskIds = [] }: { taskId?: string; maxBytes?: number; doneTaskIds?: readonly string[] } = {}): BoardView {
   const posts: Post[] = [];
   let beforePostId: number | undefined;
   do {
@@ -248,28 +276,36 @@ export async function currentHumanPostIds(input: { root: string; specId: string;
   return withBoard(input.root, input.specId, input.dbPath, (board, workspace, topicId) =>
     boardView(board, workspace, topicId).posts.filter(post => post.type === "HUMAN").map(post => post.id));
 }
-function validateAcceptanceExceptions(acceptance: Backlog["acceptance"], currentHumanIds: number[] = []) {
+function validateAcceptanceExceptions(acceptance: Backlog["acceptance"], currentHumanIds: number[] | null = []) {
   try {
     assert(acceptance.some(command => command.exception === undefined), "Acceptance requires at least one blocking command");
     for (const command of acceptance) if (command.exception !== undefined) {
       const exception = command.exception;
       assert(record(exception) && Number.isSafeInteger(exception.humanRef) && exception.humanRef > 0 && text(exception.reason), "Invalid acceptance exception: expected positive humanRef and reason");
-      assert(currentHumanIds.includes(exception.humanRef), `Acceptance exception ${command.id}: humanRef ${exception.humanRef} is not a current HUMAN of this topic`);
+      assert(currentHumanIds === null || currentHumanIds.includes(exception.humanRef), `Acceptance exception ${command.id}: humanRef ${exception.humanRef} is not a current HUMAN of this topic`);
     }
   } catch (error) { throw Object.assign(error as Error, { selectionRejected: true }); }
 }
-export async function prepare(input: { root: string; specId: string; previousConfirmedUnit: string | null; dbPath?: string; taskId?: string; invocation?: string; loop?: number }) {
+export async function prepare(input: { root: string; specId: string; previousConfirmedUnit: string | null; expectedDigest?: string | null;
+  dbPath?: string; taskId?: string; invocation?: string; loop?: number }) {
   let state = readBacklog(input.root, input.specId);
-  if (state.backlog && auditHumanAcceptance(state.backlog, input.invocation ?? "prepare", input.loop ?? 1)) {
-    const written = writeBacklog(input.root, state, state.backlog);
-    state = { ...state, ...written };
+  assert(input.expectedDigest === undefined || state.digest === input.expectedDigest, `backlog-conflict: ${state.path}`);
+  const excluded = state.backlog ? cancelledScope(state.backlog, "advance") : [];
+  if (state.backlog) {
+    const acceptanceHistory = nextAcceptanceHistory(state.backlog, { invocation: input.invocation, loop: input.loop });
+    if (acceptanceHistory !== state.backlog.acceptanceHistory) {
+      state.backlog.acceptanceHistory = acceptanceHistory;
+      state.backlog.lastApplied = null;
+      const written = writeBacklog(input.root, state, state.backlog);
+      state = { ...state, ...written };
+    }
   }
   const lastConfirmedUnit = state.backlog?.tasks.some(t => t.id === input.previousConfirmedUnit && t.status === "done") ? input.previousConfirmedUnit : null;
   return withBoard(input.root, input.specId, input.dbPath, (board, workspace, topicId) => ({ ...state,
-    cancelledScope: state.backlog ? cancelledScope(state.backlog) : [],
+    cancelledScope: excluded,
     view: boardView(board, workspace, topicId, { taskId: input.taskId, doneTaskIds: state.backlog?.tasks.filter(t => t.status === "done").map(t => t.id) }), lastConfirmedUnit }));
 }
-function selectTask(backlog: Backlog, selected: string | null, currentHumanIds?: number[]) {
+function selectTask(backlog: Backlog, selected: string | null, currentHumanIds?: number[] | null) {
   if (selected === null) { assert(!backlog.tasks.some(t => t.status === "pending" || t.status === "blocked"), "Invalid final selection: unfinished tasks remain"); assert(backlog.acceptance.length > 0, "Final phase requires non-empty acceptance commands"); validateAcceptanceExceptions(backlog.acceptance, currentHumanIds); return null; }
   const task = backlog.tasks.find(t => t.id === selected);
   assert(task && task.status === "pending", "Selected task must be pending");
@@ -277,25 +313,40 @@ function selectTask(backlog: Backlog, selected: string | null, currentHumanIds?:
   assert(task.dependsOn.every(id => backlog.tasks.find(t => t.id === id)?.status === "done"), "Selected task has unfinished dependencies");
   return task;
 }
-export function apply(input: { root: string; specId: string; expectedDigest: string | null; key: string; invocation: string; loop: number;
+type ApplyInput = { root: string; specId: string; expectedDigest: string | null; key: string; invocation: string; loop: number;
   authority: Authority; acceptance?: Backlog["acceptance"]; director: Selection; settle?: boolean; recordGaps?: boolean; cancellations?: Cancellation[];
   finalGapOutputs?: ({ key: string; path: string } | { key: string; logRef: string })[]; currentHumanIds?: number[];
-  confirmedUnit?: { taskId: string; kind: "unit"; workerStatus: "complete"; receipt: GateReceipt }; progress?: { taskId: string; progress: Progress; remaining: string } },
-verifyGateLog = (digest: string) => new PitakoStore(input.root).verifyGateLogForWrite(digest)) {
+  confirmedUnit?: { taskId: string; kind: "unit"; workerStatus: "complete"; receipt: GateReceipt }; progress?: { taskId: string; progress: Progress; remaining: string } };
+export function apply(input: ApplyInput, verifyGateLog = (digest: string) => new PitakoStore(input.root).verifyGateLogForWrite(digest)) {
+  const current = readBacklog(input.root, input.specId);
+  const operation = input.settle || input.recordGaps || input.cancellations ? "advance" : "selection";
+  const result = evaluateBacklogApply(input, current, input.currentHumanIds ?? [], verifyGateLog, operation);
+  if (!result.replay) writeBacklog(input.root, current, result.backlog);
+  return result;
+}
+
+// Preview the same backlog bytes without creating a Board topic or publishing
+// them. Human authority and gate logs are verified by the actual writer.
+export function planBacklogApply(input: ApplyInput, current: ReturnType<typeof readBacklog>,
+  operation: "selection" | "advance") {
+  return evaluateBacklogApply(input, current, null, () => {}, operation);
+}
+
+function evaluateBacklogApply(input: ApplyInput, current: ReturnType<typeof readBacklog>,
+  humanIds: number[] | null, verifyGateLog: (digest: string) => void, budgetOp: "selection" | "advance") {
   key(input.key); key(input.invocation); authority(input.authority);
   assert(Number.isSafeInteger(input.loop) && input.loop >= 1, "Invalid loop number");
   if (input.settle) assert((input.confirmedUnit || input.progress) && input.director.select === null && input.director.changes.length === 0, "Settlement requires workflow progress or a confirmed unit, without director changes");
-  const current = readBacklog(input.root, input.specId);
   // Current Board authority is observed afresh, not part of the caller's replay identity.
-  const { currentHumanIds, ...request } = input;
+  const { currentHumanIds: _, ...request } = input;
   const requestDigest = canonicalDigest(JSON.parse(JSON.stringify(request)));
   // Replay may bypass the old CAS only for the same request and unchanged applied content.
   if (current.backlog?.lastApplied?.key === input.key) {
     assert(current.backlog.lastApplied.requestDigest === requestDigest &&
       current.backlog.lastApplied.contentDigest === canonicalDigest({ ...current.backlog, lastApplied: null }), `backlog-conflict: ${current.path} (replay differs)`);
     try {
-      if (input.director.acceptance !== undefined || input.acceptance !== undefined) validateAcceptanceExceptions(current.backlog.acceptance, currentHumanIds);
-      return { ...current, completedTasks: completedTasks(current.backlog), cancelledScope: cancelledScope(current.backlog), selected: input.settle || input.recordGaps || input.cancellations ? null : selectTask(current.backlog, input.director.select, currentHumanIds),
+      if (input.director.acceptance !== undefined || input.acceptance !== undefined) validateAcceptanceExceptions(current.backlog.acceptance, humanIds);
+      return { ...current, backlog: current.backlog, completedTasks: completedTasks(current.backlog), cancelledScope: cancelledScope(current.backlog, budgetOp), selected: input.settle || input.recordGaps || input.cancellations ? null : selectTask(current.backlog, input.director.select, humanIds),
         needsDecision: input.settle ? stallDecision(current.backlog, input.invocation, input.loop, input.progress?.taskId) : null, replay: true };
     } catch (error) { throw Object.assign(error as Error, { replayRejected: true }); } // P6e: never retried by a director
   }
@@ -324,20 +375,17 @@ verifyGateLog = (digest: string) => new PitakoStore(input.root).verifyGateLogFor
   try {
     assert(text(input.director.reason) && Array.isArray(input.director.changes), "Director changes and reason required");
     if (canonicalDigest(backlog.authority) !== canonicalDigest(input.authority)) assert(input.director.changes.length > 0, "Authority changed: director must reconcile with reasons");
-    if (current.backlog) auditHumanAcceptance(backlog, input.invocation, input.loop);
     const acceptance = input.director.acceptance ?? input.acceptance;
     if (!current.backlog || acceptance !== undefined) {
       assert(Array.isArray(acceptance) && acceptance.length > 0, "Backlog initialization/replacement requires valid non-empty acceptance commands from the director");
       acceptance.forEach(c => command(c, false));
-      validateAcceptanceExceptions(acceptance, currentHumanIds);
+      assertFinalAcceptanceBudget("backlog", acceptance);
+      validateAcceptanceExceptions(acceptance, humanIds);
       assert(new Set(acceptance.map(c => c.id)).size === acceptance.length, "Duplicate acceptance command IDs");
       assert(text(input.director.reason), "Acceptance replacement requires a reason");
-      if (!current.backlog || canonicalDigest(acceptance) !== canonicalDigest(backlog.acceptance)) {
-        backlog.acceptance = structuredClone(acceptance);
-        backlog.acceptanceHistory = [...backlog.acceptanceHistory, { invocation: input.invocation, loop: input.loop,
-          kind: current.backlog ? "replace" as const : "init" as const, reason: input.director.reason, digest: canonicalDigest(acceptance) }].slice(-8);
-      }
+      backlog.acceptance = structuredClone(acceptance);
     }
+    backlog.acceptanceHistory = nextAcceptanceHistory(current.backlog, input);
     if (input.recordGaps) {
       assert(!input.settle && input.director.select === null && !backlog.tasks.some(t => ["pending", "blocked"].includes(t.status)), "Final-phase gaps require a finished implementation backlog");
       assert(input.director.changes.length > 0 && input.director.changes.every(c => c.kind === "add" && c.task.origin.kind === "final-phase"), "Final-phase gaps must add findings without changing tombstones");
@@ -412,18 +460,19 @@ verifyGateLog = (digest: string) => new PitakoStore(input.root).verifyGateLogFor
       if (!previous || canonicalDigest(previous.origin) !== canonicalDigest(task.origin))
         assert(Buffer.byteLength(task.origin.ref, "utf8") <= 512, `origin.ref for ${task.id} exceeds 512 UTF-8 bytes`);
     }
-    selected = input.settle || input.recordGaps || input.cancellations ? null : selectTask(backlog, input.director.select, currentHumanIds);
+    selected = input.settle || input.recordGaps || input.cancellations ? null : selectTask(backlog, input.director.select, humanIds);
   } catch (error) {
-    if (!input.settle && !input.recordGaps && !input.cancellations && !(error as Error).message.startsWith("Final phase requires"))
+    if (!input.settle && !input.recordGaps && !input.cancellations &&
+        !isContinuationBudgetCode((error as StoreError).code) && !(error as Error).message.startsWith("Final phase requires"))
       Object.assign(error as Error, { selectionRejected: true });
     throw error;
   }
-  const excluded = cancelledScope(backlog);
-  const written = writeBacklog(input.root, current, backlog);
-  return { ...written, backlog, completedTasks: completedTasks(backlog), cancelledScope: excluded, selected, needsDecision: input.settle ? stallDecision(backlog, input.invocation, input.loop, input.progress?.taskId) : null, replay: false };
+  const excluded = cancelledScope(backlog, budgetOp);
+  return { path: current.path, digest: hash(backlogBytes(backlog)), backlog, completedTasks: completedTasks(backlog),
+    cancelledScope: excluded, selected, needsDecision: input.settle ? stallDecision(backlog, input.invocation, input.loop, input.progress?.taskId) : null, replay: false };
 }
 export type Cancellation = { taskId: string; requestId: string; kind: "cancel" | "delete"; origin: string };
-export function cancelledScope(backlog: Backlog) {
+export function cancelledScope(backlog: Backlog, budgetOp: "selection" | "advance" = "advance") {
   const excluded = new Map<string, { id: string; goal: string; expectedResult: string; completed: boolean; cancel: Cancellation & { reason: string; cascadeFrom?: string } }>();
   for (const task of backlog.tasks) {
     const event = task.history.find(h => ["cancel", "late-cancel"].includes(h.event));
@@ -447,10 +496,11 @@ export function cancelledScope(backlog: Backlog) {
     }
   }
   const summary = [...excluded.values()].filter(item => item.cancel.cascadeFrom || backlog.tasks.find(t => t.id === item.id)!.history.some(h => ["cancel", "late-cancel"].includes(h.event)));
-  assert(bytes(summary) <= 16384, "Cancelled scope exceeds bounded workflow summary");
+  if (bytes(summary) > CANCELLED_SCOPE_MAX)
+    throwContinuationBudget(budgetOp, `Cancelled scope exceeds ${CANCELLED_SCOPE_MAX} UTF-8 bytes.`);
   return summary;
 }
-const COMPLETED_TEXT_BYTES = 240, COMPLETED_TASKS_BYTES = 16384;
+const COMPLETED_TEXT_BYTES = 240;
 function clip(value: string) {
   if (Buffer.byteLength(value) <= COMPLETED_TEXT_BYTES) return value;
   let clipped = "";
@@ -468,13 +518,14 @@ function completedTasks(backlog: Backlog) {
   for (const task of backlog.tasks.filter(task => ["done", "obsolete"].includes(task.status))) {
     const entry = { id: task.id, status: task.status, summary: clip(task.title ?? task.goal), reason: clip(task.history.at(-1)?.reason ?? "") };
     const added = bytes(entry) + (tasks.length ? 1 : 0);
-    if (omitted || size + added > COMPLETED_TASKS_BYTES) omitted++;
+    if (omitted || size + added > COMPLETED_TASKS_MAX) omitted++;
     else { tasks.push(entry); size += added; }
   }
   return { tasks, omitted };
 }
+const backlogBytes = (backlog: Backlog) => JSON.stringify(backlog, null, 2) + "\n";
 function writeBacklog(root: string, current: { path: string; digest: string | null }, backlog: Backlog) {
-  const raw = JSON.stringify(backlog, null, 2) + "\n", directory = path.dirname(current.path);
+  const raw = backlogBytes(backlog), directory = path.dirname(current.path);
   safePath(directory); mkdirSync(directory, { recursive: true });
   const temporary = path.join(directory, `.${backlog.specId}.${randomUUID()}.tmp`);
   try {
@@ -485,14 +536,6 @@ function writeBacklog(root: string, current: { path: string; digest: string | nu
     const dirFd = openSync(directory, "r"); try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
   } finally { if (existsSync(temporary)) unlinkSync(temporary); }
   return { path: current.path, digest: hash(raw) };
-}
-function auditHumanAcceptance(backlog: Backlog, invocation: string, loop: number) {
-  const digest = canonicalDigest(backlog.acceptance);
-  if (backlog.acceptanceHistory.at(-1)?.digest === digest) return false;
-  backlog.acceptanceHistory = [...backlog.acceptanceHistory, { invocation, loop, kind: "human" as const,
-    reason: "Acceptance list edited outside workflow apply", digest }].slice(-8);
-  backlog.lastApplied = null;
-  return true;
 }
 
 export function parseMetric(stdout: string): number | null {
@@ -523,14 +566,28 @@ export async function runCommand(root: string, cmd: Command, store: PitakoStore<
   const first = Buffer.alloc(half), last = Buffer.alloc(half);
   let total = 0, tail = "", pendingLine = "", lastLine = "", timedOut = false, errorMessage = "";
   let childPid: number | undefined;
+  let groupSignalError: NodeJS.ErrnoException | undefined;
   const killGroup = (signal: NodeJS.Signals) => {
     if (!childPid) return;
-    try { process.kill(-childPid, signal); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+    try { process.kill(-childPid, signal); }
+    catch (caught) {
+      const error = caught as NodeJS.ErrnoException;
+      if (error.code === "ESRCH") {
+        childPid = undefined;
+        // Darwin can return EPERM for a group that has exited but is not yet reaped.
+        if (groupSignalError?.code === "EPERM") groupSignalError = undefined;
+      } else if (!groupSignalError || groupSignalError.code === "EPERM") {
+        groupSignalError = error;
+      }
+    }
   };
   const stopped = (signal: NodeJS.Signals) => { killGroup("SIGKILL"); process.exit(128 + ({ SIGINT: 2, SIGTERM: 15, SIGHUP: 1 }[signal as "SIGINT"] ?? 15)); };
   const onTerm = () => stopped("SIGTERM"), onInt = () => stopped("SIGINT"), onHup = () => stopped("SIGHUP");
-  const onExit = () => killGroup("SIGKILL");
-  process.on("SIGTERM", onTerm); process.on("SIGINT", onInt); process.on("SIGHUP", onHup); process.on("exit", onExit);
+  const forceKillAndReport = () => {
+    killGroup("SIGKILL");
+    if (groupSignalError) console.error(`Gate process group signal failed: ${groupSignalError.message}`);
+  };
+  process.on("SIGTERM", onTerm); process.on("SIGINT", onInt); process.on("SIGHUP", onHup); process.on("exit", forceKillAndReport);
   // The shell can publish readiness before spawn returns; protect it before it exists.
   const child = spawn("sh", ["-c", cmd.command], { cwd: path.resolve(root, cmd.cwd), detached: true, stdio: ["ignore", "pipe", "pipe"] });
   childPid = child.pid;
@@ -556,23 +613,26 @@ export async function runCommand(root: string, cmd: Command, store: PitakoStore<
     }
   }
   child.stdout.on("data", data => consume(data, true)); child.stderr.on("data", data => consume(data, false));
+  let exit: number | null;
   try {
-    const exit = await new Promise<number | null>(resolve => {
+    exit = await new Promise<number | null>(resolve => {
       child.on("error", error => { errorMessage = error.message; });
       // A shell may exit while a background descendant still holds its output pipes.
       child.on("exit", () => killGroup("SIGKILL"));
       child.on("close", code => resolve(code));
     });
-    const ms = Date.now() - start;
-    const end = total > MAX_GATE_LOG_BYTES ? total % half : 0;
-    const log = Buffer.concat([first.subarray(0, total), last.subarray(end, Math.max(0, total - half)), last.subarray(0, end)]);
-    const logRef = store.writeGateLog(log, total, scope);
-    return { result: { id: cmd.id, status: timedOut ? "timeout" : errorMessage ? "error" : exit === 0 ? "pass" : "fail", exit,
-      ms, tail: errorMessage || tail, logRef }, stdout: pendingLine.trim() ? pendingLine : lastLine };
   } finally {
     clearTimeout(timer); if (hardKill) clearTimeout(hardKill); killGroup("SIGKILL");
-    process.off("SIGTERM", onTerm); process.off("SIGINT", onInt); process.off("SIGHUP", onHup); process.off("exit", onExit);
+    process.off("SIGTERM", onTerm); process.off("SIGINT", onInt); process.off("SIGHUP", onHup); process.off("exit", forceKillAndReport);
   }
+  const ms = Date.now() - start;
+  const end = total > MAX_GATE_LOG_BYTES ? total % half : 0;
+  const log = Buffer.concat([first.subarray(0, total), last.subarray(end, Math.max(0, total - half)), last.subarray(0, end)]);
+  const logRef = store.writeGateLog(log, total, scope);
+  const status = groupSignalError ? "error" : timedOut ? "timeout" : errorMessage ? "error" : exit === 0 ? "pass" : "fail";
+  return { result: { id: cmd.id, status, exit, ms, logRef,
+    tail: groupSignalError ? `Gate process group signal failed: ${groupSignalError.message}` : errorMessage || tail },
+    stdout: pendingLine.trim() ? pendingLine : lastLine };
 }
 export type GateInput = { root: string; specId: string; invocation: string; loop: number; attempt: number; key: string;
   task: Pick<Task, "id" | "gates" | "metric" | "progress">; workerStatus: string; writerSettled: true;
@@ -589,10 +649,18 @@ export function nativeSettlementMatchesAgent(settlement: Record<string, unknown>
 }
 
 /** Resolve only the exact native producer, never a key-only lookup or an inline root copy. */
-export function readWorkerOriginal(input: GateInput, accounting = true) {
+export function readWorkerOriginal(input: Pick<GateInput, "root" | "checkpoint" | "worker">, accounting = true) {
   const { agent, ...original } = readNativeOriginal(input.root, input.checkpoint!, input.worker!, "pitako.worker", accounting);
   return original;
 }
+export function admitWorkerOriginal(input: Parameters<typeof readWorkerOriginal>[0]) {
+  const original = readWorkerOriginal(input);
+  const size = bytes(original);
+  if (size > W_MAX)
+    throwContinuationBudget("worker", `Worker original uses ${size} UTF-8 bytes; limit is ${W_MAX}.`);
+  return original;
+}
+
 export function readNativeOriginal(root: string, checkpoint: CheckpointIntent,
   worker: { key: string; runId: string }, agent: "pitako.worker" | "pitako.reviewer", accounting: boolean | "settlement" = true) {
   assert(worker && checkpoint && (agent === "pitako.reviewer" || worker.key === checkpoint.key) && text(worker.runId), "Missing gate worker producer");
@@ -655,14 +723,27 @@ export function readNativeOriginal(root: string, checkpoint: CheckpointIntent,
     reference: { ...worker, path: file, sha256: createHash("sha256").update(bytes).digest("hex") } };
 }
 
-export async function gate(input: GateInput, finalRequest?: { digest: string; producer: string }): Promise<GateReceipt> {
+export function postWorkerKnowledge(board: Board, workspace: string, topicId: number,
+  input: Pick<GateInput, "invocation" | "loop" | "attempt" | "task">, knowledge: unknown) {
+  const prefix = `execute:${input.invocation}:l${input.loop}:a${input.attempt}`;
+  const metadata = { taskId: input.task.id };
+  const findings = record(knowledge) && Array.isArray(knowledge.findings) ? knowledge.findings.filter(text).slice(0, 8) : [];
+  findings.forEach((finding, n) => {
+    board.postOnce(workspace, `${prefix}:FINDING:${n}`, { topicId, type: "FINDING", content: clipped(finding, 2048), metadata });
+  });
+  if (record(knowledge) && text(knowledge.handoff))
+    board.postOnce(workspace, `${prefix}:HANDOFF`, { topicId, type: "HANDOFF", content: clipped(knowledge.handoff, 2048), metadata });
+}
+
+export async function gate(input: GateInput, finalRequest?: { digest: string; producer: string },
+  admittedOriginal?: ReturnType<typeof readWorkerOriginal>): Promise<GateReceipt> {
   assert(input.writerSettled === true, "Gate requires a settled worker and no active writer");
   key(input.invocation); key(input.key); key(input.task.id);
   assert(Number.isSafeInteger(input.loop) && input.loop > 0 && Number.isSafeInteger(input.attempt) && input.attempt > 0, "Invalid gate attempt");
   if (input.checkpoint) assert(input.checkpoint.association.root === input.root &&
     input.checkpoint.association.invocation === input.invocation && input.checkpoint.loop === input.loop &&
     input.checkpoint.attempt === input.attempt && input.checkpoint.taskId === input.task.id, "Gate checkpoint attempt mismatch");
-  const original = input.checkpoint ? readWorkerOriginal(input, false) : undefined;
+  const original = input.checkpoint ? admittedOriginal ?? admitWorkerOriginal(input) : undefined;
   assert(!input.worker || original, "Gate worker requires a checkpoint");
   const knowledge = original?.value.knowledge;
   const contextPeak = input.checkpoint ? readContextPeak(input.checkpoint) : null;
@@ -677,15 +758,28 @@ export async function gate(input: GateInput, finalRequest?: { digest: string; pr
       { command: input.task.metric.command, timeoutMs: input.metricTimeoutMs ?? 30 * 60 * 1000, cwd: "." } : null }),
     progressInputDigest: canonicalDigest({ progress: input.task.progress, target: input.task.metric?.target ?? null }) };
   const parent = safePath(path.join(input.root, ".pi/subagents/execute", input.invocation, "gates"));
-  const { executeStore, commitExecute } = await import("./ledger.mjs");
-  const { store, scope } = executeStore(input.root, input.invocation, true);
-  const retained = store.readRecords(scope).records;
-  mkdirSync(parent, { recursive: true });
+  const { executeStore, commitExecute, finalGateSelectionRow, finalGateSelectionResult } = await import("./ledger.mjs");
+  const finalAcceptance = finalRequest !== undefined;
+  const { store, scope } = executeStore(input.root, input.invocation, !finalAcceptance);
+  const retained = finalAcceptance && !existsSync(store.file) ? [] : store.readRecords(scope).records;
+  if (!finalAcceptance) mkdirSync(parent, { recursive: true });
   let directory = "", cached: SavedGateReceipt | undefined;
   for (let retry = 0; ; retry++) {
     directory = safePath(path.join(parent, `${attemptKey}.gate${retry ? `.r${retry}` : ""}`));
     const saved = retained.find(row => row.opKey === `gate:${path.basename(directory)}`)?.body as SavedGateReceipt | undefined;
     if (!saved) {
+      if (finalAcceptance) {
+        // Use the committed definitions before execution fills in or raises timeouts.
+        // Cached gate evidence does not enter the fresh branch.
+        const selection = finalGateSelectionRow(retained, input.key);
+        const definitions = selection ? finalGateSelectionResult(retained, selection).applied.acceptance : input.task.gates;
+        assertFinalAcceptanceBudget("gate", definitions);
+        if (selection && !isDeepStrictEqual(input.task.gates,
+          definitions.map((definition, i) => ({ ...definition, timeoutMs: input.task.gates[i]?.timeoutMs }))))
+          assertFinalAcceptanceBudget("gate", input.task.gates);
+        executeStore(input.root, input.invocation, true);
+        mkdirSync(parent, { recursive: true });
+      }
       try { mkdirSync(directory); break; }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
       continue;
@@ -731,12 +825,7 @@ export async function gate(input: GateInput, finalRequest?: { digest: string; pr
     gatesPassed: gates.filter(g => g.status === "pass").length, gatesTotal: input.task.gates.length }, input.task.metric?.target ?? null,
     mutated || gates.some(g => g.status === "timeout") || !!metric?.error);
   return withBoard(input.root, input.specId, input.dbPath, (board, workspace, topicId) => {
-    const prefix = `execute:${input.invocation}:l${input.loop}:a${input.attempt}`;
-    const findings = record(knowledge) && Array.isArray(knowledge.findings) ? knowledge.findings.filter(text).slice(0, 8) : [];
-    findings.forEach((finding, n) => {
-      if (text(finding)) board.postOnce(workspace, `${prefix}:FINDING:${n}`, { topicId, type: "FINDING", content: clipped(finding, 2048), metadata: { taskId: input.task.id } });
-    });
-    if (record(knowledge) && text(knowledge.handoff)) board.postOnce(workspace, `${prefix}:HANDOFF`, { topicId, type: "HANDOFF", content: clipped(knowledge.handoff, 2048), metadata: { taskId: input.task.id } });
+    postWorkerKnowledge(board, workspace, topicId, input, knowledge);
     const receipt: GateReceipt = { before: { head: before.head, fingerprint: before.fingerprint },
       after: { head: after.head, fingerprint: after.fingerprint }, mutated, gates, metric, progress, contextPeak, stalled: progress.nonImproving >= 3,
       ...(original ? { workerOriginal: original.reference } : {}),

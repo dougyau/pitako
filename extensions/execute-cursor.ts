@@ -1,4 +1,5 @@
 import { EXECUTE_STATE_VERSION } from "./execute-state.ts";
+import { CONTINUATION_BUDGET_CODE_MAX, CONTINUATION_BUDGET_CODE_PATTERN } from "../skills/execute/budget.ts";
 
 export const EXECUTE_CURSOR_KEY = "pitako-execute";
 export const EXECUTE_CURSOR_MAX_BYTES = 16384;
@@ -35,6 +36,11 @@ const gateTimeout = integer(1, 2147483647);
 const dispatchHalt = closed({
   stage: { anyOf: [literal("capacity"), literal("native-dispatch"),
     literal("task-review-model"), literal("stop"), literal("interrupt"), literal("permission")] },
+  digest: hash,
+  reason: haltReason,
+});
+const continuationBudgetHalt = closed({
+  stage: string(1, CONTINUATION_BUDGET_CODE_MAX, CONTINUATION_BUDGET_CODE_PATTERN),
   digest: hash,
   reason: haltReason,
 });
@@ -84,7 +90,7 @@ export const executeCursorSchema = closed({
     })),
   })),
   inFlight: array(child, 8),
-  halt: nullable({ anyOf: [stageDigest, dispatchHalt] }),
+  halt: nullable({ anyOf: [stageDigest, dispatchHalt, continuationBudgetHalt] }),
   hostHalt: nullable(hostObservationHalt),
   timeouts: closed({
     reviewerMs: integer(1, 86400000),
@@ -133,7 +139,7 @@ type CursorShape = {
 type CursorValidator = (key: string, value: unknown) => asserts value is ExecuteCursor;
 
 /** Inlined into the sandbox: all dependencies must be arguments or local functions. */
-function createExecuteCursorValidator(schema: CursorShape, stateKey: string, maxBytes: number): CursorValidator {
+function createExecuteCursorValidator(schema: CursorShape, stateKey: string, maxBytes: number, budgetCodePattern: string): CursorValidator {
   function matches(shape: CursorShape, value: unknown): boolean {
     if ("const" in shape) return value === shape.const;
     if (shape.anyOf) return shape.anyOf.some(branch => matches(branch, value));
@@ -175,11 +181,11 @@ function createExecuteCursorValidator(schema: CursorShape, stateKey: string, max
       throw new Error("Host observation halt reason exceeds its excerpt bound.");
     if (value.halt && "reason" in value.halt) {
       // Another native or host barrier vetoes dispatch before a failure can reach this halt.
-      if (value.action.kind !== "launched" || value.action.runId !== null ||
-          value.hostHalt)
+      if (value.hostHalt || !new RegExp(budgetCodePattern).test(value.halt.stage) &&
+          (value.action.kind !== "launched" || value.action.runId !== null))
         throw new Error("Pre-dispatch halt requires a launched action without a native run or another barrier.");
       if (value.halt.reason.length > 360 || bytes(JSON.stringify(value.halt.reason)) - 2 > 1080)
-        throw new Error("Pre-dispatch halt reason exceeds its excerpt bound.");
+        throw new Error("Retained halt reason exceeds its excerpt bound.");
     }
     if (value.action.kind === "launched" && value.action.role === "worker" &&
         value.action.gateTimeoutMs === undefined)
@@ -220,8 +226,8 @@ function createExecuteCursorValidator(schema: CursorShape, stateKey: string, max
 
 /** The same schema and boundary checks run on the host and before sandbox state.set. */
 export const validateExecuteCursor: CursorValidator =
-  createExecuteCursorValidator(executeCursorSchema, EXECUTE_CURSOR_KEY, EXECUTE_CURSOR_MAX_BYTES);
+  createExecuteCursorValidator(executeCursorSchema, EXECUTE_CURSOR_KEY, EXECUTE_CURSOR_MAX_BYTES, CONTINUATION_BUDGET_CODE_PATTERN);
 
 export function executeCursorValidationScript(): string {
-  return `const EXECUTE_TASK_GATES_MAX = ${EXECUTE_TASK_GATES_MAX};\nconst validateExecuteCursor = (${createExecuteCursorValidator.toString()})(${JSON.stringify(executeCursorSchema)}, ${JSON.stringify(EXECUTE_CURSOR_KEY)}, ${EXECUTE_CURSOR_MAX_BYTES});`;
+  return `const EXECUTE_TASK_GATES_MAX = ${EXECUTE_TASK_GATES_MAX};\nconst validateExecuteCursor = (${createExecuteCursorValidator.toString()})(${JSON.stringify(executeCursorSchema)}, ${JSON.stringify(EXECUTE_CURSOR_KEY)}, ${EXECUTE_CURSOR_MAX_BYTES}, ${JSON.stringify(CONTINUATION_BUDGET_CODE_PATTERN)});`;
 }

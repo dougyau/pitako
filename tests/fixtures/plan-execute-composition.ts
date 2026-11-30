@@ -87,9 +87,20 @@ export function childResponse(key: string, request: any, metadata: any, checkout
   const hash = require("node:crypto").createHash("sha256").update(key).digest("hex");
   const nativeRunId = `${hash.slice(0,8)}-${hash.slice(8,12)}-4${hash.slice(13,16)}-8${hash.slice(17,20)}-${hash.slice(20,32)}`;
   const loop = Number(key.match(/\.l(\d+)\./)?.[1] ?? 1);
-  if (request.agent === "pitako.request-observer") return { key, ok: true, agent: request.agent,
-    runId: nativeRunId, artifactPaths: [], output: JSON.stringify({ version: 1, ok: true,
-      invocation: JSON.parse(request.task).invocation, requests: [], next: null }), results: [{ index: 0, agent: request.agent!, task: request.task, exitCode: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 } }] } as WorkflowScriptChildResult;
+  if (request.agent === "pitako.request-observer") return (async () => {
+    const { epoch, storeId, expectedHead, ...input } = JSON.parse(request.task);
+    const base = require("node:url").pathToFileURL(metadata.loopIO ?? require("node:path").resolve("skills/execute/loop-io.mjs"));
+    const { commitRequestObservation } = await import(new URL("./observe.mjs", base).href);
+    const { executeEpoch, withExecuteStore } = await import(new URL("./ledger.mjs", base).href);
+    const page = { version: 1, ok: true, invocation: input.invocation, requests: [], next: null };
+    const output = await withExecuteStore(metadata.root, input.invocation,
+      () => commitRequestObservation(metadata.root, input, page),
+      epoch ?? (input.observation ? executeEpoch(input.invocation, input.observation.key) : 0),
+      storeId ? { storeId, expectedHead } : undefined);
+    return { key, ok: true, agent: request.agent, runId: nativeRunId, artifactPaths: [],
+      output: JSON.stringify(output), results: [{ index: 0, agent: request.agent, task: request.task, exitCode: 0,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 } }] } as WorkflowScriptChildResult;
+  })();
   if (request.agent === "pitako.originals-verifier") {
     // Keep integrated review's verifier and publication on the same native mission.
     const input = JSON.parse(request.task), path = require("node:path"), fs = require("node:fs");
@@ -614,7 +625,11 @@ export function nativeCheckpointFixture({ workflowSettlements, checkpointCancell
             }
             process.chdir(input.root);process.env.PI_CODING_AGENT_DIR=input.agentDir;
             const {runWorkflowScript,loadExtensions}=input.sdk===false?{}:await sdk();
-            if(input.metadata?.inlineSealer && input.sdk!==false)input.metadata.sealCheckpointRequest=(await import(input.module??input.checkpointModule)).sealCheckpointRequest;
+            if(input.metadata?.inlineSealer && input.sdk!==false){
+              const {sealCheckpointRequest}=await import(input.module??input.checkpointModule);
+              const {resolveSealerIntents}=await import(${JSON.stringify(new URL("../../skills/execute/ledger.mjs", import.meta.url).href)});
+              input.metadata.sealCheckpointRequest=request=>sealCheckpointRequest(resolveSealerIntents(request));
+            }
             if(input.metadata?.inlineLoopIO && input.sdk!==false){if(${native})await import(${JSON.stringify(new URL("../../skills/execute/loader.mjs", import.meta.url).href)});input.metadata.loopOperations={...await import(${JSON.stringify(new URL("../../skills/execute/loop.ts", import.meta.url).href)}),baseline:(await import(${JSON.stringify(new URL("../../extensions/execute-checkpoint.ts", import.meta.url).href)})).captureBaseline};}
             const value=await (0,eval)('('+harness+')')(input,runWorkflowScript,${childResponse.toString()},
               input.sdk===false?{}:{...require('node:fs'),...require('node:child_process'),...await import(input.module??input.checkpointModule),...await import(input.evidence??input.evidenceModule),loadExtensions,hash:data=>require('node:crypto').createHash('sha256').update(data).digest('hex')},${registeredCheckpoint.toString()});

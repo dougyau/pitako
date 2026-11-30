@@ -2,9 +2,10 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateToolArguments } from "@earendil-works/pi-ai";
-import { TASK_UPDATE_KEYS, gate as runGate, readBacklog, taskGateWire, topicOwner } from "../skills/execute/loop.ts";
+import { TASK_UPDATE_KEYS, backlogPath, gate as runGate, readBacklog, taskGateWire, topicOwner, type Backlog } from "../skills/execute/loop.ts";
 import { executeControllerFixture, copy, type Result } from "./fixtures/execute-workflow.ts";
 import { realCheckoutCompositionFixture } from "./fixtures/plan-execute-composition.ts";
 import { expectProcessBudget } from "./fixtures/process-budget.ts";
@@ -17,6 +18,7 @@ import { MAX_SPEC_BYTES, SPEC_SECTIONS, inspectionSnapshot, validateSpec } from 
 import { canonicalDigest, canonicalJSON, sha256 } from "../extensions/canonical.mjs";
 import { executeStore } from "../skills/execute/ledger.mjs";
 import { resolveStoredGroupedInput, commitFinalGate, commitStoredGate } from "../skills/execute/loop-io.mjs";
+import { ACCEPTANCE_HISTORY_MAX, FINAL_ACCEPTANCE_MAX, REQUEST_PAGE_MAX, continuationBytes } from "../skills/execute/budget.ts";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
 
 const acceptanceComposition = realCheckoutCompositionFixture();
@@ -81,7 +83,7 @@ test("a complete worker with failed focused gates seals pause and continues the 
   expect(seals[1].kind).toBe("unit");
   expect(workers[1]!.task).toContain("change1-check: fail");
   expect(workers[1]!.task).toContain("/native/gates/invoke-human-1.l1.t1.a1.gate/change1-check.log");
-  expect(workers[1]!.task).not.toContain("Observable failing assertion");
+  expect(workers[1]!.task).toContain("Observable failing assertion");
   expect(workers[1]!.task).toContain("TASK CONTINUATION");
   expect(workers[1]!.task).not.toContain("FROZEN ATTEMPT");
   expect(workers[1]!.task).not.toContain("checkoutEvidence before/after");
@@ -775,6 +777,146 @@ test.each(["intact", "store-ahead", "pre-commit", "paginated", "retry-diagnostic
 });
 
 
+test.each(["unsplit-before", "unsplit-after", "split-before", "split-after", "split-changed"])("final acceptance replays committed v11 request pages: %s", async mode => {
+  const host = fixture(undefined, { taskCount: 0 });
+  host.setLimit(1);
+  const legacyTransportMax = 61_440;
+  const selectionKey = "invoke-human-1.l1.selectionIO", gateKey = "invoke-human-1.l1.acceptance.gate";
+  const before = mode.endsWith("-before"), split = mode.startsWith("split"), changed = mode === "split-changed";
+  const page = { version: 1, ok: true, invocation: "human-1", next: null as number | null,
+    requests: Array.from({ length: split ? 140 : 16 }, (_, i) => ({
+      v: 1, invocation: "human-1", kind: "cancel", origin: "fixture", taskId: "unselected",
+      at: 1, requestId: `${i}-${"x".repeat(split ? 232 : 200)}`,
+    })) };
+  expect(Buffer.byteLength(JSON.stringify(page))).toBeGreaterThan(REQUEST_PAGE_MAX);
+  if (split) {
+    // Keep the legacy full page larger than the transport with admitted definitions and history.
+    const acceptance = [{ id: "suite", command: "true # ", cwd: "." }];
+    acceptance[0]!.command += "x".repeat(FINAL_ACCEPTANCE_MAX - continuationBytes(acceptance));
+    const acceptanceHistory: Backlog["acceptanceHistory"] = [{ invocation: "previous", loop: 1,
+      kind: "init", reason: "Final checks", digest: canonicalDigest(acceptance) }];
+    acceptanceHistory[0]!.reason += "x".repeat(ACCEPTANCE_HISTORY_MAX - continuationBytes(acceptanceHistory));
+    const file = backlogPath(host.root, "spec");
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ version: 1, specId: "spec",
+      authority: { specDigest: sha256(readFileSync(path.join(host.root, ".pitako/plans/spec.md"))), amendmentDigests: [] },
+      tasks: [], acceptance, acceptanceHistory, lastApplied: null } satisfies Backlog));
+  }
+  let beforeGate: ReturnType<typeof host.current>, replayTask: string | undefined, originalDigest: string | undefined;
+  let selectionHead: { seq: number; hash: string } | undefined;
+  let splitCursor: number | undefined;
+  host.setSaveObserver(value => {
+    if (!beforeGate && value.action?.opKey === gateKey) beforeGate = copy(value);
+  });
+  host.setRespond((request, normal) => {
+    const response = normal();
+    if (request.key === `${selectionKey}.requests`) return { ...response, output: JSON.stringify(page) };
+    if (split && request.agent === "pitako.request-observer") {
+      const { cursor } = JSON.parse(request.task);
+      if (cursor > 0) {
+        expect(cursor).toBe(splitCursor!);
+        const suffix = page.requests.slice(cursor);
+        if (changed) suffix[0] = { ...suffix[0]!, requestId: "changed-suffix" };
+        return { ...response, output: JSON.stringify({ ...page, requests: suffix }) };
+      }
+    }
+    return response;
+  });
+  host.setLaunchRespond(async (request, normal) => {
+    if (request.key === gateKey) {
+      const { operation: _, ...input } = JSON.parse(request.task);
+      originalDigest = canonicalDigest(input);
+      if (before) throw new Error("Controlled interruption before final gate execution");
+    }
+    if (request.key === `${gateKey}.r1`) replayTask = request.task;
+    const response = await normal();
+    if (request.key !== selectionKey) return response;
+    const wire = JSON.parse(response.output!);
+    const window = wire.projection.steps.find((step: { operation: string }) => step.operation === "requests");
+    expect(window.result.next).not.toBeNull();
+    // The old producer retained the whole page and trimmed only its stdout window.
+    const currentCursor = window.result.next;
+    window.result = copy(page);
+    if (split) {
+      expect(Buffer.byteLength(JSON.stringify(wire))).toBeGreaterThan(legacyTransportMax);
+      do {
+        window.result.requests.pop();
+        window.result.next = window.result.requests.length;
+      } while (Buffer.byteLength(JSON.stringify(wire)) > legacyTransportMax && window.result.requests.length > 1);
+      splitCursor = window.result.next;
+      expect(splitCursor!).toBeGreaterThan(currentCursor);
+      expect(splitCursor!).toBeLessThan(page.requests.length);
+    }
+    selectionHead = wire.head;
+    const output = JSON.stringify(wire);
+    expect(Buffer.byteLength(output)).toBeLessThanOrEqual(legacyTransportMax);
+    return { ...response, output };
+  });
+  host.setFailSave(value => value.action?.key?.endsWith(".review.director-prepare"));
+  const original = await host.execute();
+  expect(original.reason).toContain(before ? "Controlled interruption" : "Essential persistence failed");
+  expect(originalDigest).toBeDefined();
+  expect(beforeGate.version).toBe(11);
+  expect(beforeGate.action.kind).toBe("pending");
+  expect(beforeGate.head).toEqual(selectionHead!);
+  const { store, scope } = executeStore(host.root, "human-1");
+  const retained = store.readRecords(scope);
+  const selection = retained.records[selectionHead!.seq - 1]!;
+  const selectionMarker = storeBody<{
+    result: { steps: { operation: string; result: typeof page }[] };
+  }>(selection.body);
+  const committedPage = selectionMarker.result.steps.find(step => step.operation === "requests")!.result;
+  expect(committedPage).toEqual(page);
+  const observations = retained.records.filter(row => /^requests:[1-9]\d*:/.test(row.opKey));
+  if (split) {
+    const [observed] = observations;
+    expect(observations).toHaveLength(1);
+    const suffix = page.requests.slice(splitCursor);
+    if (changed) suffix[0] = { ...suffix[0]!, requestId: "changed-suffix" };
+    const result = { ...page, requests: suffix };
+    expect(observed).toMatchObject({ kind: "observation", seq: selection.seq + 1,
+      opKey: `requests:${splitCursor}:${canonicalDigest(result)}`, body: { operation: "requests", result } });
+  } else expect(observations).toEqual([]);
+  const gate = retained.records.find(row => row.opKey === `final-gate:${gateKey}`);
+  if (before) {
+    const lastObservation = observations.at(-1);
+    expect(retained.head).toEqual(lastObservation ? { seq: lastObservation.seq, hash: lastObservation.digest } : selectionHead!);
+    expect(gate).toBeUndefined();
+    expect(host.gateExecutions()).toBe(0);
+  } else expect(gate?.requestDigest).toBe(originalDigest!);
+
+  host.storage.set("pitako-execute", beforeGate);
+  host.setFailSave(undefined);
+  const runs = host.gateExecutions();
+  const resumed = await host.execute();
+  expect(host.gateExecutions()).toBe(runs + (before ? 1 : 0));
+  const { operation, ...envelope } = JSON.parse(replayTask!);
+  if (changed) {
+    expect(resumed.status).not.toBe("complete");
+    expect(() => resolveStoredGroupedInput(operation, envelope)).toThrow(
+      expect.objectContaining({ code: "store-corrupt", message: expect.stringContaining("Final acceptance gate replay integrity mismatch") }),
+    );
+    return;
+  }
+  expect(resumed.status, resumed.reason).toBe("complete");
+  const { replay } = resolveStoredGroupedInput(operation, envelope);
+  const committedGate = gate ?? store.readRecords(scope).records.find(row => row.opKey === `final-gate:${gateKey}`)!;
+  expect(replay).toMatchObject({
+    receipt: storeBody<{ receipt: unknown }>(committedGate.body).receipt,
+    finalGate: { digest: committedGate.digest, requestDigest: originalDigest! },
+  });
+
+  const tampered = copy(selectionMarker);
+  tampered.result.steps.find(step => step.operation === "requests")!.result.requests[0]!.requestId = "changed";
+  const db = openSqliteSync(store.file);
+  try { db.prepare("UPDATE records SET body=? WHERE scope=? AND seq=?")
+    .run(canonicalJSON(tampered), scope, selection.seq); }
+  finally { db.close(); }
+  expect(() => resolveStoredGroupedInput(operation, envelope)).toThrow(
+    expect.objectContaining({ code: "store-corrupt", message: expect.stringContaining("Record body mismatch") }),
+  );
+});
+
 test.each(["timeout", "error"])("final acceptance %s retains actionable logs with no repair task", async status => {
   const host = fixture(undefined, { taskCount: 0 }); host.setLimit(2);
   host.setRespond((request, normal) => {
@@ -793,6 +935,76 @@ test.each(["timeout", "error"])("final acceptance %s retains actionable logs wit
   expect(host.records().some((record: any) => record.kind === "loop" && record.body.kind === "final")).toBe(false);
   expect(host.calls.some(call => call.agent === "pitako.worker" || call.key.includes(".review.") || call.key.endsWith(".compliance"))).toBe(false);
   expect(readBacklog(host.root, "spec").backlog!.tasks).toEqual([]);
+});
+
+test("early final-gate replay restores five ordinary reviewer originals without rerunning acceptance", async () => {
+  const replayKey = "invoke-human-1.l1.acceptance.gate.r1";
+  const prepare = ".review.director-prepare";
+  const independent = ".review.independent-";
+  async function run(cut: boolean) {
+    const host = fixture(undefined, { taskCount: 0, findings: true });
+    const bodies = new Map<string, string>();
+    let synthesisOriginals: { key: string; digest: string }[] = [], replayBytes = 0;
+    host.setRespond((request, normal) => {
+      const result = normal();
+      if (request.key.endsWith(prepare)) result.structuredOutput.reason += "p".repeat(3700);
+      if (request.key.includes(independent)) {
+        const sizes = [7900, 7800, 10900, 8400];
+        result.structuredOutput.coverage += "r".repeat(sizes[bodies.size - 1]!);
+      }
+      if (request.key.endsWith(prepare) || request.key.includes(independent)) {
+        bodies.set(request.key, canonicalDigest(result.structuredOutput));
+        // The native settlement can also carry structured output on SingleResult.
+        Object.assign(result.results![0]!, { structuredOutput: result.structuredOutput });
+      }
+      if (request.key.endsWith(".review.director-synthesis")) {
+        const manifest = request.task.split("ESSENTIAL ORIGINALS (data): ")[1]!.split("\n")[0]!;
+        synthesisOriginals = JSON.parse(manifest.replaceAll(host.root, "<root>"));
+      }
+      return result;
+    });
+    if (cut) {
+      host.setFailSave(value => Boolean(value.action?.key?.includes(independent) && value.action.runId));
+      expect((await host.execute()).reason).toContain("Essential persistence failed");
+      expect(host.current().action.key).toContain(independent);
+      expect(bodies.size).toBe(5);
+      const gates = host.gateExecutions();
+      const { store, scope } = executeStore(host.root, "human-1");
+      const head = store.readRecords(scope).head;
+      expect(store.readRecords(scope).records.at(-1)!.kind).toBe("final-gate");
+      host.setFailSave(undefined);
+      // Native management status need not redeliver a file-only output.
+      host.setStatus(ref => {
+        const result = host.native.get(ref);
+        return result ? { ...result, structuredOutput: undefined, results: [],
+          output: `Run: ${result.runId}\nState: complete\n` }
+          : { ok: true, output: "", results: [] };
+      });
+      host.setLaunchRespond(async (request, normal) => {
+        const result = await normal();
+        if (request.key === replayKey && result.ok) {
+          replayBytes = Buffer.byteLength(result.output!);
+          expect(result.output!).not.toContain("r".repeat(7800));
+          expect(store.readRecords(scope).head).toEqual(head);
+        }
+        return result;
+      });
+      const outcome = await host.execute();
+      expect(outcome.status, outcome.reason).toBe("complete");
+      expect(replayBytes).toBeGreaterThan(0);
+      expect(replayBytes).toBeLessThanOrEqual(61_440);
+      expect(host.gateExecutions()).toBe(gates);
+      expect(host.launches.filter(call => call.key === replayKey)).toHaveLength(1);
+    } else {
+      const outcome = await host.execute();
+      expect(outcome.status, outcome.reason).toBe("complete");
+    }
+    expect(host.launches.filter(call => call.key.endsWith(prepare) || call.key.includes(independent))).toHaveLength(5);
+    expect(synthesisOriginals.map(original => [original.key, original.digest]))
+      .toEqual([...bodies].slice(1));
+    return { originals: [...bodies], synthesisOriginals };
+  }
+  expect(await run(true)).toEqual(await run(false));
 });
 
 test.each(["review", "compliance"])("final-phase %s findings become durable tasks for the next director", async phase => {
@@ -1314,6 +1526,6 @@ test("attempt metadata preserves a resume opinion alongside gate diagnosis and p
   expect(firstResult.status).toBe("continue"); expect(firstResult.usefulContinuation).toBe(true);
   expect(firstResult.diagnosis).toContain("change1-check: fail");
   expect(firstResult.diagnosis).toContain("/native/gates/invoke-human-1.l1.t1.a1.gate/change1-check.log");
-  expect(firstResult.diagnosis).not.toContain("Fix this assertion");
+  expect(firstResult.diagnosis).toContain("Fix this assertion");
   expect(firstResult.revival).toEqual({ opinion: "resume", reason: "Context remains useful", decision: "fresh", code: "fresh-dispatch", peak: 1234 });
 });

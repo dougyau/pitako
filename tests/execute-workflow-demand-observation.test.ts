@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { executeControllerFixture, gaps, cutAt, copy, candidate, type ControllerHost } from "./fixtures/execute-workflow.ts";
 import { EXECUTE_CURSOR_MAX_BYTES, validateExecuteCursor } from "../extensions/execute-cursor.ts";
+import { DEMAND_OBSERVATION_MAX, EXECUTE_TRANSPORT_MAX, continuationBytes } from "../skills/execute/budget.ts";
+import { executeStore } from "../skills/execute/ledger.mjs";
 
 const { fixture } = executeControllerFixture();
 
@@ -106,6 +108,7 @@ test.each(["stopped", "permission", "technical"])("demand observation preserves 
 // Empty remaining lists must not erase the causal diagnosis of unfinished work.
 test.each(["gaps", "continue"])("unfinished worker %s with no remaining entries triggers one observation", async status => {
   const host = fixture(undefined, { readOnly: true });
+  host.setTaskGatePass(key => !key.startsWith("invoke-human-1.l1."));
   host.setRespond((request, normal) => {
     if (request.agent === "pitako.worker" && request.key.startsWith("invoke-human-1.l1.t1.")) return host.result(request, {
       ...host.worker(request), status, remaining: [],
@@ -145,34 +148,77 @@ test("an intermediate continuation completed in the same loop creates no demand 
   expect(host.history()).toHaveLength(2);
 });
 
-test.each(["observation-receipt", "director-receipt"])("%s cut recovers the existing producer without another observation", async cut => {
+test.each(["observation-receipt", "director-receipt", "observation-over-cap", "live-over-cap"])("%s replays or name-stops without another observation", async cut => {
   const host = fixture(undefined, { taskCount: 0 }), target = "invoke-human-1.l2.demand-observation";
+  const atObservation = cut !== "director-receipt";
+  const overCap = cut.endsWith("over-cap");
+  const observation = { memo: "Advisory only", evidenceLimits: ["Controlled summaries"],
+    observations: [{ source: "compliance", demand: "Repair the parser", reason: "Outstanding requirement." }] };
+  if (atObservation) {
+    observation.observations[0]!.reason += "x".repeat(DEMAND_OBSERVATION_MAX - continuationBytes(observation) + Number(overCap));
+    expect(continuationBytes(observation)).toBe(DEMAND_OBSERVATION_MAX + Number(overCap));
+  }
+  const director = "invoke-human-1.l2.director";
+  const replayKey = "invoke-human-1.l2.advance.r1";
+  const head = () => {
+    const { store, scope } = executeStore(host.root, "human-1");
+    return store.readRecords(scope).head;
+  };
+  let preObservationHead: ReturnType<typeof head> | undefined;
   host.setRespond((request, normal) => {
     if (request.key === "invoke-human-1.l1.compliance") return gaps(normal());
-    if (request.key === "invoke-human-1.l2.director") expect(request.task).toContain('"memo":"Advisory only"');
-    return normal();
+    if (request.key === director) expect(request.task).toContain(JSON.stringify(observation));
+    const result = normal();
+    if (request.key === target) {
+      preObservationHead = head();
+      result.structuredOutput = observation;
+    }
+    return result;
   });
-  const director = "invoke-human-1.l2.director";
-  cutAt(host, value => value.loop?.number === 2 && (cut === "observation-receipt"
-    ? value.action.key === target && !!value.action.runId
-    : value.action.key === director && !!value.action.runId));
+  if (cut !== "live-over-cap") {
+    cutAt(host, value => value.loop?.number === 2 && (atObservation
+      ? value.action.key === target && !!value.action.runId
+      : value.action.key === director && !!value.action.runId));
+  }
   const first = await host.executeNative();
+  if (cut === "live-over-cap") {
+    expect(first).toMatchObject({ status: "blocked", code: "execute-continuation-budget:advance" });
+    expect(preObservationHead).toBeDefined();
+    expect(head()).toEqual(preObservationHead!);
+    expect(host.launches.filter(call => call.key === target || call.key.startsWith(director)).map(call => call.key))
+      .toEqual([target]);
+    return;
+  }
   expect(first.status).toBe("partial");
   expect(first.reason).toContain("Essential persistence failed");
   const observed = host.native.get(target)!;
-  expect(observed.structuredOutput.memo).toBe("Advisory only");
+  expect(observed.structuredOutput).toEqual(observation);
   expect(host.current().action).toMatchObject({ kind: "launched", runId: null,
-    ...(cut === "observation-receipt" ? { role: "reviewer", key: target } : { role: "execution-director", key: director }) });
-  if (cut === "observation-receipt") expect(host.native.has(director)).toBe(false);
+    ...(atObservation ? { role: "reviewer", key: target } : { role: "execution-director", key: director }) });
+  if (atObservation) expect(host.native.has(director)).toBe(false);
   host.setFailSave();
+  const before = head(), launches = host.launches.length;
   const outcome = await host.executeNative();
+  if (overCap) {
+    expect(outcome).toMatchObject({ status: "blocked", code: "execute-continuation-budget:advance" });
+    expect(host.launches.slice(launches).map(call => call.key)).toEqual([replayKey]);
+    expect(head()).toEqual(before);
+    expect((await host.executeNative()).code).toBe(outcome.code);
+    expect(host.launches).toHaveLength(launches + 1);
+    return;
+  }
   expect(outcome.status, JSON.stringify(outcome)).toBe("complete");
   expect(host.calls.filter(call => call.key === target)).toHaveLength(1);
   expect(host.calls.filter(call => call.key === "invoke-human-1.l2.director")).toHaveLength(1);
-  expect(host.statusCalls).toContain(cut === "observation-receipt" ? observed.runId! : director);
+  expect(host.statusCalls).toContain(atObservation ? observed.runId! : director);
   expect(host.launches.filter(call => call.key.endsWith(".r1")).map(call => call.key)).toEqual([
-    cut === "observation-receipt" ? "invoke-human-1.l2.advance.r1" : "invoke-human-1.l2.selectionIO.r1",
+    atObservation ? replayKey : "invoke-human-1.l2.selectionIO.r1",
   ]);
+  if (atObservation) {
+    const stdout = host.native.get(replayKey)!.output!;
+    expect(Buffer.byteLength(stdout)).toBeLessThanOrEqual(EXECUTE_TRANSPORT_MAX);
+    expect(JSON.parse(stdout).analyses[0].result.structuredOutput).toEqual(observation);
+  }
 });
 
 const synthesis = (number: number) => `invoke-human-1.l${number}.review.director-synthesis`;
@@ -191,7 +237,7 @@ function materialReviewGaps(host: ControllerHost, acceptance?: any) {
 }
 
 test("closed demand sources persist once while observations keep every retained original", async () => {
-  const host = fixture(undefined, { taskCount: 0, findings: true }); host.setLimit(9);
+  const host = fixture(undefined, { taskCount: 0, findings: true, keepWalOpen: true }); host.setLimit(9);
   // Realistic review witnesses: each child reference carries a sizeable native acceptance record.
   materialReviewGaps(host, { status: "not-required", evidenceStatus: "not-required", explicit: false, criteria: [],
     inferredReason: ["x".repeat(2000)], runtimeChecks: [], verifyRuns: [] });

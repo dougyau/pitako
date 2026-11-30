@@ -3,21 +3,32 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { structuredPatch } from "diff";
-import { admitExecuteRoot, appendLedger, committedIntent, commitExecute, executeEpoch, executeScope, executeStore, withExecuteStore, isLedgerIntegrityError, verifyExecuteStoreForWrite, ledgerPath, loopSummaries, summarizeLoops, readRequest, sameOutputCopy, storedGateProjection, verifyLedger } from "./ledger.mjs";
+import { admitExecuteRoot, appendLedger, budgetProjection, closingAdvancePacket, closingFinishKey, compactBacklogStep,
+  committedIntent, commitExecute, continuationIntents, executeEpoch, executeScope,
+  executeProjection, executeStore, finalGateSelectionRow, finalGateSelectionResult, hasIntentReference, withExecuteStore, isLedgerIntegrityError, verifyExecuteStoreForWrite, ledgerPath,
+  loopSummaries, resolveIntentSelection, resolveRequestSnapshot, resolveSealerIntents, resolveSlotIntents,
+  resolveUnitIntents, summarizeLoops, taskReviewContextHistory, taskReviewRequestSnapshot, taskReviewWorkerHistory,
+  readRequest, referenceClosePredecessor, sameOutputCopy, shareCloseCheckpointAuthority, sharedCloseGate, proposedExecuteRow,
+  projectionWithRow, storedGateEvidence, storedGateProjection, validateWorkerLaunch, verifyLedger } from "./ledger.mjs";
 import { safePath } from "../../extensions/hash-ledger.mjs";
 import { nativeReference, settledBarrier } from "./halt-evidence.mjs";
 import { canonicalDigest, canonicalJSON, sha256 } from "../../extensions/canonical.mjs";
 import { accessReceiptKey, checkReceipt } from "../../extensions/access-receipts.mjs";
-import { observeRequests } from "./observe.mjs";
+import { observeRequests, readRequestPage } from "./observe.mjs";
 import { reviewAnalysisConforms, reviewSynthesisContract } from "../review/synthesis.mjs";
 import { pitakoAgentFamily } from "../agent-names.mjs";
-const { viewBudget } = await import("../../extensions/board/store.ts");
+const { BOARD_VIEW_AUTHORITY, viewBudget } = await import("../../extensions/board/store.ts");
 const { PitakoStore, StoreError } = await import("../../extensions/pitako-store.ts");
-const { EXECUTE_STATE_VERSION, readContinuation } = await import("../../extensions/execute-state.ts");
+const { admitTaskReviewProjection, carriedTaskReview, copyWorkerKnowledgePosts, EXECUTE_STATE_VERSION, readContinuation, summarizeRequestPage } =
+  await import("../../extensions/execute-state.ts");
+const { ADVANCE_DEMAND_REPLAY_RESERVE, ADVANCE_DRAIN_MAX, A_max, BOARD_PREVIEW_ITEMS_MAX, EXECUTE_PREVIEW_MAX, EXECUTE_PREVIEW_TARGET_EXTRA, EXECUTE_PREVIEW_TARGET_MIN,
+  CLOSING_REVIEW_INVENTORY_MAX, EXECUTE_TRANSPORT_MAX, GROUPED_BOARD_VIEW_MAX, LOOP_SUMMARIES_BYTES_MAX, REQUEST_PAGE_MAX, REQUEST_PREVIEW_ITEMS_MAX, TASK_DELTA_PATHS_MAX, W_MAX,
+  assertAttemptBudget, assertClosingComplianceBudget, assertContinuationFits, assertDemandObservationBudget, assertFinalAcceptanceBudget, continuationBytes, gateTaskProgressSource, isContinuationBudgetCode,
+  selectedTaskProjection, throwContinuationBudget, unpackSelectedTask } = await import("./budget.ts");
 const { captureBaseline, checkpointTaskDelta, readCheckpointTaskBytes, sealCheckpointRequest, observeTaskReviewSeal } = await import("../../extensions/execute-checkpoint.ts");
 const { checkoutEvidence } = await import("../../extensions/spec-plans.ts");
-const { prepare, apply, gate, taskGateWire, currentHumanPostIds, readBacklog, reviewOriginals, readReviewOriginal, readWorkerOriginal, readNativeOriginal } = await import("./loop.ts");
-const { boundRetainedAnalyses, readNativeSettlement } = await import("../../extensions/execute-retained.ts");
+const { prepare, apply, planBacklogApply, cancelledScope, gate, taskGateWire, currentHumanPostIds, readBacklog, nextAcceptanceHistory, validateSelectionGateBudget, reviewOriginals, readReviewOriginal, readWorkerOriginal, admitWorkerOriginal, readNativeOriginal } = await import("./loop.ts");
+const { boundRetainedAnalyses, isEarlyReviewProducer, readNativeSettlement } = await import("../../extensions/execute-retained.ts");
 const { boundExecuteTimeoutProjection, verifyExecuteTimeoutProjection } = await import("../../extensions/execute-progress.ts");
 function stepKey(value) {
   if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value) || value.includes(".."))
@@ -32,15 +43,23 @@ function markerLocation(file) {
   return { root: parts[0], invocation, opKey: `loop-io:${relative.join("/")}` };
 }
 
-function readMarker(file) {
+function readMarker(file, writer = true) {
   const { root, invocation, opKey } = markerLocation(file);
-  const { store, scope } = executeStore(root, invocation, true);
+  const { store, scope } = executeStore(root, invocation, writer);
+  if (!writer && !existsSync(store.file)) return null;
   const row = store.readRecords(scope).records.find(row => row.opKey === opKey);
   if (!row) return null;
   const marker = row.body;
   if (marker.seq !== 0 || canonicalDigest(marker.result) !== marker.resultDigest)
     throw new Error("loop-io marker integrity mismatch");
   return marker;
+}
+
+function stagedReceipt(reference, rows) {
+  const source = rows.find(row => row.opKey === markerLocation(reference.path).opKey)?.body;
+  if (!source || sha256(canonicalJSON(source)) !== reference.digest)
+    throw new StoreError("store-corrupt", "Missing or changed loop-io receipt in the commit prefix");
+  return source.result;
 }
 
 /** Runtime projections travel on stdout, never inside persisted receipt results. */
@@ -53,42 +72,114 @@ export function receiptData(value) {
   return data;
 }
 
-function publishResult(directory, value) {
+function publishResult(directory, value, validate) {
   const result = receiptData(value.result);
   const marker = { seq: 0, ...value, result, resultDigest: canonicalDigest(result) };
   const file = path.join(directory, "000000.json");
   const { root, invocation, opKey } = markerLocation(file);
   const kind = directory.includes(`${path.sep}receipts${path.sep}`) ? "receipt" :
     value.operation === "seal" ? "seal" : "marker";
-  const saved = commitExecute(root, invocation, opKey, value.requestDigest ?? canonicalDigest(value.result), kind, marker);
+  const saved = commitExecute(root, invocation, opKey, value.requestDigest ?? canonicalDigest(value.result), kind, marker,
+    validate ?? (kind === "receipt" ? (rows, P, identity) => {
+      const row = rows.at(-1);
+      const operation = result.operation ?? "drain";
+      const reference = { path: file, digest: sha256(canonicalJSON(marker)),
+        storeId: identity.storeId, head: { seq: row.seq, hash: row.digest }, P };
+      const output = checkTransport(operation, () => receiptTransport(reference, true, ref => stagedReceipt(ref, rows), rows));
+      const demandReserve = operation === "advance" ? advanceDemandReserve(P) : 0;
+      if (demandReserve) assertContinuationFits(operation, output, demandReserve);
+      if (operation === "drain") validateCancellationReplay(root, invocation, rows, P, identity);
+    } : undefined));
   // Keep the logical marker address stable for already-bound replay inputs.
   return { path: file, digest: sha256(canonicalJSON(saved.result)), storeId: saved.identity.storeId, head: saved.head, P: saved.P };
 }
 
-function readReceipt(reference) {
-  const marker = readMarker(reference.path);
+function readReceipt(reference, writer = true) {
+  const marker = readMarker(reference.path, writer);
   if (!marker) throw new Error("Missing loop-io receipt");
   if (sha256(canonicalJSON(marker)) !== reference.digest) throw new Error("loop-io receipt digest mismatch");
   return marker.result;
 }
 
+function committedCloseCapture(request, receipt, rows) {
+  if (!request.nextBaseline || request.gate.checkpoint.attempt < A_max) return false;
+  const key = `${request.key}.nextBaseline`;
+  const step = name => receipt.body.result.steps.find(step => step.operation === name);
+  const baseline = step("nextBaseline");
+  const marker = rows.find(row => row.seq < receipt.seq && row.opKey ===
+    `loop-io:loop-io/steps/${sha256(key)}/000000.json`);
+  const packet = readContinuation(receipt.body.continuation);
+  if (!baseline?.result?.captured && !marker?.body.result?.captured && !packet?.next) return false;
+
+  // A pre-cap close may have committed its successor. Only the exact existing
+  // step and intent can justify replaying capture:true.
+  const saved = baseline?.result;
+  const seal = step("seal")?.result;
+  const page = step("nextRequests")?.result;
+  const outcome = seal?.receipt?.outcome;
+  const intent = request.nextBaseline[outcome];
+  const row = rows[saved?.intent?.seq - 1];
+  if (canonicalDigest(receipt.body.result) !== receipt.body.resultDigest ||
+      seal?.kind !== "pause" || request.gate.workerStatus === "blocked" ||
+      !["sealed", "observed"].includes(outcome) ||
+      page?.next !== null || !Array.isArray(page.requests) || page.requests.some(entry => entry.taskId === intent?.taskId) ||
+      intent?.attempt !== request.gate.checkpoint.attempt + 1 || intent.taskId !== request.gate.checkpoint.taskId ||
+      baseline?.key !== key || saved?.captured !== true || saved.variant !== outcome || saved.sealOutcome !== outcome ||
+      marker?.kind !== "marker" || marker.body.key !== key || marker.body.operation !== "nextBaseline" ||
+      marker.requestDigest !== canonicalDigest({ intent, capture: true, reason: outcome,
+        details: { variant: outcome, sealOutcome: outcome } }) || marker.body.requestDigest !== marker.requestDigest ||
+      canonicalDigest(marker.body.request ?? null) !== marker.requestDigest ||
+      marker.body.resultDigest !== canonicalDigest(saved) || canonicalDigest(marker.body.result ?? null) !== marker.body.resultDigest ||
+      row?.kind !== "intent" || row.seq >= marker.seq || row.digest !== saved.intent.digest ||
+      row.opKey !== `intent:${intent.key}` || row.requestDigest !== row.bodyDigest ||
+      row.bodyDigest !== canonicalDigest({ ...intent, baseline: saved.candidate }) ||
+      (request.continuation && (!packet?.next || canonicalDigest(packet.attempt ?? null) !== canonicalDigest(saved.intent))))
+    throw new StoreError("execute-continuation-integrity", "Committed close next-baseline capture differs from its evidence.");
+  return true;
+}
+
+function shareAdvanceCancelledScope(steps, replayedApply) {
+  const prepared = steps.find(step => step.operation === "prepare")?.result;
+  const applied = steps.find(step => step.operation === "drain")?.result.projection?.steps
+    .find(step => step.operation === "apply")?.result;
+  for (const result of [applied, replayedApply]) {
+    if (!prepared || !Array.isArray(result?.cancelledScope)) continue;
+    const shared = sameOutputCopy(result.cancelledScope,
+      ["projection", "steps", "prepare", "result", "cancelledScope"], prepared.cancelledScope);
+    if (result === replayedApply || continuationBytes(shared) < continuationBytes(result.cancelledScope))
+      result.cancelledScope = shared;
+  }
+}
+
+function shareSelectionTask(steps, P) {
+  const applied = steps.find(step => step.operation === "apply")?.result;
+  if (applied?.selected)
+    applied.selected = sameOutputCopy(selectedTaskProjection(applied.selected), ["P", "prompt", "selectedTask"], P?.prompt.selectedTask);
+}
+
+function requestWindowObservation(page, taskId) {
+  return { count: page.requests.length, next: page.next, taskId,
+    requested: page.requests.some(request => request.taskId === taskId) };
+}
+
 // HUMAN #2391 (topic #197): the sandbox has no file API. Only validated,
 // bounded admission projections cross stdout; complete evidence remains on disk.
-export function receiptTransport(reference, outer = true, readProjection = readReceipt) {
-  if (reference.replayOperation === "baseline" || reference.replayedDrain || reference.P?.prompt.closing) return reference;
+export function receiptTransport(reference, outer = true, readProjection = readReceipt, stagedRows) {
+  if (reference.replayOperation === "baseline") return copyWorkerKnowledgePosts(reference, sameOutputCopy);
+  if (reference.replayedDrain || reference.P?.prompt.closing) return reference;
   const projection = readProjection(reference);
   const compact = JSON.parse(JSON.stringify(projection));
   for (const step of compact.steps) {
-    if (step.operation === "drain") step.result = receiptTransport(step.result, false, readProjection);
+    if (step.operation === "drain") step.result = receiptTransport(step.result, false, readProjection, stagedRows);
     else if (step.result?.path && step.result?.digest) delete step.result.P;
-    if (step.operation === "prepare" || step.operation === "apply" && compact.operation !== "selection") {
-      delete step.result.acceptance;
-      delete step.result.acceptanceHistory;
-    }
-    if (step.operation === "apply" && compact.operation !== "selection") delete step.result.view;
-    if (step.operation === "apply" && (compact.operation !== "selection" || step.result.selected !== null))
-      delete step.result.completedTasks;
+    compactBacklogStep(compact.operation, step.operation, step.result);
     if (step.operation === "gate") {
+      const shared = outer && sharedCloseGate(reference.P, step.result.receipt);
+      if (shared) {
+        compact.view = step.result.receipt.view;
+        step.result.receipt = shared;
+        continue;
+      }
       for (const gate of step.result.receipt.gates) gate.tail = "";
       // Transfer the fresh Board observation once, outside the retained gate.
       compact.view = step.result.receipt.view;
@@ -110,56 +201,76 @@ export function receiptTransport(reference, outer = true, readProjection = readR
           .filter(key => restored[key] !== undefined).map(key => [key, restored[key]]));
     }
   }
-  const { P, ...location } = reference;
-  const output = { ...location, ...(outer ? { P } : {}), projection: compact };
-  const wireBytes = () => Buffer.byteLength(JSON.stringify(output));
-  if (wireBytes() > 61440) {
-    const pages = compact.steps.filter(step => ["requests", "nextRequests"].includes(step.operation) &&
-      Array.isArray(step.result.requests)).map(step => step.result);
-    if (pages.length) {
-      const { root, invocation } = markerLocation(reference.path);
-      const { store, scope } = executeStore(root, invocation);
-      const retained = store.read(scope, reference.head);
-      const request = retained.records.find(row => row.seq === P.control.operation.input.seq &&
-        row.digest === P.control.operation.input.digest)?.body.request;
-      const cursor = request?.requests?.cursor ?? 0;
-      // Only the wire page shrinks. The immutable receipt and its replay identity
-      // retain every request; the existing observer resumes at the first omitted one.
-      while (wireBytes() > 61440) {
-        const page = pages.filter(page => page.requests.length > 1)
-          .sort((a, b) => Buffer.byteLength(JSON.stringify(b)) - Buffer.byteLength(JSON.stringify(a)))[0];
-        if (!page) break;
-        const original = canonicalJSON(page);
-        if (P.prompt.selectedTask) page.observed ??= { count: page.requests.length, next: page.next,
-          taskId: P.prompt.selectedTask.id,
-          requested: page.requests.some(request => request.taskId === P.prompt.selectedTask.id) };
-        page.requests.pop();
-        page.next = cursor + page.requests.length;
-        for (const field of ["continuation", "foldedContinuation"]) {
-          const packet = readContinuation(output.P?.prompt.execution?.[field]);
-          if (packet?.requests && canonicalJSON(packet.requests) === original) {
-            output.P = { ...output.P, prompt: { ...output.P.prompt, execution: {
-              ...output.P.prompt.execution, [field]: { ...packet, requests: page },
-            } } };
-          }
-        }
-      }
-    }
+  const { P: projectionState, selectionCancellation, cancellationRequests, ...location } = reference;
+  let P = projectionState;
+  if (compact.operation === "advance" && P?.prompt.transition?.drained) {
+    P = { ...P, prompt: { ...P.prompt, transition: { ...P.prompt.transition, drained: { ...P.prompt.transition.drained } } } };
   }
+  if (compact.operation === "advance") shareAdvanceCancelledScope(compact.steps, P?.prompt.transition?.drained);
+  if (outer && compact.operation === "selection") shareSelectionTask(compact.steps, P);
+  // Replay the original wire window; the drain is bound to the pages it caused.
+  if (cancellationRequests) compact.steps.find(step => step.operation === "requests").result = cancellationRequests;
+  const output = copyWorkerKnowledgePosts({ ...location, ...(outer ? { P } : {}), projection: compact }, sameOutputCopy);
+  if (selectionCancellation) {
+    const scope = selectionCancellation.cancelledScope;
+    const applied = compact.steps.find(step => step.operation === "apply").result;
+    const shared = sameOutputCopy(scope, ["projection", "steps", "apply", "result", "cancelledScope"], applied.cancelledScope);
+    output.selectionCancellation = { ...selectionCancellation,
+      cancelledScope: continuationBytes(shared) < continuationBytes(scope) ? shared : scope };
+  }
+  if (output.P) output.P = shareCloseCheckpointAuthority(output.P);
   const execution = output.P?.prompt.execution;
   const folded = readContinuation(execution?.foldedContinuation);
+  const closePage = compact.operation === "close" ? compact.steps.find(step => step.operation === "nextRequests")?.result : undefined;
+  // Authenticate the wire window separately: paging must not change the committed snapshot.
+  const requestWindow = folded && closePage && folded.requests?.digest === canonicalDigest(closePage)
+    ? sameOutputCopy(closePage, ["projection", "steps", "nextRequests", "result"], closePage) : null;
   if (folded && compact.operation === "close") {
-    // Bind the actual wire page, not the unpaged result committed in the store.
-    const page = compact.steps.find(step => step.operation === "nextRequests")?.result;
     const seal = compact.steps.find(step => step.operation === "seal")?.result.receipt;
-    const foldedContinuation = {
-      ...folded,
-      requests: sameOutputCopy(folded.requests, ["projection", "steps", "nextRequests", "result"], page),
-      seal: sameOutputCopy(folded.seal, ["projection", "steps", "seal", "result", "receipt"], seal),
-    };
+    const foldedContinuation = { ...folded, ...(requestWindow ? { requestWindow } : {}),
+      seal: sameOutputCopy(folded.seal, ["projection", "steps", "seal", "result", "receipt"], seal) };
     output.P = { ...output.P, prompt: { ...output.P.prompt, execution: { ...execution, foldedContinuation } } };
   }
-  if (wireBytes() > 61440) throw new Error("loop-io admission projection exceeds 61440 bytes");
+  const wireBytes = () => Buffer.byteLength(JSON.stringify(output));
+  const pages = cancellationRequests ? [] : compact.steps.filter(step => ["requests", "nextRequests"].includes(step.operation) &&
+    Array.isArray(step.result.requests)).map(step => step.result);
+  const pageBytes = page => Buffer.byteLength(JSON.stringify(page));
+  const oversizedPage = () => pages.find(page => pageBytes(page) > REQUEST_PAGE_MAX);
+  if (pages.length && (oversizedPage() || wireBytes() > EXECUTE_TRANSPORT_MAX)) {
+    let cursor;
+    if (pages.some(page => page.next === null)) {
+      const rows = stagedRows ?? (() => {
+        const { root, invocation } = markerLocation(reference.path);
+        const { store, scope } = executeStore(root, invocation);
+        return store.readRecords(scope, reference.head).records;
+      })();
+      const input = P.control.operation?.input;
+      cursor = rows.find(row => row.seq === input?.seq && row.digest === input.digest)
+        ?.body.request?.requests?.cursor ?? 0;
+    }
+    const packet = readContinuation(output.P?.prompt.execution?.continuation);
+    const legacyPage = Array.isArray(packet?.requests?.requests) &&
+      pages.find(page => canonicalDigest(page) === canonicalDigest(packet.requests));
+    if (legacyPage) {
+      output.P = { ...output.P, prompt: { ...output.P.prompt, execution: {
+        ...output.P.prompt.execution, continuation: { ...packet, requests: legacyPage },
+      } } };
+    }
+    // Only the wire page shrinks. The immutable receipt and its replay identity
+    // retain every request; the existing observer resumes at the first omitted one.
+    while (true) {
+      const page = oversizedPage() ?? (wireBytes() > EXECUTE_TRANSPORT_MAX
+        ? pages.filter(page => page.requests.length > 1).sort((a, b) => pageBytes(b) - pageBytes(a))[0] : null);
+      if (!page) break;
+      if (page.requests.length <= 1)
+        throwContinuationBudget(compact.operation, `Request page exceeds ${REQUEST_PAGE_MAX} UTF-8 bytes.`);
+      if (P.prompt.selectedTask) page.observed ??= requestWindowObservation(page, P.prompt.selectedTask.id);
+      page.requests.pop();
+      page.next = page.next === null ? cursor + page.requests.length : page.next - 1;
+    }
+    if (requestWindow) requestWindow.digest = canonicalDigest(closePage);
+  }
+  if (wireBytes() > EXECUTE_TRANSPORT_MAX) throw new Error(`loop-io admission projection exceeds ${EXECUTE_TRANSPORT_MAX} bytes`);
   return output;
 }
 
@@ -168,6 +279,233 @@ async function applyIntention(input) {
   const { backlog, replay, ...receipt } = apply({ ...input, currentHumanIds: await currentHumanPostIds(input) },
     digest => store.verifyGateLogForWrite(digest, scope));
   return { ...receipt, acceptance: backlog.acceptance, acceptanceHistory: backlog.acceptanceHistory };
+}
+
+function checkAcceptanceReplacementBudget(input) {
+  const acceptance = input.director?.acceptance ?? input.acceptance;
+  if (Array.isArray(acceptance)) assertFinalAcceptanceBudget("backlog", acceptance);
+}
+
+function backlogApplyPreview(root, invocation, operation) {
+  const backlogs = new Map(), applied = new Map();
+  const current = specId => backlogs.get(specId) ?? readBacklog(root, specId);
+  function planApply(request) {
+    const { expectedDigestFrom, expectedFrom, ...apply } = request;
+    const value = planBacklogApply({ ...apply, root, invocation,
+      ...(expectedDigestFrom ? { expectedDigest: applied.get(expectedDigestFrom) } : {}) },
+    current(apply.specId), operation);
+    backlogs.set(apply.specId, value);
+    applied.set(apply.key, value.digest);
+    return value;
+  }
+  return { current, planApply, applied };
+}
+
+// A drain can append ledger rows before it reaches the cancellation apply.
+function checkDrainCancelledScope(root, invocation, applies, operation = "advance") {
+  const { current, planApply, applied } = backlogApplyPreview(root, invocation, operation);
+  const planned = new Map();
+  for (const { intention, marker } of applies)
+    if (marker) applied.set(intention.key, marker.result.digest);
+  for (const { intention, marker } of applies) {
+    try {
+      // Already published predecessors may have been superseded by a later apply.
+      if (!marker || current(intention.input.specId).backlog?.lastApplied?.key === intention.key)
+        planned.set(intention.key, planApply(intention.input));
+    } catch (error) {
+      if (isContinuationBudgetCode(error?.code)) throw error;
+      return; // Ordinary apply errors still go through the ordered writer.
+    }
+  }
+  return planned;
+}
+
+function loopReceiptReference(root, invocation, row) {
+  return { path: path.join(ledgerPath(root, invocation), "loop-io", "receipts", sha256(row.body.key), "000000.json"),
+    digest: sha256(canonicalJSON(row.body)) };
+}
+
+function cancellationReplaySource(row, records) {
+  const operation = row?.body.operation, request = row?.body.request;
+  const suffix = operation === "advance" && request.transition ? /\.nextAdvance$/ :
+    operation === "selection" && request.baseline ? /\.selectionIO(?:\.d1)?$/ : null;
+  if (!suffix?.test(request.key)) return;
+  const loopKey = request.key.replace(suffix, "");
+  // A standalone drain does not publish an operation row. A new operation
+  // ends this grouped receipt's request-observation window.
+  const next = records.find(candidate => candidate.seq > row.seq && candidate.kind === "operation");
+  const rows = next ? records.slice(0, next.seq - 1) : records;
+  const receipt = rows.find(candidate => candidate.seq > row.seq && candidate.kind === "receipt" &&
+    candidate.body.key === request.key);
+  if (receipt) return { operation, request, receipt, loopKey, prefix: `${loopKey}.cancellationDrain`, rows };
+}
+
+function isCancellationDrain(source, key) {
+  return source && typeof key === "string" && key.startsWith(source.prefix) && /^[1-9]\d*$/.test(key.slice(source.prefix.length));
+}
+
+function oversizedRequestPage(page) {
+  return Array.isArray(page?.requests) && page.requests.length > 0 && continuationBytes(page) > REQUEST_PAGE_MAX;
+}
+
+function requestObservationRow(row) {
+  return row?.kind === "observation" && row.body.operation === "requests";
+}
+
+function replaySplitRequestPage(observed, cursor, page, taskId) {
+  if (!requestObservationRow(observed)) return;
+  const next = Number(observed.opKey.match(/^requests:([1-9]\d*):[a-f0-9]{64}$/)?.[1]);
+  const count = next - cursor;
+  if (!Number.isSafeInteger(next) || !(count > 0)) return;
+  if (count === page?.requests?.length && next === page.next) return page;
+  if (!(count < page?.requests?.length)) return;
+  return { ...page, requests: page.requests.slice(0, count), next,
+    ...(taskId ? { observed: page.observed ?? requestWindowObservation(page, taskId) } : {}) };
+}
+
+function cancellationReplayBinding(root, invocation, source, storeId, end, { committedKey, pendingKey } = {}) {
+  const { operation, request, receipt, rows } = source;
+  if (canonicalDigest(receipt.body.result) !== receipt.body.resultDigest)
+    throw new StoreError("store-corrupt", "Cancellation replay request receipt digest mismatch");
+  const original = receipt.body.result.steps.find(step => step.operation === "requests").result;
+  if (original?.version !== 1 || original.ok !== true || original.invocation !== invocation ||
+      !Array.isArray(original.requests)) return;
+  const start = request.requests?.cursor ?? 0;
+  const number = (request.transition?.requestObservation ?? request.requestObservation ?? 0) + 1;
+  const firstKey = `${source.prefix}${number}`;
+  const prefix = rows.slice(0, receipt.seq);
+  const followOn = rows.find(row => row.seq > receipt.seq && row.seq < end &&
+    requestObservationRow(row) && /^requests:[1-9]\d*:/.test(row.opKey));
+
+  // Pre-cap v11 could consume the entire committed page with no follow-on.
+  // Replay a committed drain, but do not admit a new drain past today's cap.
+  if ((committedKey === firstKey || pendingKey === firstKey) &&
+      original.next === null && oversizedRequestPage(original) && !followOn) {
+    if (committedKey === firstKey) return { key: firstKey, number, page: original };
+    throwContinuationBudget(operation, "Pending cancellation depends on an oversized pre-cap request page.");
+  }
+
+  function bind(page, splitRows, afterReceipt = []) {
+    const followOns = [];
+    let drainNumber = number, observed = 0;
+    for (let cursor = page.next; cursor !== null; drainNumber++) {
+      // Unchanged observations can be deduplicated to a row before this receipt.
+      const observation = splitRows ? splitRows.get(cursor) : rows.findLast(row => row.seq < end &&
+        requestObservationRow(row) && row.opKey.startsWith(`requests:${cursor}:`));
+      const next = observation?.body.result;
+      const overlap = original.requests.slice(cursor - start, cursor - start + (next?.requests?.length ?? 0));
+      if (!next || next.version !== 1 || next.ok !== true || next.invocation !== invocation ||
+          !Array.isArray(next.requests) ||
+          !(next.next === null ? cursor + next.requests.length >= start + original.requests.length :
+            next.next === cursor + next.requests.length && next.next > cursor) ||
+          canonicalDigest(next.requests.slice(0, overlap.length)) !== canonicalDigest(overlap) ||
+          observation.requestDigest !== canonicalDigest(next) ||
+          observation.opKey !== `requests:${cursor}:${observation.requestDigest}`) return;
+      if (splitRows && observation.seq > receipt.seq && observation !== afterReceipt[observed++]) return;
+      followOns.push(next);
+      cursor = next.next;
+    }
+    if (observed !== afterReceipt.length) return;
+    return { key: `${source.prefix}${drainNumber}`, number: drainNumber, page, followOns };
+  }
+
+  const targetKey = committedKey ?? pendingKey;
+  if (operation === "selection" && targetKey && targetKey !== firstKey) {
+    // Fresh rows must be consumed in order. Historical rows can fill gaps,
+    // but only a chain reaching the retained drain can explain its split.
+    const splitRows = new Map(), afterReceipt = [];
+    for (const row of rows) {
+      if (row.seq >= end) break;
+      if (!requestObservationRow(row)) continue;
+      const cursor = Number(row.opKey.match(/^requests:([1-9]\d*):[a-f0-9]{64}$/)?.[1]);
+      if (!Number.isSafeInteger(cursor)) continue;
+      splitRows.set(cursor, row);
+      if (row.seq > receipt.seq) afterReceipt.push(row);
+    }
+    let replay;
+    for (const observation of splitRows.values()) {
+      const page = replaySplitRequestPage(observation, start, original, request.baseline.taskId);
+      const binding = page && bind(page, splitRows, afterReceipt);
+      if (binding?.key !== targetKey) continue;
+      if (replay)
+        throwContinuationBudget(operation, "Cannot bind the selection cancellation to a unique request split.");
+      replay = binding;
+    }
+    return replay;
+  }
+
+  const reference = { ...loopReceiptReference(root, invocation, receipt), storeId,
+    head: { seq: receipt.seq, hash: receipt.digest }, P: budgetProjection(operation, () => executeProjection(prefix)) };
+  const wire = checkTransport(operation, () => receiptTransport(reference, true, ref => stagedReceipt(ref, prefix), prefix));
+  return bind(wire.projection.steps.find(step => step.operation === "requests").result);
+}
+
+function advanceReplayProjection(P, transition, drained, drainedReference, number) {
+  if (!transition) return P;
+  return { ...P,
+    ...(drained ? { control: { ...P.control, requestObservation: number } } : {}),
+    prompt: { ...P.prompt, transition: { ...transition, drained, drainedReference } } };
+}
+
+function cancellationReplay(root, invocation, source, drain, binding, P, storeId) {
+  const steps = drain.body.result.steps;
+  const step = steps.find(step => step.operation === "apply");
+  const error = source.operation === "advance" ? "Cancellation drain differs from its committed advance" :
+    "Selection cancellation differs from its committed application.";
+  if (binding?.key !== drain.body.key || !step || step.key !== `${source.loopKey}.cancel-${binding.number}`)
+    throw new Error(error);
+  const { digest, cancelledScope } = step.result;
+  const receipt = loopReceiptReference(root, invocation, drain);
+  const packet = { ...loopReceiptReference(root, invocation, source.receipt), storeId,
+    head: { seq: drain.seq, hash: drain.digest }, P, cancellationRequests: binding.page };
+  if (source.operation === "advance")
+    packet.P = advanceReplayProjection(P, source.request.transition, { digest, cancelledScope }, receipt, binding.number);
+  else {
+    if (steps.length !== 1 || !cancelledScope?.some(task => task.id === source.request.baseline.taskId && !task.completed && task.cancel))
+      throw new Error(error);
+    packet.selectionCancellation = { number: binding.number, cancelledScope, backlogDigest: digest, receipt };
+  }
+  return packet;
+}
+
+function validateCancellationReplay(root, invocation, rows, P, identity) {
+  const drained = rows.at(-1);
+  const source = cancellationReplaySource(rows.findLast(row => row.kind === "operation"), rows);
+  if (!isCancellationDrain(source, drained.body.key) || !drained.body.result.steps.some(step => step.operation === "apply")) return;
+  const binding = cancellationReplayBinding(root, invocation, source, identity.storeId, drained.seq,
+    { pendingKey: drained.body.key });
+  const reference = cancellationReplay(root, invocation, source, drained, binding, P, identity.storeId);
+  checkTransport(source.operation, () => receiptTransport(reference, true, ref => stagedReceipt(ref, rows), rows));
+}
+
+function checkCancellationReplay(root, invocation, prefix, source, key, steps, planned) {
+  if (!source || !planned) return;
+  const rows = [...prefix.records];
+  const append = (opKey, kind, body) => rows.push(proposedExecuteRow(rows, opKey, kind, body));
+  let count = rows.filter(row => row.kind === "ledger").reduce((sum, row) => sum + row.body.entries.length, 0);
+  const results = [];
+  for (const { intention, marker, markerPath, record } of steps) {
+    const { operation, key } = intention;
+    if (operation === "apply") {
+      const { backlog, ...value } = planned.get(key) ?? {};
+      const result = marker?.result ?? value;
+      if (!marker) append(markerLocation(markerPath).opKey, "marker", { operation, result,
+        context: { tasks: backlog.tasks, digest: result.digest, current: result.selected } });
+      results.push({ operation, key, result });
+    } else if (!marker) {
+      // Normally nextAdvance has already drained the ledger; size any still-pending archive too.
+      const ledgerKey = `ledger:${intention.input.expected?.count ?? count}`;
+      if (!rows.some(row => row.opKey === ledgerKey)) {
+        const hash = "0".repeat(64);
+        const entries = count === 0 ? [{ kind: "spec", loop: 0, body: intention.input.spec, seq: count++, prev: null }] : [];
+        entries.push({ ...record, seq: count++, prev: hash });
+        append(ledgerKey, "ledger", { entries });
+      }
+      append(markerLocation(markerPath).opKey, "marker", { operation });
+    }
+  }
+  append(`loop-io:loop-io/receipts/${sha256(key)}/000000.json`, "receipt", { key, result: { steps: results } });
+  validateCancellationReplay(root, invocation, rows, budgetProjection(source.operation, () => executeProjection(rows)), prefix.identity);
 }
 
 // Keys belong to intentions, not launches: a .rN retry must see the same markers.
@@ -614,20 +952,21 @@ export async function drain(input, { afterEffect = () => {}, afterStep = () => {
   }
   const { root, invocation, intentions, key } = input;
   if (root !== process.cwd()) throw new Error("loop-io root must be its actual cwd");
-  for (const reference of input.receipts ?? []) readReceipt(reference);
+  for (const reference of input.receipts ?? []) readReceipt(reference, false);
   stepKey(key);
   const directory = path.join(ledgerPath(root, invocation), "loop-io");
   if (!Array.isArray(intentions)) throw new Error("Expected pending loop-io intentions");
   // Validate the decision projection before any backlog effect; the session reuses this fold.
-  const { store, scope } = executeStore(root, invocation, true);
-  store.read(scope);
+  const { store, scope } = executeStore(root, invocation);
+  const prefix = existsSync(store.file) ? store.read(scope) : null;
   const receiptKey = key.replace(/\.r\d+$/, "");
   const receiptDirectory = path.join(directory, "receipts", sha256(receiptKey));
-  const previousReceipt = readMarker(path.join(receiptDirectory, "000000.json"));
+  const previousReceipt = readMarker(path.join(receiptDirectory, "000000.json"), false);
   if (previousReceipt && (previousReceipt.key !== receiptKey || previousReceipt.requestDigest !== canonicalDigest(intentions)))
     throw new Error("loop-io drain replay differs");
   const seen = new Set();
   const resolved = new Map();
+  let intentRows;
   const steps = intentions.map(intention => {
     stepKey(intention.key);
     if (seen.has(intention.key)) throw new Error("Duplicate loop-io intention key");
@@ -643,15 +982,18 @@ export async function drain(input, { afterEffect = () => {}, afterStep = () => {
       throw new Error("Drain apply requires an existing cancellation, settlement or gaps intention");
     const markerPath = path.join(directory, "steps", sha256(intention.key), "000000.json");
     const requestDigest = canonicalDigest(intention);
-    const marker = readMarker(markerPath);
+    const marker = readMarker(markerPath, false);
     if (marker && (marker.key !== intention.key || marker.requestDigest !== requestDigest))
       throw new Error("loop-io intention replay differs");
     if (marker) resolved.set(intention.key, marker.result);
-    return { intention, markerPath, requestDigest, marker };
+    const record = hasIntentReference(request.record?.body?.frame)
+      ? resolveUnitIntents(request.record, intentRows ??= store.readRecords(scope).records)
+      : request.record;
+    return { intention, record, markerPath, requestDigest, marker };
   });
-  recordFinalDrainInput(input);
-  function requestFor(intention) {
+  function requestFor(intention, record) {
     const { expectedFrom, expectedDigestFrom, ...request } = intention.input;
+    if (record) request.record = record;
     if (expectedFrom) {
       const anchor = resolved.get(expectedFrom);
       if (!anchor) throw new Error("Missing preceding ledger intention");
@@ -666,10 +1008,10 @@ export async function drain(input, { afterEffect = () => {}, afterStep = () => {
   }
 
   // Verify anchored records even on a marker hit; never trust a cached publication alone.
-  for (const { intention, marker } of steps) {
+  for (const { intention, record: archive, marker } of steps) {
     if (!marker || intention.operation !== "ledger") continue;
     const records = ledgerStep(() => verifyLedger(root, invocation, { count: marker.result.count, head: marker.result.head }));
-    const input = requestFor(intention), record = records.at(-1), requested = input.record;
+    const input = requestFor(intention, archive), record = records.at(-1), requested = input.record;
     ledgerStep(() => verifyLedger(root, invocation, input.expected));
     if (marker.result.count !== Math.max(1, input.expected.count) + 1 ||
         input.spec && canonicalJSON(records[0].body) !== canonicalJSON(input.spec) ||
@@ -677,9 +1019,16 @@ export async function drain(input, { afterEffect = () => {}, afterStep = () => {
         record.prev !== (input.expected.count === 0 ? sha256(canonicalJSON(records[0])) : input.expected.head))
       throw Object.assign(new Error("loop-io ledger marker differs"), { ledgerIntegrity: true });
   }
+  const applies = steps.filter(step => step.intention.operation === "apply");
+  const source = !previousReceipt && applies.length &&
+    cancellationReplaySource(prefix?.records.findLast(row => row.kind === "operation"), prefix?.records);
+  const linked = isCancellationDrain(source, receiptKey) ? source : null;
+  const planned = checkDrainCancelledScope(root, invocation, applies, linked?.operation);
+  checkCancellationReplay(root, invocation, prefix, linked, receiptKey, steps, planned);
+  executeStore(root, invocation, true);
+  recordFinalDrainInput(input);
   // A later apply may have published before its marker. Verify that same-key replay
   // rather than comparing the current backlog with an earlier, superseded apply.
-  const applies = steps.filter(step => step.intention.operation === "apply");
   if (applies.some(step => step.marker)) {
     const latest = applies.at(-1), request = latest.intention.input;
     const current = readBacklog(root, request.specId);
@@ -693,10 +1042,10 @@ export async function drain(input, { afterEffect = () => {}, afterStep = () => {
 
   const results = [];
   for (const step of steps) {
-    const { intention, markerPath, requestDigest } = step;
+    const { intention, record, markerPath, requestDigest } = step;
     let marker = step.marker;
     if (!marker) {
-      const input = requestFor(intention), request = { ...input, root, invocation };
+      const input = requestFor(intention, record), request = { ...input, root, invocation };
       const result = intention.operation === "ledger"
         ? ledgerStep(() => appendLedger(root, invocation, input))
         : await applyIntention(request);
@@ -802,48 +1151,143 @@ export function renderSlotDiff(records, current) {
   return { bytes: Buffer.from(lines.join("\n") + "\n"), lines: lines.length, omitted };
 }
 
-export function taskDelta({ root, invocation, intents }) {
+export function taskDeltaIntents({ root, invocation, key, intents }, records) {
+  if (Array.isArray(intents)) return intents;
+  if (!intents?.through || typeof key !== "string")
+    throw new StoreError("execute-continuation-integrity", "Missing task delta intent reference");
+  const { store, scope } = executeStore(root, invocation, false, executeEpoch(invocation, key));
+  const resolved = resolveSlotIntents(records ?? store.readRecords(scope, undefined, true).records, intents.through);
+  if (resolved.at(-1).key !== key)
+    throw new StoreError("execute-continuation-integrity", "Task delta intent reference differs from its attempt");
+  return resolved;
+}
+
+function settledTaskDelta(intents) {
+  try { return checkpointTaskDelta(intents); }
+  catch (error) {
+    // The sealer owns never-closed-effect recovery; do not review uncertain bytes.
+    if (error.message === "Task delta requires settled checkpoint effects.") return null;
+    throw error;
+  }
+}
+
+function taskDeltaPathLists(delta) {
+  return { touched: delta.touched, netChanged: delta.netChanged.slice(0, 200) };
+}
+
+function assertWorkerGateDeltaBudget(input, rows) {
+  if (input.writerSettled !== true || rows.some(row => row.kind === "marker" && row.opKey === `worker-gate:${input.key}`)) return;
+  const intent = rows.findLast(row => row.kind === "intent" && row.opKey === `intent:${input.checkpoint.key}`);
+  if (intent?.bodyDigest !== canonicalDigest(input.checkpoint))
+    throw new StoreError("execute-continuation-integrity", "Worker gate differs from its committed task delta intent");
+  const delta = settledTaskDelta(resolveSlotIntents(rows, { seq: intent.seq, digest: intent.digest }));
+  if (!delta) return; // Unsettled journals cannot produce a task review context.
+  const bytes = continuationBytes(taskDeltaPathLists(delta));
+  if (bytes > TASK_DELTA_PATHS_MAX)
+    throwContinuationBudget("task-delta", `Task delta path lists use ${bytes} UTF-8 bytes; limit is ${TASK_DELTA_PATHS_MAX}.`);
+}
+
+function validateTaskDeltaIntents(root, invocation, intents) {
   if (root !== process.cwd() || !Array.isArray(intents) ||
       intents.some(intent => intent.association.root !== root || intent.association.invocation !== invocation))
     throw new Error("Task delta loop-io association mismatch");
-  let delta;
-  try { delta = checkpointTaskDelta(intents); }
-  catch (error) {
-    // The sealer owns never-closed-effect recovery; do not review uncertain bytes.
-    if (error.message === "Task delta requires settled checkpoint effects.") return { unsettled: true };
-    throw error;
-  }
-  const { touched, netChanged } = delta;
+}
+
+export function taskDelta(input) {
+  const { root, invocation } = input;
+  const intents = taskDeltaIntents(input);
+  validateTaskDeltaIntents(root, invocation, intents);
+  const delta = settledTaskDelta(intents);
+  if (!delta) return { unsettled: true };
+  const { touched, netChanged } = taskDeltaPathLists(delta);
   const current = readCheckpointTaskBytes(root, delta.records);
-  let diff = null, reference = null;
-  const overflow = netChanged.slice(200);
-  if (touched.length) {
-    const rendered = renderSlotDiff(delta.records, current);
-    const body = { patch: rendered.bytes.toString("utf8"), overflow };
-    const requestDigest = canonicalDigest(body);
-    const saved = commitExecute(root, invocation, `task-delta:${requestDigest}`, requestDigest, "task-delta", body);
-    const ref = { store: { storeId: saved.identity.storeId, scope: executeScope(invocation), seq: saved.head.seq },
-      digest: saved.head.hash };
-    diff = { ...ref, sha256: sha256(rendered.bytes), bytes: rendered.bytes.length, lines: rendered.lines, omitted: rendered.omitted };
-    if (overflow.length) reference = ref;
-  }
-  return { touched, netChanged: netChanged.slice(0, 200), overflow: reference, diff };
+  if (!touched.length) return { touched, netChanged, overflow: null, diff: null };
+  const rendered = renderSlotDiff(delta.records, current);
+  const overflow = delta.netChanged.slice(200);
+  const body = { patch: rendered.bytes.toString("utf8"), overflow };
+  const requestDigest = canonicalDigest(body);
+  const scope = executeScope(invocation), patchDigest = sha256(rendered.bytes);
+  const receipt = (seq, digest, storeId) => {
+    const ref = { store: { storeId, scope, seq }, digest };
+    return { touched, netChanged, overflow: overflow.length ? ref : null,
+      diff: { ...ref, sha256: patchDigest, bytes: rendered.bytes.length, lines: rendered.lines, omitted: rendered.omitted } };
+  };
+  const saved = commitExecute(root, invocation, `task-delta:${requestDigest}`, requestDigest, "task-delta", body,
+    input.requestObservation === undefined ? undefined : (rows, P, { storeId }) => {
+      // Neither row changes P. Size the next context before publishing the diff evidence.
+      const { seq, digest } = rows.at(-1);
+      const key = intents.at(-1).key;
+      const context = proposedExecuteRow(rows, `task-review-context:${key}`, "task-review-context",
+        { key, delta: receipt(seq, digest, storeId), requestObservation: input.requestObservation });
+      assertTaskReviewContextTransport(rows, context, P, storeId);
+    });
+  return receipt(saved.head.seq, saved.head.hash, saved.identity.storeId);
+}
+
+function gateWithReviewContext(receipt, context, P) {
+  const { ref: deltaRef, context: { delta, requestObservation } } = taskReviewContextHistory(context);
+  // Plain first-attempt recovery cannot carry off-wire history in the resolved script.
+  const inline = P.prompt.execution?.checkpoint.attempt === 1;
+  return { ...receipt, head: { seq: context.seq, hash: context.digest }, P,
+    reviewContext: { deltaRef, requestObservation, ...(inline ? { delta } : {}) } };
+}
+
+function assertTaskReviewContextTransport(rows, context, P, storeId) {
+  const { key, delta } = context.body;
+  checkTransport("task-review-context", () => {
+    transportOutput("taskDelta", { ...delta, head: { seq: context.seq, hash: context.digest }, P, storeId });
+    for (const row of rows) {
+      const request = row.kind === "operation" && row.body.operation === "gate" && row.body.request;
+      if (request?.checkpoint?.key !== key ||
+          !rows.some(marker => marker.seq < context.seq && marker.opKey === `worker-gate:${request.key}`))
+        continue;
+      const gate = storedGateEvidence(rows, request);
+      transportOutput("gate", gateWithReviewContext({ ...gate, storeId }, context, P));
+    }
+  });
 }
 
 export function commitTaskReviewContext(input, delta) {
   if (!Number.isSafeInteger(input.requestObservation) || input.requestObservation < 0)
     throw new Error("Invalid task review request observation");
+  if (!Array.isArray(input.intents)) {
+    const { key, ...wire } = input;
+    input = { ...wire, intents: taskDeltaIntents(input) };
+  }
   const key = input.intents.at(-1).key;
   // Anchor pending observation keys and the review brief before either model launches.
   const saved = commitExecute(input.root, input.invocation, `task-review-context:${key}`,
     canonicalDigest(input), "task-review-context",
-    { key, delta, requestObservation: input.requestObservation });
+    { key, delta, requestObservation: input.requestObservation },
+    (rows, P, { storeId }) => assertTaskReviewContextTransport(rows, rows.at(-1), P, storeId));
   return { ...delta, head: saved.head, P: saved.P, storeId: saved.identity.storeId };
 }
 
-export async function runOperation(operation, input, grouped = false) {
+function reviewedTaskDelta(input) {
+  const { root, invocation, key, ...wire } = input;
+  const attempt = key ?? input.intents?.at?.(-1)?.key;
+  const { store, scope } = executeStore(root, invocation, false, executeEpoch(invocation, attempt));
+  const { records } = store.readRecords(scope, undefined, true);
+  const intents = taskDeltaIntents(input, records);
+  validateTaskDeltaIntents(root, invocation, intents);
+  const normalized = Array.isArray(input.intents) ? input : { root, invocation, ...wire, intents };
+  // Reuse a committed context without reading mutable checkout bytes or publishing a new patch.
+  const context = records.findLast(row => row.opKey === `task-review-context:${intents.at(-1)?.key}`);
+  if (context) {
+    if (context.kind !== "task-review-context" || context.requestDigest !== canonicalDigest(normalized))
+      throw new StoreError("execute-continuation-integrity", "Task review delta replay differs from its committed request");
+    const head = { seq: context.seq, hash: context.digest };
+    const { P, identity } = store.read(scope, head);
+    return { ...context.body.delta, head, P, storeId: identity.storeId };
+  }
+  const delta = taskDelta(normalized);
+  return delta.unsettled ? delta : commitTaskReviewContext(normalized, delta);
+}
+
+export async function runOperation(operation, input) {
   // withExecuteStore has already verified the cursor identity, fence and chain.
   if (operation === "verifySelection") return { ok: true };
+  if (operation === "taskDelta" && input.requestObservation !== undefined) return reviewedTaskDelta(input);
   if (operation === "reviewOriginals" && input.refs) return publishFinalReview(input);
   if (operation === "verifyTimeout") {
     const { root, invocation, cursor, storeId, expectedHead, key, capture } = input;
@@ -867,19 +1311,26 @@ export async function runOperation(operation, input, grouped = false) {
     return resolveStoredGroupedInput("gate", envelope).replay;
   }
   if (operation === "baseline") recordBaselineInput(input);
-  if (operation === "gate" && input.worker && !grouped) {
-    // A standalone worker gate also consumes the current projection when it commits.
+  if (operation === "gate" && input.worker) {
+    const original = admitWorkerOriginal(input);
     const { store, scope } = executeStore(input.root, input.invocation);
-    if (existsSync(store.file)) store.read(scope);
+    // Validate the active continuation before running commands, even when
+    // there is no dispatch baseline from which to compute a task delta.
+    const rows = existsSync(store.file) ? store.read(scope).records : [];
+    if (input.checkpoint.baseline) assertWorkerGateDeltaBudget(input, rows);
+    const receipt = await gate(input, undefined, original);
+    return commitStoredGate(input, receipt, original);
   }
   const operations = { prepare, apply, gate, reviewOriginals, baseline: captureBaseline, taskDelta };
   if (!Object.hasOwn(operations, operation)) throw new Error("Expected loop-io prepare, apply, gate, reviewOriginals, baseline, taskDelta or drain");
-  if (operation === "apply") input.currentHumanIds = await currentHumanPostIds(input);
-  const finalGate = operation === "gate" && input.task.id === "final-acceptance" && !input.worker && !grouped;
+  if (operation === "apply") {
+    readBacklog(input.root, input.specId);
+    checkAcceptanceReplacementBudget(input);
+    input.currentHumanIds = await currentHumanPostIds(input);
+  }
+  const finalGate = operation === "gate" && input.task.id === "final-acceptance";
   const value = finalGate ? await gate(input, { digest: canonicalDigest(input), producer: input.key }) :
     await operations[operation](input);
-  if (operation === "taskDelta" && input.requestObservation !== undefined && !value.unsettled)
-    return commitTaskReviewContext(input, value);
   if (operation === "reviewOriginals" && input.invocation !== undefined) {
     if (input.root !== process.cwd()) throw new Error("loop-io root must be its actual cwd");
     const originals = value.originals.map(original => ({
@@ -911,8 +1362,7 @@ export async function runOperation(operation, input, grouped = false) {
     receipt.acceptance = backlog.acceptance;
     receipt.acceptanceHistory = backlog.acceptanceHistory;
   }
-  if (finalGate) return commitFinalGate(input, receipt);
-  return operation === "gate" && input.worker && !grouped ? commitStoredGate(input, receipt) : receipt;
+  return finalGate ? commitFinalGate(input, receipt) : receipt;
 }
 
 export function commitFinalGate(input, receipt, producer = input.key) {
@@ -929,14 +1379,11 @@ export function commitFinalGate(input, receipt, producer = input.key) {
 function finalGateSelection(input, prefix, gateKey, before = Infinity) {
   const ref = input.refs.input;
   const row = prefix.records[ref.seq - 1];
-  const selection = row?.body.request;
-  const selected = selection && prefix.records.find(candidate => candidate.kind === "receipt" &&
-    candidate.body.key === selection.key && candidate.seq > row.seq && candidate.seq < before);
-  const applied = selected?.body.result?.steps.find(step => step.operation === "apply")?.result;
-  if (row?.digest !== ref.digest || !applied || applied.selected !== null || selection.baseline ||
+  if (row?.digest !== ref.digest ||
       gateKey.replace(/\.acceptance\.g[23]\.gate$/, ".acceptance.gate") !==
-        selection.apply.key.replace(/\.selection(?:\.d1)?$/, ".acceptance.gate"))
+        row.body.request?.apply.key.replace(/\.selection(?:\.d1)?$/, ".acceptance.gate"))
     throw new StoreError("store-corrupt", "Final acceptance gate/selection integrity mismatch");
+  const { applied, selected, selection } = finalGateSelectionResult(prefix.records, row, before);
   const { path, digest } = committedSelectionReceipt({ key: selection.key, root: input.root, invocation: input.invocation },
     prefix, row, selected).replay;
   const requests = selected.body.result.steps.find(step => step.operation === "requests")?.result;
@@ -992,7 +1439,7 @@ function replayAnalysisOriginals(input, saved, loop, role) {
     ? /\.g([23])\.demand-observation$/ : /\.g([23])\.review\./)?.[1] ?? 1);
   const prefix = reviewLaunchPrefix(rootKey, loop, generation);
   const isKey = key => role === "demand" ? key === `${base}${generation === 1 ? "" : `.g${generation}`}.demand-observation` :
-    key.startsWith(prefix) && /^(?:director-prepare|independent-[A-Za-z0-9_.-]+-r[12])$/.test(key.slice(prefix.length));
+    isEarlyReviewProducer(key, prefix);
   if (!association || association.root !== input.root || !Array.isArray(refs) ||
       refs.length > (role === "demand" ? 1 : 5) || new Set(refs.map(ref => ref?.key)).size !== refs.length)
     throw new Error("Invalid early analysis replay references.");
@@ -1020,13 +1467,14 @@ function replayAnalysisOriginals(input, saved, loop, role) {
     const digest = canonicalDigest(value);
     if (expected?.digest && expected.digest !== digest)
       throw new Error("Early analysis original digest changed.");
-    // Tasks and output previews are not evidence. Keep the witnesses consumed
-    // by nativeReference and the review reducer, plus the checked JSON value.
-    const { output, task, ...result } = settlement;
-    const results = result.results.map(({ task, output, acceptance, ...entry }) => ({
+    if (role === "demand") assertDemandObservationBudget(continuationBytes(value));
+    // The final review body is already available in the digest-bound admission
+    // capture. Demand can replay after store recovery without that capture.
+    const { output, task, structuredOutput, ...result } = settlement;
+    const results = result.results.map(({ task, output, finalOutput, messages, structuredOutput, acceptance, ...entry }) => ({
       ...entry, ...(acceptance?.recovery ? { acceptance: { recovery: acceptance.recovery } } : {}),
     }));
-    return { reference, digest, result: { ...result, results, structuredOutput: value } };
+    return { reference, digest, result: { ...result, results, ...(role === "demand" ? { structuredOutput: value } : {}) } };
   });
   return role === "demand" && generation > 1
     ? replayRenewedDemand(association, base, refs[0], generation, originals) : { analyses: originals() };
@@ -1074,13 +1522,13 @@ function replayFinalGate(input, store, scope, anchor) {
   const tip = store.readRecords(scope), rows = tip.records;
   const opKey = input.key.replace(/\.r\d+$/, "");
   const loop = Number(opKey.match(/\.l([1-9]\d*)\.acceptance\.gate$/)?.[1]);
-  const row = rows.findLast(row => row.kind === "operation" && row.body.operation === "selection" &&
-    row.body.request.apply.key.replace(/\.selection(?:\.d1)?$/, ".acceptance.gate") === opKey);
+  const row = finalGateSelectionRow(rows, opKey);
   if (!row || !loop || canonicalDigest(anchor.head) !== canonicalDigest({ seq: input.refs.input.seq, hash: input.refs.input.digest }))
     throw fail("missing selection or invalid anchor");
   const selectionInput = { seq: row.seq, digest: row.digest };
   const source = { ...input, refs: { input: selectionInput } };
   const existing = rows.find(row => row.opKey === `final-gate:${opKey}`);
+  if (!existing && input.refs.analyses) throw fail("early review lacks a committed gate");
   const { applied, selection, selectionHead, selectionReference, requests } = finalGateSelection(source, tip, opKey, existing?.seq);
   const { selected, digest, path: backlogPath, completedTasks, acceptance, acceptanceHistory, cancelledScope } = applied;
   const gates = acceptance.map(command => ({ ...command, timeoutMs: Math.max(command.timeoutMs ?? 1800000, input.refs.gateFloorMs) }));
@@ -1107,36 +1555,80 @@ function replayFinalGate(input, store, scope, anchor) {
       throw fail("unbound selection transport receipt");
     return marker.result;
   };
-  // The first wire page can be shorter than the selection's stored page.
-  let page = requests?.requests?.length ? receiptTransport({ ...selectionReference, head: selectionHead,
-    storeId: tip.identity.storeId, P: store.read(scope, selectionHead).P }, true, committedReceipt).projection.steps
-    .find(step => step.operation === "requests")?.result : requests;
-  let cursor = selection.requests?.cursor, offset = 0, requestObservation = selection.requestObservation ?? 0;
-  while (true) {
-    if (!Number.isSafeInteger(cursor) || cursor < 0 || !Number.isSafeInteger(requestObservation) ||
-        requestObservation < 0 || requestObservation >= Number.MAX_SAFE_INTEGER ||
-        page?.version !== 1 || page.ok !== true || page.invocation !== input.invocation ||
-        !Array.isArray(page.requests) || page.next !== null &&
-        (!Number.isSafeInteger(page.next) || page.next <= cursor || page.next !== cursor + page.requests.length))
-      throw fail("invalid request observation page");
-    requestObservation++;
-    if (page.next === null) break;
-    cursor = page.next;
-    const matches = row => row?.kind === "observation" && row.body.operation === "requests" &&
-      row.opKey.startsWith(`requests:${cursor}:`);
-    // Unchanged pages are deduplicated by the observer and can predate selection.
-    const observed = matches(intervening[offset]) ? intervening[offset++] :
-      rows.findLast(row => row.seq <= selectionHead.seq && matches(row));
-    page = observed?.body.result;
-    if (!page || observed.requestDigest !== canonicalDigest(page) ||
-        observed.opKey !== `requests:${cursor}:${observed.requestDigest}`)
-      throw fail("unbound request observation page");
+  const firstCursor = selection.requests?.cursor;
+  function replayRequest(firstPage) {
+    let cursor = firstCursor, offset = 0, requestObservation = selection.requestObservation ?? 0;
+    let page = firstPage;
+    while (true) {
+      if (!Number.isSafeInteger(cursor) || cursor < 0 || !Number.isSafeInteger(requestObservation) ||
+          requestObservation < 0 || requestObservation >= Number.MAX_SAFE_INTEGER ||
+          page?.version !== 1 || page.ok !== true || page.invocation !== input.invocation ||
+          !Array.isArray(page.requests) || page.next !== null &&
+          (!Number.isSafeInteger(page.next) || page.next <= cursor || page.next !== cursor + page.requests.length))
+        return { error: "invalid request observation page" };
+      requestObservation++;
+      if (page.next === null) break;
+      cursor = page.next;
+      const matches = row => requestObservationRow(row) && row.opKey.startsWith(`requests:${cursor}:`);
+      // Unchanged pages are deduplicated by the observer and can predate selection.
+      const observed = matches(intervening[offset]) ? intervening[offset++] :
+        rows.findLast(row => row.seq <= selectionHead.seq && matches(row));
+      page = observed?.body.result;
+      if (!page || observed.requestDigest !== canonicalDigest(page) ||
+          observed.opKey !== `requests:${cursor}:${observed.requestDigest}`)
+        return { error: "unbound request observation page", missingFirstObservation: !observed && cursor === firstPage.next };
+      if (cursor === firstPage.next && firstPage.requests.length < requests.requests.length) {
+        // The observer may see new requests, but it must start with the omitted suffix.
+        const omitted = requests.requests.slice(firstPage.requests.length);
+        if (!Array.isArray(page.requests) ||
+            canonicalDigest(page.requests.slice(0, omitted.length)) !== canonicalDigest(omitted))
+          return { error: "changed request observation page" };
+      }
+    }
+    const request = { root: input.root, specId: selection.apply.specId, invocation: input.invocation,
+      loop, attempt: 1, key: opKey, task: { id: "final-acceptance", gates, metric: null, progress: { nonImproving: 0, last5: [] } },
+      workerStatus: "complete", writerSettled: true, requestObservation,
+      ...(reuse ? { reuse } : {}) };
+    return { request, requestDigest: canonicalDigest(request), offset };
   }
-  const request = { root: input.root, specId: selection.apply.specId, invocation: input.invocation,
-    loop, attempt: 1, key: opKey, task: { id: "final-acceptance", gates, metric: null, progress: { nonImproving: 0, last5: [] } },
-    workerStatus: "complete", writerSettled: true, requestObservation,
-    ...(reuse ? { reuse } : {}) };
-  const requestDigest = canonicalDigest(request);
+  const diagnostic = intervening.at(-1);
+  const committedDigest = existing?.requestDigest ??
+    (diagnostic?.kind === "gate" ? diagnostic.body.finalRequest?.digest : undefined);
+  const explainsReplay = candidate => (!committedDigest || candidate.requestDigest === committedDigest) &&
+    candidate.offset === intervening.length - (diagnostic?.kind === "gate" ? 1 : 0);
+  committedReceipt(selectionReference);
+  let replay;
+  // Pre-cap v11 selections could send the full page instead of the current capped window.
+  const oversized = oversizedRequestPage(requests);
+  if (committedDigest && oversized) {
+    const unsplit = replayRequest(requests);
+    if (explainsReplay(unsplit)) replay = unsplit;
+  }
+  function replaySplit(observed) {
+    const page = replaySplitRequestPage(observed, firstCursor, requests);
+    if (!page) return;
+    const candidate = replayRequest(page);
+    if (explainsReplay(candidate)) return candidate;
+  }
+  // The old whole-wire limit could cut at any prefix. Recover its cursor
+  // from the committed observer, not by rendering the selection with today's cap.
+  replay ??= replaySplit(intervening[0]);
+  if (!replay && (committedDigest || requestObservationRow(intervening[0]))) {
+    for (let i = selectionHead.seq - 1; !replay && i >= 0; i--) replay = replaySplit(rows[i]);
+  }
+  // Otherwise reproduce the current wire page, which can be shorter than the stored page.
+  replay ??= replayRequest(requests?.requests?.length ? receiptTransport({ ...selectionReference, head: selectionHead,
+    storeId: tip.identity.storeId, P: store.read(scope, selectionHead).P }, true, committedReceipt).projection.steps
+    .find(step => step.operation === "requests")?.result : requests);
+  // Before the gate commits, a missing first split observation is consistent
+  // with the authenticated legacy page only if it explains the entire chain.
+  if (!committedDigest && oversized && replay.missingFirstObservation) {
+    const unsplit = replayRequest(requests);
+    if (unsplit.offset === intervening.length) replay = unsplit;
+  }
+  if (replay.error) throw fail(replay.error);
+  const { request, requestDigest, offset } = replay;
+  const { requestObservation } = request;
   const saved = intervening[offset];
   if (saved) {
     const diagnosticKey = `gate:${opKey}`;
@@ -1158,10 +1650,7 @@ function replayFinalGate(input, store, scope, anchor) {
       return replayFinalGate(input, store, scope, anchor);
     }
   }
-  if (!existing) {
-    if (input.refs.analyses) throw fail("early review lacks a committed gate");
-    return { finalAcceptanceReplay: { request, envelope: input } };
-  }
+  if (!existing) return { finalAcceptanceReplay: { request, envelope: input } };
   const prefix = store.read(scope, { seq: existing.seq, hash: existing.digest });
   const { receipt } = finalGateSource(source, prefix, opKey);
   const { producer, receiptDigest, execDigest } = existing.body;
@@ -1340,28 +1829,43 @@ export function publishFinalReview({ observedSynthesisAgent, ...input }, observe
       throw fail("committed archive differs from its sources");
     return response(store.read(scope, { seq: prior.seq, hash: prior.digest }), prior.body.archiveSeed);
   }
-  if (Buffer.byteLength(JSON.stringify(response(prefix, archiveSeed))) > 61440)
-    throw fail("archive projection exceeds 61440 bytes");
+  const inventoryBytes = continuationBytes(archiveSeed.body.review.unresolved);
+  if (inventoryBytes > CLOSING_REVIEW_INVENTORY_MAX)
+    throwContinuationBudget("advance", `Closing review inventory uses ${inventoryBytes} UTF-8 bytes; limit is ${CLOSING_REVIEW_INVENTORY_MAX}.`);
+  if (Buffer.byteLength(JSON.stringify(response(prefix, archiveSeed))) > EXECUTE_TRANSPORT_MAX)
+    throw fail(`archive projection exceeds ${EXECUTE_TRANSPORT_MAX} bytes`);
   const saved = commitExecute(root, invocation, opKey, requestDigest, "review-originals", { archiveSeed, originals });
   return response(saved, saved.result.archiveSeed);
 }
 
 export function recordBaselineInput(input) {
-  if (readContinuation(input.continuation) == null) return;
+  const continuation = readContinuation(input.continuation);
+  if (continuation == null) return;
   const { root, invocation } = input.intent.association;
+  if (hasIntentReference(continuation.taskFrame) || continuation.requests) {
+    const { store, scope } = executeStore(root, invocation);
+    const { records } = store.readRecords(scope);
+    const key = `operation:${input.intent.key}.baseline`;
+    const prior = records.find(row => row.opKey === key);
+    const sources = prior ? records.slice(0, prior.seq - 1) : records;
+    continuationIntents(continuation, sources, input.intent);
+    resolveRequestSnapshot(continuation.requests, sources, invocation);
+  }
   const request = { ...input, root, invocation, key: `${input.intent.key}.baseline` };
   commitExecute(root, invocation, `operation:${request.key}`, canonicalDigest({ operation: "baseline", ...request }),
     "operation", { operation: "baseline", request });
 }
 
-export function commitStoredGate(input, receipt) {
+export function commitStoredGate(input, receipt, original = admitWorkerOriginal(input)) {
   const { root, invocation, key } = input;
   const requestDigest = canonicalDigest({ operation: "gate", ...input });
   commitExecute(root, invocation, `operation:${key}`, requestDigest, "operation",
     { operation: "gate", request: input });
-  const original = readWorkerOriginal(input);
   const saved = commitExecute(root, invocation, `worker-gate:${key}`, requestDigest, "marker",
-    { result: receipt, workerOriginal: original });
+    { result: receipt, workerOriginal: original }, (rows, P, identity) => {
+      const wire = { ...storedGateEvidence(rows, input), P, storeId: identity.storeId };
+      checkTransport("gate", () => transportOutput("gate", wire));
+    });
   return { ...receipt, head: saved.head, P: saved.P, storeId: saved.identity.storeId };
 }
 
@@ -1421,7 +1925,7 @@ export function resolveStoredGroupedInput(operation, input) {
           intent.body.cursor !== source.cursor || intent.body.attempt !== source.attempt + 1 ||
           canonicalDigest(intent.body.association) !== canonicalDigest(source.association) ||
           restore.producer?.key !== source.key || (restore.producer.runId ?? null) !== (worker.runId ?? null) ||
-          canonicalDigest(continuation.taskFrame?.intents?.[source.key]) !== canonicalDigest(source))
+          canonicalDigest(continuationIntents(continuation, records.slice(0, operation.seq - 1), intent.body)?.[source.key]) !== canonicalDigest(source))
         throw new Error("Committed restoration baseline differs from its source attempt.");
       const saved = store.read(scope, { seq: intent.seq, hash: intent.digest });
       return { replay: { candidate: intent.body.baseline, intent: { seq: intent.seq, digest: intent.digest },
@@ -1446,29 +1950,31 @@ export function resolveStoredGroupedInput(operation, input) {
       const selection = prefix.records.find(candidate => candidate.kind === "receipt" && candidate.body.key === input.key);
       const base = committedSelectionReceipt(input, prefix, row, selection);
       if (!row.body.request.baseline) return base;
-      const taskId = row.body.request.baseline.taskId;
-      const loopKey = input.key.replace(/\.selectionIO(?:\.d1)?$/, "");
-      const drainNumber = key => key?.startsWith(`${loopKey}.cancellationDrain`) &&
-        /^[1-9]\d*$/.test(key.slice(`${loopKey}.cancellationDrain`.length))
-        ? Number(key.slice(`${loopKey}.cancellationDrain`.length)) : null;
       const pending = input.refs.cancellationDrain;
-      if (pending !== undefined && !drainNumber(pending)) throw new Error("Invalid selection cancellation reference.");
       const records = pending ? store.readRecords(scope).records : prefix.records;
-      const drain = records.findLast(candidate => candidate.seq > selection.seq &&
-        candidate.kind === "receipt" && (pending ? candidate.body.key === pending : drainNumber(candidate.body.key)));
-      if (!drain) return base;
-      const [step, ...extra] = drain.body.result.steps;
-      const number = drainNumber(drain.body.key);
-      const apply = step?.result;
-      const cancel = apply?.cancelledScope?.find(task => task.id === taskId && !task.completed)?.cancel;
-      if (!cancel || extra.length || step.operation !== "apply" || step.key !== `${loopKey}.cancel-${number}`)
-        throw new Error("Selection cancellation differs from its committed application.");
+      const source = cancellationReplaySource(row, records);
+      if (pending !== undefined && !isCancellationDrain(source, pending)) throw new Error("Invalid selection cancellation reference.");
+      const drain = source?.rows.findLast(candidate => candidate.seq > selection.seq &&
+        candidate.kind === "receipt" && isCancellationDrain(source, candidate.body.key) && (!pending || candidate.body.key === pending));
+      const binding = source && (pending !== undefined || drain)
+        ? cancellationReplayBinding(input.root, input.invocation, source, prefix.identity.storeId,
+          drain?.seq ?? Infinity, { committedKey: drain?.body.key, pendingKey: pending }) : null;
+      if (pending !== undefined && pending !== binding?.key)
+        throw new Error("Invalid selection cancellation reference.");
+      if (!drain) {
+        if (binding?.followOns?.length) {
+          // Recover the reducer's exact snapshot without dispatching the observers again.
+          const { number, page, followOns } = binding;
+          const requests = [page, ...followOns].flatMap(window => window.requests);
+          const cancellation = requests.find(request => request.taskId === row.body.request.baseline.taskId);
+          if (!cancellation) throw new Error("Invalid selection cancellation reference.");
+          base.replay.pendingSelectionCancellation = { number, cancellation,
+            snapshot: summarizeRequestPage({ ...followOns.at(-1), requests }, 0, canonicalDigest) };
+        }
+        return base;
+      }
       const saved = store.read(scope, { seq: drain.seq, hash: drain.digest });
-      return { replay: { ...base.replay, head: saved.head, P: saved.P, selectionCancellation: {
-        number, cancelledScope: apply.cancelledScope, backlogDigest: apply.digest,
-        receipt: { path: path.join(ledgerPath(input.root, input.invocation), "loop-io", "receipts",
-          sha256(drain.body.key), "000000.json"), digest: sha256(canonicalJSON(drain.body)) },
-      } } };
+      return { replay: cancellationReplay(input.root, input.invocation, source, drain, binding, saved.P, saved.identity.storeId) };
     }
     if (operation === "selection" && input.refs.uncertainWorker) {
       // A manifest is a reason not to redispatch, not a certificate of
@@ -1506,7 +2012,7 @@ export function resolveStoredGroupedInput(operation, input) {
       if (!admission) throw new Error("Final drain lacks its root admission.");
       const receipt = tip.records.find(candidate => candidate.seq > row.seq &&
         candidate.kind === "receipt" && candidate.body.key === key);
-      let drain = recorded ? row : tip.records.find(candidate => candidate.seq > row.seq &&
+      const drain = recorded ? row : tip.records.find(candidate => candidate.seq > row.seq &&
         candidate.opKey === `final-drain:${key}`);
       const request = drain?.body.request ?? nativeFinalDrain(admission, input);
       if (!request || request.finalDrain !== true && !pauseDrain(request) || request.key !== key ||
@@ -1531,13 +2037,9 @@ export function resolveStoredGroupedInput(operation, input) {
             entry.input.record.body.taskId === row.body.request.gate.task.id)))
         throw new Error("Pause drain differs from its committed close.");
       if (pause) readContinuation(row.body.request.continuation);
-      if (!drain) {
-        if (receipt) throw new Error("Final drain receipt has no intention marker.");
-        recordFinalDrainInput(request);
-        drain = store.read(scope).records.at(-1);
-        if (drain?.opKey !== `final-drain:${key}`) throw new Error("Final drain intention was not committed.");
-      }
+      // The drain writer records the recovered intention after preflighting its applies.
       if (!receipt) return request;
+      if (!drain) throw new Error("Final drain receipt has no intention marker.");
       if (receipt.body.requestDigest !== canonicalDigest(request.intentions))
         throw new Error("Final drain receipt differs from its stored intention.");
       if (pause) {
@@ -1600,21 +2102,21 @@ export function resolveStoredGroupedInput(operation, input) {
         throw new StoreError("store-corrupt", `Closing original integrity mismatch: ${error.message}`);
       }
       // Closing has no remaining effects; finish's empty drain is the normal final commit.
-      const epoch = synthesis ? executeEpoch(input.invocation, input.key) : 0;
-      const finishKey = `${synthesis ? `invoke-${input.invocation}${epoch ? `.e${epoch}` : ""}.l${closing.loop}`
-        : closing.key.replace(/\.compliance$/, "")}.finishDrain.drain`;
+      const finishKey = closingFinishKey(input.invocation, closing.loop,
+        synthesis ? undefined : closing.key, executeEpoch(input.invocation, input.key));
       const result = { invocation: input.invocation, steps: [] };
+      let replay;
       const finished = publishResult(path.join(ledgerPath(input.root, input.invocation), "loop-io", "receipts",
         sha256(finishKey)), { key: finishKey, requestDigest: canonicalDigest([]),
-        resultDigest: canonicalDigest(result), result });
-      const head = finished.head, saved = store.read(scope, head);
-      const entries = saved.records.filter(row => row.kind === "ledger").flatMap(row => row.body.entries);
-      const ledger = { count: entries.length, head: sha256(canonicalJSON(entries.at(-1))) };
-      return { replay: { head, storeId: saved.identity.storeId,
-        P: { ...saved.P, control: { ...saved.P.control, ledger },
-          prompt: { ...saved.P.prompt,
-          admission: saved.records.find(row => row.kind === "root-admission")?.body,
-          closing: { body, summaries: loopSummaries(input.root, input.invocation, ledger) } } } } };
+        resultDigest: canonicalDigest(result), result }, (rows, P, identity) => {
+        // Only a new finish receipt must satisfy the current inventory cap.
+        if (body.compliance) assertClosingComplianceBudget(body.compliance);
+        replay = closingAdvancePacket(rows, P, identity, body);
+        transportOutput("advance", replay);
+      });
+      if (replay) return { replay };
+      const saved = store.read(scope, finished.head);
+      return { replay: closingAdvancePacket(saved.records, saved.P, saved.identity, body) };
     }
     if (input.refs.reviewRecovery) {
       const request = row?.body.request;
@@ -1642,12 +2144,16 @@ export function resolveStoredGroupedInput(operation, input) {
       const execution = prefix.P.prompt.execution;
       const continuation = [readContinuation(execution?.continuation), readContinuation(execution?.foldedContinuation)]
         .find(packet => packet?.attempt.key === request.checkpoint.key);
-      const seal = originals.length === 2 ? observeTaskReviewSeal(request.checkpoint, true,
-        continuation?.attempt.restore?.sourceKeys.map(key => {
+      const frame = continuation?.taskFrame;
+      const sourceKeys = continuation?.attempt.restore?.sourceKeys;
+      const restoreSources = sourceKeys && (hasIntentReference(frame)
+        ? resolveIntentSelection(prefix.records, { ...frame.intents, keys: sourceKeys }, request.checkpoint)
+        : sourceKeys.map(key => {
           const source = prefix.records.findLast(row => row.kind === "intent" && row.body.key === key);
           if (!source) throw new StoreError("store-corrupt", "Task review recovery restoration source is absent");
           return source.body;
-        })) : null;
+        }));
+      const seal = originals.length === 2 ? observeTaskReviewSeal(request.checkpoint, true, restoreSources) : null;
       const records = store.readRecords(scope).records;
       const advance = records.find(candidate => candidate.kind === "operation" &&
         candidate.seq > row.seq && candidate.body.operation === "advance" &&
@@ -1682,32 +2188,51 @@ export function resolveStoredGroupedInput(operation, input) {
           storeId: saved.identity.storeId,
         }) } };
       }
-      const requestPages = store.readRecords(scope).records.filter(candidate => candidate.kind === "observation" &&
-        candidate.body.observation?.input.seq === ref.seq && candidate.body.observation.input.digest === ref.digest);
-      const requests = requestPages.at(-1);
-      const requestPage = requests ? { ...requests.body.result,
-        requests: requestPages.flatMap(page => page.body.result.requests) } : null;
-      const context = prefix.records.findLast(candidate => candidate.kind === "task-review-context" &&
-        candidate.body.key === request.checkpoint.key)?.body;
-      if (!context) throw new StoreError("store-corrupt", "Missing task review context");
+      const contextRow = prefix.records.findLast(candidate => candidate.kind === "task-review-context" &&
+        candidate.body.key === request.checkpoint.key);
+      const { ref: deltaRef, context } = taskReviewContextHistory(contextRow);
       const previousReceipt = prefix.records.findLast(candidate => candidate.kind === "receipt" &&
         ["selection", "close", "drain"].includes(candidate.body.result?.operation));
       const receiptReference = readContinuation(execution?.continuation)?.receiptReference ??
         (previousReceipt ? { path: path.join(ledgerPath(input.root, input.invocation), "loop-io", "receipts",
           sha256(previousReceipt.body.key), "000000.json"), digest: sha256(canonicalJSON(previousReceipt.body)) } : null);
-      const saved = commitExecute(input.root, input.invocation, `task-review-recovery:${input.key}`,
+      const recoveryKey = `task-review-recovery:${input.key}`;
+      const prior = records.find(candidate => candidate.opKey === recoveryKey);
+      const originalRefs = entries => entries.map(({ reference, agent }) => ({ reference, agent }));
+      if (prior && canonicalDigest(originalRefs(prior.body.originals)) !== canonicalDigest(originalRefs(originals)))
+        throw new StoreError("store-corrupt", "Task review recovery original reference integrity mismatch");
+      const { snapshot, cancellation, observation } = taskReviewRequestSnapshot(
+        prior ? records.slice(0, prior.seq - 1) : records, ref, input.invocation);
+      if (prior && Object.hasOwn(prior.body, "cancellation") &&
+          canonicalDigest({ snapshot, cancellation, observation }) !==
+            canonicalDigest({ snapshot: prior.body.requests, cancellation: prior.body.cancellation, observation: prior.body.observation }))
+        throw new StoreError("execute-continuation-integrity", "Task review recovery request reference integrity mismatch");
+      let recoveryOriginals = prior?.body.originals;
+      if (!recoveryOriginals) {
+        // A later cancellation or settlement apply clears the selected task.
+        const selected = originals.length && unpackSelectedTask(executeProjection(prefix.records.slice(0, gate.seq)).prompt.selectedTask);
+        if (originals.length && selected?.id !== request.checkpoint.taskId)
+          throw new StoreError("execute-continuation-integrity", "Task review recovery lacks its gate-time selected task.");
+        const carried = selected ? carriedTaskReview(selected) : false;
+        recoveryOriginals = originals.map(({ body, reference, agent }) => admitTaskReviewProjection(body, reference, agent, carried));
+      }
+      const workerValueRef = taskReviewWorkerHistory(ref, prefix.records).ref;
+      const gateReceipt = gate.body.result.receipt ?? gate.body.result;
+      const saved = commitExecute(input.root, input.invocation, recoveryKey,
         canonicalDigest({ gate: ref, reviews }), "task-review-recovery",
-        { gate: ref, originals, seal,
+        { gate: ref, originals: recoveryOriginals, seal, workerValueRef,
           baseline: records.find(candidate => candidate.kind === "intent" && candidate.seq > gate.seq &&
             candidate.body.key === request.checkpoint.key.replace(/\.a\d+$/, `.a${request.checkpoint.attempt + 1}`))
             ?.seq ?? null,
           drains: records.filter(candidate => candidate.kind === "receipt" && candidate.seq > gate.seq &&
             new RegExp(`^${request.checkpoint.key.split(".t")[0].replaceAll(".", "\\.")}\\.cancellationDrain\\d+$`).test(candidate.body.key))
             .map(candidate => candidate.seq),
-          delta: context.delta, requestObservation: context.requestObservation,
-          requests: requestPage, observation: requests?.body.observation ?? null, receiptReference });
-      return { replay: { ...(gate.body.result.receipt ?? gate.body.result),
-        head: saved.head, P: saved.P, storeId: saved.identity.storeId } };
+          // Once both reviews settle, no prompt reads the delta again.
+          ...(recoveryOriginals.length < 2 ? { deltaRef } : { delta: null }), requestObservation: context.requestObservation,
+          requests: snapshot, cancellation, observation, receiptReference },
+        (rows, P, identity) => checkTransport("task-review-recovery", () => transportOutput("gate",
+          { ...gateReceipt, head: { seq: rows.at(-1).seq, hash: rows.at(-1).digest }, P, storeId: identity.storeId })));
+      return { replay: { ...gateReceipt, head: saved.head, P: saved.P, storeId: saved.identity.storeId } };
     }
     function committedReplay(source) {
       if (operation !== "drain" && input.refs.committed !== true)
@@ -1716,6 +2241,7 @@ export function resolveStoredGroupedInput(operation, input) {
       const receipt = before.records.find(candidate => candidate.kind === "receipt" && candidate.body.key === source.body.request.key);
       if (!receipt || receipt.body.requestDigest !== source.requestDigest)
         throw new StoreError("store-corrupt", "Missing committed close receipt");
+      committedCloseCapture(source.body.request, receipt, before.records);
       const head = { seq: receipt.seq, hash: receipt.digest }, saved = store.read(scope, head);
       return { replay: { path: path.join(ledgerPath(input.root, input.invocation), "loop-io", "receipts",
         sha256(source.body.request.key), "000000.json"), digest: sha256(canonicalJSON(receipt.body)),
@@ -1736,7 +2262,7 @@ export function resolveStoredGroupedInput(operation, input) {
           (predecessorOperation === "baseline" ? request.intent?.key !== checkpoint.key :
             !Object.values(request.nextBaseline ?? {}).some(value => value.key === checkpoint.key)))
         throw new StoreError("store-corrupt", "Pending close predecessor integrity mismatch");
-      const recoveredWorker = readWorkerOriginal({ root: input.root, checkpoint, worker: input.refs.worker });
+      const recoveredWorker = admitWorkerOriginal({ root: input.root, checkpoint, worker: input.refs.worker });
       if (predecessorOperation === "baseline") return { replay: { candidate: checkpoint.baseline,
         intent: input.refs.intent, head: prefix.head, P: prefix.P, storeId: prefix.identity.storeId,
         replayOperation: "baseline", recoveredWorker } };
@@ -1747,7 +2273,7 @@ export function resolveStoredGroupedInput(operation, input) {
       const saved = store.read(scope, head);
       return { replay: { path: path.join(ledgerPath(input.root, input.invocation), "loop-io", "receipts",
         sha256(request.key), "000000.json"), digest: sha256(canonicalJSON(receipt.body)),
-        storeId: saved.identity.storeId, head, P: saved.P, recoveredWorker } };
+        storeId: saved.identity.storeId, head, P: referenceClosePredecessor(saved.P, checkpoint.key), recoveredWorker } };
     }
     if (operation === "close" && input.refs.worker && row?.kind === "operation" &&
         ["selection", "close", "baseline", "gate"].includes(row.body.operation)) {
@@ -1801,18 +2327,15 @@ export function resolveStoredGroupedInput(operation, input) {
       const context = withReviewContext && snapshot.records.find(candidate => candidate.seq > gate.seq &&
         candidate.kind === "task-review-context" && candidate.body.key === request.checkpoint.key);
       const receipt = storedGateProjection(store, scope, snapshot, request);
-      if (context) {
-        const saved = store.read(scope, { seq: context.seq, hash: context.digest });
-        Object.assign(receipt, { head: saved.head, P: saved.P,
-          reviewContext: { delta: context.body.delta, requestObservation: context.body.requestObservation } });
-      }
-      return { replay: receipt };
+      return { replay: context
+        ? gateWithReviewContext(receipt, context, store.read(scope, { seq: context.seq, hash: context.digest }).P)
+        : receipt };
     };
     if (["close", "gate"].includes(operation) && input.refs.worker) {
       const { intent: intentRef, worker, gateFloorMs, request } = input.refs;
       const intentRow = prefix.records.find(row => row.seq === intentRef?.seq && row.digest === intentRef.digest);
       const checkpoint = intentRow?.kind === "intent" ? intentRow.body : null;
-      const selected = prefix.P.prompt.selectedTask;
+      const selected = unpackSelectedTask(prefix.P.prompt.selectedTask);
       const selectionRow = prefix.records.findLast(candidate => candidate.seq <= intentRow?.seq &&
         candidate.kind === "operation" && candidate.body.operation === "selection" &&
         candidate.body.request.baseline?.taskId === checkpoint?.taskId &&
@@ -1882,10 +2405,11 @@ export function resolveStoredGroupedInput(operation, input) {
           const continuation = readContinuation(predecessor.continuation);
           if (continuation?.attempt.key !== checkpoint.key || !continuation.view || !continuation.requests)
             throw new Error("loop-io baseline recovery lacks its task continuation");
+          const requests = resolveRequestSnapshot(continuation.requests, prefix.records.slice(0, row.seq - 1), input.invocation);
           return { root: input.root, invocation: input.invocation, key: input.key,
             recovery: { checkpoint, worker, predecessor: { steps: [
               { operation: "apply", result: { view: continuation.view } },
-              { operation: "requests", result: continuation.requests },
+              { operation: "requests", result: requests },
             ] } } };
         }
         const predecessorReceipt = prefix.records.find(candidate => candidate.kind === "receipt" &&
@@ -2006,17 +2530,21 @@ export function resolveStoredGroupedInput(operation, input) {
       return input.refs.committed ? replayGate(store.read(scope), request, true) : replayGate(prefix, request);
     }
     if (operation === "advance" && (request.transition || /\.g[23]\.demand-observation$/.test(input.refs.analyses?.[0]?.key))) {
-      const cancellationKey = request.transition &&
-        `${request.key.replace(/\.nextAdvance$/, ".cancellationDrain")}${request.transition.requestObservation + 1}`;
-      if (input.refs.cancellationDrain !== undefined && input.refs.cancellationDrain !== cancellationKey)
-        throw new Error("Cancellation drain differs from its committed advance");
       const committed = store.read(scope);
       const receipt = committed.records.find(candidate => candidate.kind === "receipt" &&
         candidate.body.key === request.key);
+      const pending = input.refs.cancellationDrain;
+      const source = cancellationReplaySource(row, committed.records);
+      const drained = source?.rows.find(candidate => candidate.seq > receipt.seq &&
+        candidate.kind === "receipt" && isCancellationDrain(source, candidate.body.key) && (!pending || candidate.body.key === pending) &&
+        candidate.body.result.steps.some(step => step.operation === "apply"));
+      const binding = source && (pending !== undefined || drained)
+        ? cancellationReplayBinding(input.root, input.invocation, source, committed.identity.storeId,
+          drained?.seq ?? Infinity, { committedKey: drained?.body.key, pendingKey: pending })
+        : null;
+      if (pending !== undefined && pending !== binding?.key)
+        throw new Error("Cancellation drain differs from its committed advance");
       if (receipt) {
-        const drained = cancellationKey && committed.records.find(candidate => candidate.seq > receipt.seq &&
-          candidate.kind === "receipt" && candidate.body.key === cancellationKey &&
-          candidate.body.result.steps.some(step => step.operation === "apply"));
         const head = { seq: (drained ?? receipt).seq, hash: (drained ?? receipt).digest };
         const saved = store.read(scope, head);
         const retryDirector = input.refs.retryDirector &&
@@ -2030,14 +2558,11 @@ export function resolveStoredGroupedInput(operation, input) {
         return { replay: {
           ...demand,
           ...(retryDirector ? { retryDirector } : {}),
-          path: path.join(ledgerPath(input.root, input.invocation), "loop-io", "receipts", sha256(request.key), "000000.json"),
-          digest: sha256(canonicalJSON(receipt.body)), head: retryDirector || renewal ? cursorPrefix.head : head, storeId: saved.identity.storeId,
-          P: request.transition ? { ...P, prompt: { ...P.prompt, transition: { ...request.transition,
-            drained: drained?.body.result.steps.find(step => step.operation === "apply").result ?? null,
-            drainedReference: drained ? {
-              path: path.join(ledgerPath(input.root, input.invocation), "loop-io", "receipts", sha256(drained.body.key), "000000.json"),
-              digest: sha256(canonicalJSON(drained.body)),
-            } : null } } } : P,
+          ...(drained ? cancellationReplay(input.root, input.invocation, source, drained, binding, P, saved.identity.storeId) : {
+            ...loopReceiptReference(input.root, input.invocation, receipt),
+            head: retryDirector || renewal ? cursorPrefix.head : head, storeId: saved.identity.storeId,
+            P: advanceReplayProjection(P, request.transition, null, null),
+          }),
         } };
       }
     }
@@ -2068,7 +2593,7 @@ export function recoverStoredWorker(input) {
     throw new Error("loop-io worker recovery replay differs");
   // A lost cursor save must replay the committed original, not depend on native
   // artifacts still being available after the recovery read settled.
-  const original = committed?.body.workerOriginal ?? readWorkerOriginal({ root, ...recovery });
+  const original = committed?.body.workerOriginal ?? admitWorkerOriginal({ root, ...recovery });
   commitExecute(root, invocation, `worker-original:${key}`, requestDigest, "marker",
     { result: {}, workerOriginal: original, workerCheckpoint: recovery.checkpoint });
   const predecessor = recovery.predecessor;
@@ -2084,12 +2609,14 @@ export function recoverStoredWorker(input) {
 }
 
 // The receipt COMMIT owns the continuation; evidence stays in already committed rows.
-export function closeContinuation(input, steps) {
+export function closeContinuation(input, steps, stagedRows) {
   const continuation = readContinuation(input.continuation);
   const baseline = steps.find(step => step.operation === "nextBaseline")?.result;
   if (continuation == null) return null;
-  const { store, scope } = executeStore(input.root, input.invocation);
-  const rows = store.readRecords(scope).records;
+  const rows = stagedRows ?? (() => {
+    const { store, scope } = executeStore(input.root, input.invocation);
+    return store.readRecords(scope).records;
+  })();
   const operation = rows.find(row => row.kind === "operation" && row.body.request.key === input.key);
   const reference = name => {
     const step = steps.find(step => step.operation === name);
@@ -2102,14 +2629,218 @@ export function closeContinuation(input, steps) {
   if (!intent) throw new StoreError("store-corrupt", "Missing close continuation intent");
   const ledgerRefs = (input.intentions ?? []).filter(intention =>
     intention.operation === "ledger" && intention.input.record.kind === "unit").map(intention => {
+    const { body } = resolveUnitIntents(intention.input.record, rows.slice(0, operation.seq - 1));
     const row = rows.find(row => row.kind === "ledger" && row.body.entries.some(entry =>
-      entry.kind === "unit" && canonicalDigest(entry.body) === canonicalDigest(intention.input.record.body)));
+      entry.kind === "unit" && canonicalDigest(entry.body) === canonicalDigest(body)));
     if (!row) throw new StoreError("store-corrupt", "Missing close continuation ledger admission");
     return { seq: row.seq, digest: row.digest };
   });
   return { version: EXECUTE_STATE_VERSION, attempt: intent, next: baseline?.captured === true,
     input: { seq: operation.seq, digest: operation.digest },
     gate: reference("gate"), seal: reference("seal"), ledgerRefs };
+}
+
+export function groupedBaselineBudget(operation, input, name, intent, details, steps, stagedRows) {
+  const rows = stagedRows ?? (() => {
+    const { store, scope } = executeStore(input.root, input.invocation);
+    const { records } = store.readRecords(scope);
+    // An exact existing intent was already admitted; the eventual receipt is
+    // still subject to its own append-time check.
+    if (records.some(row => row.opKey === `intent:${intent.key}`)) return null;
+    return [...records, proposedExecuteRow(records, `intent:${intent.key}`, "intent", intent)];
+  })();
+  if (!rows) return;
+  assertAttemptBudget(intent.attempt);
+  const row = rows.at(-1);
+  const key = input.key;
+  const result = { invocation: input.invocation, operation, steps: [...steps, {
+    key: `${key}.${name}`, operation: name,
+    result: { captured: true, candidate: intent.baseline, intent: { seq: row.seq, digest: row.digest }, ...details },
+  }] };
+  const gate = operation === "close" ? steps.find(step => step.operation === "gate").result : undefined;
+  if (gate) result.contextPeak = gate.contextPeak;
+  const continuation = operation === "close" ? closeContinuation(input, result.steps, rows) : undefined;
+  const launch = projectionWithRow(rows, `loop-io:loop-io/receipts/${sha256(key)}/000000.json`, "receipt",
+    { key, result, continuation }, 2);
+  const view = gate ? gate.receipt.view :
+    steps.find(step => step.operation === "apply")?.result.view;
+  validateWorkerLaunch(intent, launch, view);
+  if (gate) {
+    // The pending-close cut carries this predecessor's actual steps, not the
+    // successor gate's envelope. Size the same compact wire before capture.
+    const digest = "0".repeat(64);
+    const replay = { path: path.join(ledgerPath(input.root, input.invocation), "loop-io", "receipts", sha256(key), "000000.json"),
+      digest, storeId: "0".repeat(36), head: { seq: row.seq + 2, hash: digest },
+      P: referenceClosePredecessor(launch, intent.key) };
+    const transport = ref => ref === replay ? result : stagedReceipt(ref, rows);
+    checkTransport("baseline", () => assertContinuationFits("baseline",
+      receiptTransport(replay, true, transport, rows), W_MAX + Buffer.byteLength(',"recoveredWorker":')));
+  }
+}
+
+function groupedPreviewLimit({ preview, prompt }) {
+  // Staging uses empty mutable pages. If the live fold fits its soft target,
+  // its preview is at most that target; otherwise it clips the fixed fields
+  // at least as far as the empty-page fold and adds only these two pages.
+  const max = Number.MAX_SAFE_INTEGER;
+  const page = value => ({ ...value, total: max, omitted: max, items: [], ref: { ...value.ref, seq: max } });
+  const empty = { ...preview,
+    view: { ...page(preview.view), topicId: max },
+    pendingDemand: { ...preview.pendingDemand, requests: { ...page(preview.pendingDemand.requests), next: max } } };
+  const softLimit = Math.max(EXECUTE_PREVIEW_TARGET_MIN - continuationBytes(prompt), EXECUTE_PREVIEW_TARGET_EXTRA);
+  const pageLimit = continuationBytes(empty) + BOARD_PREVIEW_ITEMS_MAX + REQUEST_PREVIEW_ITEMS_MAX - 4;
+  return Math.min(EXECUTE_PREVIEW_MAX, Math.max(softLimit, pageLimit));
+}
+
+// Selection/advance can enlarge both the wire payload and the fold after their
+// operation row. Size the prospective backlog and ledger before either writes.
+function advanceDemandReserve(P) {
+  // Demand reads the preceding loop's sources and can replay its body inline.
+  return P.prompt.demand?.sources?.some(item => item.loop + 1 === P.control.operation?.loop && item.sources.length)
+    ? ADVANCE_DEMAND_REPLAY_RESERVE : 0;
+}
+
+function checkGroupedBudget(operation, input, key, directory, selectionRequest) {
+  const { root, invocation } = input;
+  const { store, scope } = executeStore(root, invocation);
+  const rows = existsSync(store.file) ? [...store.readRecords(scope).records] : [];
+  if (rows.some(row => row.opKey === `operation:${key}`)) return; // Previously admitted replay.
+  const hash = "0".repeat(64);
+  const stage = (opKey, kind, body) => {
+    const row = rows.length ? proposedExecuteRow(rows, opKey, kind, body) : { scope, seq: 1, digest: hash, opKey, kind, body };
+    rows.push(row);
+  };
+  const stageMarker = (key, operation, fields = {}) =>
+    stage(`loop-io:loop-io/steps/${sha256(key)}/000000.json`, "marker", { key, operation, ...fields });
+  const stageReceipt = (key, result) =>
+    stage(`loop-io:loop-io/receipts/${sha256(key)}/000000.json`, "receipt", { key, result });
+  const project = () => budgetProjection(operation, () => executeProjection(rows));
+  const boundedPreview = (P, limit = EXECUTE_PREVIEW_MAX) => ({ ...P, preview: "x".repeat(limit - 2) });
+  if (!rows.length) stage("admission", "admission", { invocation });
+  const existingAdmission = rows.find(row => row.opKey === "root-admission");
+  if (input.admission && !existingAdmission) stage("root-admission", "root-admission", input.admission);
+  const { admission, ...request } = input;
+  stage(`operation:${key}`, "operation", { operation, request: { ...request, key } });
+  assertContinuationFits(operation, project());
+
+  let ledger = rows.filter(row => row.kind === "ledger").flatMap(row => row.body.entries);
+  const { current, planApply, applied } = backlogApplyPreview(root, invocation, operation);
+  const drainSteps = [];
+  for (const intention of input.intentions) {
+    const { key, operation: name, input: request } = intention;
+    const marker = readMarker(path.join(directory, "steps", sha256(stepKey(key)), "000000.json"), false);
+    let result;
+    if (marker) {
+      result = { ...marker.result };
+      if (name === "apply") applied.set(key, result.digest);
+    } else if (name === "ledger") {
+      const record = request.record;
+      const start = request.expected?.count ?? ledger.length;
+      if (start === ledger.length) {
+        const entries = start === 0 ? [{ kind: "spec", loop: 0, body: request.spec, seq: 0, prev: null }] : [];
+        entries.push({ ...record, seq: start + entries.length, prev: hash });
+        ledger = [...ledger, ...entries];
+        stage(`ledger:${start}`, "ledger", { entries });
+        project();
+      }
+      result = { count: Number.MAX_SAFE_INTEGER, head: hash,
+        ...(record.kind === "loop" ? { summaries: null } : {}) };
+      stageMarker(key, name, { result });
+    } else {
+      const { backlog, replay, ...planned } = planApply(request);
+      result = planned;
+      stageMarker(key, name, {
+        result, context: { tasks: backlog.tasks, digest: result.digest, current: null },
+      });
+      project();
+    }
+    compactBacklogStep(undefined, name, result);
+    drainSteps.push({ key, operation: name, result });
+  }
+
+  const locator = key => ({
+    path: path.join(directory, "receipts", sha256(key), "000000.json"), digest: hash, storeId: "0".repeat(36),
+    head: { seq: Number.MAX_SAFE_INTEGER, hash },
+  });
+  const drain = { ...locator(`${key}.drain`), projection: { invocation, steps: drainSteps } };
+  const archiveBytes = drainSteps.filter(step => step.result.summaries === null).length * LOOP_SUMMARIES_BYTES_MAX;
+  const drainProjection = project();
+  assertContinuationFits(operation, { ...drain, P: boundedPreview(drainProjection) }, archiveBytes);
+  stageReceipt(`${key}.drain`, drain.projection);
+  stageMarker(`${key}.drain`, "drain");
+
+  const name = selectionRequest ? "apply" : "prepare";
+  const backlogRequest = selectionRequest ?? input.prepare;
+  const state = current(backlogRequest.specId);
+  let result, tasks;
+  if (selectionRequest) {
+    const { backlog, ...planned } = planApply(selectionRequest);
+    result = { ...planned, acceptance: backlog.acceptance, acceptanceHistory: backlog.acceptanceHistory };
+    tasks = backlog.tasks;
+  } else {
+    const { backlog, path, digest } = state;
+    tasks = backlog?.tasks ?? [];
+    result = { path, digest: digest ?? null,
+      cancelledScope: backlog ? cancelledScope(backlog, operation) : [],
+      lastConfirmedUnit: tasks.find(task => task.status === "done" && task.id === backlogRequest.previousConfirmedUnit)?.id ?? null };
+  }
+  const backlogStep = `${key}.${name}`;
+  stageMarker(backlogStep, name, {
+    result: { ...result, view: { posts: [], topicId: 1, authority: BOARD_VIEW_AUTHORITY } },
+    context: { tasks, digest: result.digest, current: result.selected ?? null },
+  });
+  compactBacklogStep(operation, name, result);
+  const page = readRequestPage({ invocation, cursor: input.requests?.cursor });
+  // A racing todo writer can add the observation row if it wasn't a replay.
+  stage("budget-request-observation", "observation", { operation: "requests", result: page });
+  stageMarker(`${key}.requests`, "requests", { result: { ...page, requests: [], next: 0 } });
+  const steps = [
+    { key: `${key}.drain`, operation: "drain", result: drain },
+    { key: backlogStep, operation: name, result: { ...result, view: null, viewBytes: GROUPED_BOARD_VIEW_MAX, viewDigest: hash } },
+    { key: `${key}.requests`, operation: "requests", result: null },
+  ];
+  if (operation === "advance") shareAdvanceCancelledScope(steps);
+  const fit = P => {
+    const projectedSteps = structuredClone(steps);
+    if (operation === "selection") shareSelectionTask(projectedSteps, P);
+    assertContinuationFits(operation, {
+      ...locator(key), P: boundedPreview(P, groupedPreviewLimit(P)),
+      projection: { invocation, operation, steps: projectedSteps },
+    }, GROUPED_BOARD_VIEW_MAX + REQUEST_PAGE_MAX + archiveBytes + (operation === "advance" ? advanceDemandReserve(P) : 0));
+  };
+  fit(project());
+  const receiptRow = () => stageReceipt(key, { operation, steps });
+  if (input.baseline && selectionRequest) {
+    const intent = input.baseline;
+    const candidate = { head: hash, fingerprint: hash };
+    const captured = result.selected?.id === intent.taskId && page.next === null &&
+      !page.requests.some(request => request.taskId === intent.taskId);
+    const baseline = { captured, candidate, intent: { seq: Number.MAX_SAFE_INTEGER, digest: hash }, reason: "requests-pending" };
+    steps.push({ key: `${key}.baseline`, operation: "baseline", result: baseline });
+    if (captured) {
+      stage(`intent:${intent.key}`, "intent", { ...intent, baseline: candidate });
+      stageMarker(`${key}.baseline`, "baseline");
+      receiptRow();
+      const P = project();
+      fit(P);
+      // A view at its cap can carry at most this many bytes of post IDs. Each
+      // ID costs at least this much other JSON, plus its digits (up to 16).
+      const id = Number.MAX_SAFE_INTEGER;
+      const smallestPost = continuationBytes({ id, type: "FINDING", content: "", metadata: null });
+      const posts = Array.from({ length: Math.ceil(GROUPED_BOARD_VIEW_MAX / smallestPost) }, () => ({ id }));
+      try {
+        validateWorkerLaunch(intent, boundedPreview(P, groupedPreviewLimit(P)), { posts });
+      } catch (error) {
+        if (error.code === "execute-continuation-budget:baseline" && intent.attempt <= A_max)
+          throwContinuationBudget(operation, `The selected worker launch does not fit: ${error.message}`);
+        throw error;
+      }
+      return;
+    }
+  }
+  receiptRow();
+  fit(project());
+  if (operation === "advance") return { preparedDigest: state.digest };
 }
 
 export async function grouped(operation, input, hooks = {}) {
@@ -2119,22 +2850,85 @@ export async function grouped(operation, input, hooks = {}) {
   input = resolveStoredGroupedInput(operation, input);
   if (input.replay) return input.replay;
   if (input.recovery) return recoverStoredWorker(input);
-  if (operation === "close") readContinuation(input.continuation);
   const { root, invocation } = input;
+  let seals = input.seal;
+  if (operation === "close") {
+    const continuation = readContinuation(input.continuation);
+    const { store, scope } = executeStore(root, invocation);
+    if (hasIntentReference(continuation?.taskFrame))
+      continuationIntents(continuation, store.readRecords(scope).records, input.gate.checkpoint);
+    seals = Object.fromEntries(Object.entries(seals ?? {}).map(([kind, seal]) => [kind, resolveSealerIntents(seal)]));
+  }
   for (const reference of input.receipts ?? []) readReceipt(reference);
   const key = stepKey(input.key).replace(/\.r\d+$/, "");
   if (operation === "close" && input.gate?.writerSettled !== true)
     throw new Error("Close requires a settled worker and no active writer");
+  const bound = request => {
+    if (!request || request.root !== undefined && request.root !== root ||
+        request.invocation !== undefined && request.invocation !== invocation)
+      throw new Error("loop-io grouped request identity mismatch");
+    return { ...request, root, invocation };
+  };
+  const selectionRequest = operation === "selection" ? bound(input.apply) : null;
+  const directory = path.join(ledgerPath(root, invocation), "loop-io");
+  const receiptDirectory = path.join(directory, "receipts", sha256(key));
+  const prior = readMarker(path.join(receiptDirectory, "000000.json"), false);
+  const exactReplay = prior?.key === key && prior.requestDigest === canonicalDigest({ operation, ...input, key });
+  if (operation === "advance") {
+    const request = bound(input.prepare);
+    const { backlog } = readBacklog(root, request.specId);
+    if (!exactReplay) {
+      nextAcceptanceHistory(backlog, { invocation, loop: request.loop });
+      if (!Array.isArray(input.intentions)) throw new Error("Expected pending loop-io intentions");
+      const slots = input.intentions.map(entry => entry?.operation === "apply" ? "apply" : entry?.input?.record?.kind);
+      if (slots.length > ADVANCE_DRAIN_MAX || new Set(slots).size < slots.length)
+        throwContinuationBudget("advance", `Advance drain permits at most ${ADVANCE_DRAIN_MAX} steps: one unit, one apply and one loop archive.`);
+    }
+  }
+  if (selectionRequest) {
+    // The exact director changes are committed before apply, even if a later change replaces them.
+    // Oversized acceptance rejected here ends with execute-continuation-budget:backlog before any command or append; committed rows stay readable. readBacklog below rejects a backlog that already holds it, even on exact replay. Otherwise checkAcceptanceReplacementBudget below rejects an oversized replacement on non-exact replay; exact replay verifies the committed apply marker rather than reapplying. Committed selection receipts resolved by resolveStoredGroupedInput return earlier.
+    const { backlog } = readBacklog(root, selectionRequest.specId);
+    validateSelectionGateBudget(selectionRequest.director);
+    if (!exactReplay) {
+      checkAcceptanceReplacementBudget(selectionRequest);
+      nextAcceptanceHistory(backlog, selectionRequest);
+    }
+  }
+  let budget;
+  if (!exactReplay && operation === "close" && Array.isArray(input.intentions)) {
+    const applies = input.intentions.filter(intention => intention.operation === "apply").map(intention => ({
+      intention, marker: readMarker(path.join(directory, "steps", sha256(stepKey(intention.key)), "000000.json"), false),
+    }));
+    checkDrainCancelledScope(root, invocation, applies);
+  }
+  if (!exactReplay && operation !== "close") {
+    try { budget = checkGroupedBudget(operation, input, key, directory, selectionRequest); }
+    catch (error) {
+      // Ordinary director rejection still goes through the recorded apply.
+      // A budget rejection, in contrast, may not publish even the operation.
+      if (isContinuationBudgetCode(error.code) ||
+          !error.selectionRejected && !error.replayRejected && !error.message.startsWith("backlog-conflict:")) throw error;
+    }
+  }
+  const gateRequest = operation === "close" ? bound(input.gate) : null;
+  // No operation row, drain or gate command before the original and delta fit.
+  // An already committed gate step is replayed, not admitted again.
+  const original = gateRequest?.worker &&
+    !readMarker(path.join(directory, "steps", sha256(stepKey(`${key}.gate`)), "000000.json"), false)
+    ? admitWorkerOriginal(gateRequest) : undefined;
+  // Legacy close requests without a dispatch baseline cannot produce a delta.
+  if (original && gateRequest.checkpoint.baseline) {
+    const { store, scope } = executeStore(root, invocation);
+    assertWorkerGateDeltaBudget(gateRequest, store.readRecords(scope).records);
+  }
   let admissionReference;
   if (input.admission) {
     const saved = admitExecuteRoot(root, invocation, input.admission);
     input = { ...input, admission: saved.result };
     admissionReference = { seq: saved.head.seq, digest: saved.head.hash };
   }
-  const directory = path.join(ledgerPath(root, invocation), "loop-io");
   const requestDigest = canonicalDigest({ operation, ...input, key });
-  const receiptDirectory = path.join(directory, "receipts", sha256(key));
-  const prior = readMarker(path.join(receiptDirectory, "000000.json"));
   if (prior && (prior.key !== key || prior.requestDigest !== requestDigest))
     throw new Error("loop-io grouped replay differs");
   // Keep the exact request before effects; a cursor's input ref must not depend on
@@ -2143,7 +2937,7 @@ export async function grouped(operation, input, hooks = {}) {
   const operationSaved = commitExecute(root, invocation, `operation:${key}`, requestDigest, "operation",
     { operation, request: { ...request, key }, ...(admissionReference ? { admission: admissionReference } : {}) });
   const steps = [];
-  async function step(name, request, execute, verify = () => {}) {
+  async function step(name, request, execute, verify = () => {}, validateIntent) {
     const subkey = stepKey(`${key}.${name}`);
     const markerPath = path.join(directory, "steps", sha256(subkey), "000000.json");
     const digest = canonicalDigest(request);
@@ -2154,18 +2948,18 @@ export async function grouped(operation, input, hooks = {}) {
     else {
       const result = await execute();
       await hooks.afterEffect?.(subkey);
-      if (result.captured && request.intent) result.intent = committedIntent(request.intent, result.candidate);
+      if (result.captured && request.intent) result.intent = committedIntent(request.intent, result.candidate, validateIntent);
       const context = ["prepare", "apply"].includes(name) ? taskContext(root, request.specId, result.selected) : null;
-      const original = name === "gate" && request.worker ? readWorkerOriginal(request) : null;
-      const attempt = original ? { taskId: request.task.id, number: request.attempt,
+      const workerOriginal = name === "gate" ? original : undefined;
+      const attempt = workerOriginal ? { taskId: request.task.id, number: request.attempt,
         checkpoint: { key: request.checkpoint.key, loop: request.checkpoint.loop, baseline: request.checkpoint.baseline ?? null },
-        launch: request.worker, result: { status: request.workerStatus, revival: { opinion: original.value.continuation?.mode ?? "fresh" } },
+        launch: request.worker, result: { status: request.workerStatus, revival: { opinion: workerOriginal.value.continuation?.mode ?? "fresh" } },
         revival: request.revival ? { decision: request.revival.decision } : null,
         gate: { receipt: { after: result.receipt.after, progress: { nonImproving: result.receipt.progress?.nonImproving },
           stalled: result.receipt.stalled, contextPeak: result.contextPeak } },
         halt: null, restore: null } : null;
       publishResult(path.dirname(markerPath), { key: subkey, operation: name, request, context, attempt,
-        ...(original ? { workerOriginal: original } : {}),
+        ...(workerOriginal ? { workerOriginal } : {}),
         requestDigest: digest, resultDigest: canonicalDigest(result), result });
       marker = readMarker(markerPath);
     }
@@ -2183,15 +2977,10 @@ export async function grouped(operation, input, hooks = {}) {
     if (canonicalDigest(await drainReference()) !== canonicalDigest(reference))
       throw new Error("loop-io drain reference changed");
   });
-  const bound = request => {
-    if (!request || request.root !== undefined && request.root !== root ||
-        request.invocation !== undefined && request.invocation !== invocation)
-      throw new Error("loop-io grouped request identity mismatch");
-    return { ...request, root, invocation };
-  };
   if (operation === "advance") {
     const request = bound(input.prepare);
-    await step("prepare", request, () => runOperation("prepare", request), receipt => {
+    await step("prepare", request, () => runOperation("prepare",
+      budget ? { ...request, expectedDigest: budget.preparedDigest } : request), receipt => {
       if (readBacklog(root, request.specId).digest !== receipt.digest)
         throw new Error("backlog-conflict: completed prepare changed");
     }).catch(error => {
@@ -2202,8 +2991,8 @@ export async function grouped(operation, input, hooks = {}) {
     });
   }
   let selected;
-  if (operation === "selection") {
-    const request = bound(input.apply);
+  if (selectionRequest) {
+    const request = selectionRequest;
     try {
       selected = await step("apply", request, () => runOperation("apply", request),
         receipt => {
@@ -2221,23 +3010,41 @@ export async function grouped(operation, input, hooks = {}) {
   let page = await step("requests", requests, () => observeRequests(requests));
   async function baseline(name, intent, eligible, reason, details = {}) {
     const cancelled = page.requests.some(request => request.taskId === intent?.taskId);
-    const capture = eligible && !cancelled && page.next === null;
-    await step(name, { intent, capture, reason, details }, () => capture
-      ? { captured: true, ...captureBaseline({ intent }), ...details }
-      : { captured: false, ...details, ...(details.variant !== undefined ? { variant: null } : {}),
-        reason: cancelled ? "cancelled" : page.next !== null ? "requests-pending" : reason },
-    saved => {
-      if (saved.captured && canonicalDigest(captureBaseline({ intent })) !== canonicalDigest({ candidate: saved.candidate }))
+    // Close offers a speculative successor; only the root decides whether to launch it.
+    const overLimit = name === "nextBaseline" && intent.attempt > A_max;
+    let replayedCapture = false;
+    if (overLimit && exactReplay) {
+      const { store, scope } = executeStore(root, invocation);
+      const { records } = store.readRecords(scope);
+      const opKey = markerLocation(path.join(receiptDirectory, "000000.json")).opKey;
+      const receipt = records.find(row => row.opKey === opKey);
+      replayedCapture = committedCloseCapture({ ...input, key }, receipt, records);
+    }
+    const capture = eligible && !cancelled && page.next === null && (!overLimit || replayedCapture);
+    const check = rows => groupedBaselineBudget(operation, { ...input, key }, name, intent, details, steps, rows);
+    await step(name, { intent, capture, reason, details }, () => {
+      if (capture) {
+        if (overLimit)
+          throw new StoreError("execute-continuation-integrity", "Missing committed close next-baseline capture.");
+        check();
+        return { captured: true, ...captureBaseline({ intent }), ...details };
+      }
+      return { captured: false, ...details, ...(details.variant !== undefined ? { variant: null } : {}),
+        reason: cancelled ? "cancelled" : page.next !== null ? "requests-pending" :
+          eligible && overLimit ? "attempt-limit" : reason };
+    }, saved => {
+      if (saved.captured && !replayedCapture &&
+          canonicalDigest(captureBaseline({ intent })) !== canonicalDigest({ candidate: saved.candidate }))
         throw new Error("loop-io completed baseline changed");
-    });
+    }, check);
   }
   if (operation === "selection" && input.baseline)
     await baseline("baseline", input.baseline, selected.selected?.id === input.baseline.taskId, "not-selected");
   let contextPeak;
   if (operation === "close") {
-    const request = bound(input.gate);
+    const request = gateRequest;
     const gateReceipt = await step("gate", request, async () => {
-      const { contextPeak, ...receipt } = await runOperation("gate", request, true);
+      const { contextPeak, ...receipt } = await gate(request, undefined, original);
       return { receipt, contextPeak: contextPeak ?? null };
     }, saved => {
       if (canonicalDigest(readWorkerOriginal(request, false).reference) !== canonicalDigest(saved.receipt.workerOriginal))
@@ -2249,7 +3056,7 @@ export async function grouped(operation, input, hooks = {}) {
     contextPeak = gateReceipt.contextPeak;
     const gateStep = steps.at(-1);
     const kind = closeSealKind(request.workerStatus, request.task.gates, gateReceipt.receipt);
-    const seal = input.seal?.[kind];
+    const seal = seals[kind];
     if (!seal || seal.intent?.association?.root !== root || seal.intent.association.invocation !== invocation ||
         canonicalDigest(seal.intent) !== canonicalDigest(request.checkpoint))
       throw new Error("loop-io seal attempt mismatch");
@@ -2286,11 +3093,48 @@ export async function grouped(operation, input, hooks = {}) {
     ...(operation === "close" ? { continuation: closeContinuation({ ...input, key }, steps) } : {}) });
 }
 
+function shareReplayGateTask(receipt) {
+  if (receipt.P) receipt = { ...receipt, P: shareCloseCheckpointAuthority(receipt.P) };
+  const task = receipt.gateTask;
+  const selected = receipt.P?.prompt.selectedTask;
+  if (!task || task.id !== selected?.id) return receipt;
+  const definitions = selected.gates;
+  const source = gateTaskProgressSource(receipt.P);
+  const progress = sameOutputCopy(task.progress, source.path, source.value);
+  const metric = task.metric == null ? task.metric :
+    sameOutputCopy(task.metric, ["P", "prompt", "selectedTask", "metric"], selected.metric);
+  const shared = { ...task, progress, metric };
+  if (!Array.isArray(task.gates) || !Array.isArray(definitions) || definitions.length !== task.gates.length)
+    return { ...receipt, gateTask: shared };
+  const timeouts = task.gates.map(gate => gate.timeoutMs);
+  const gates = sameOutputCopy(task.gates, ["P", "prompt", "selectedTask", "gates", "withTimeouts"],
+    definitions.map((gate, i) => ({ ...gate, timeoutMs: timeouts[i] })));
+  return { ...receipt, gateTask: gates === task.gates ? shared : { ...shared, gates, timeouts } };
+}
+
 export function transportOutput(operation, receipt) {
-  const output = JSON.stringify(["drain", "advance", "selection", "close"].includes(operation) ? receiptTransport(receipt) :
-    operation === "gate" && Array.isArray(receipt.gates) && !receipt.finalGate ? taskGateWire(receipt) : receipt);
-  if (Buffer.byteLength(output) > 61440) throw new Error("loop-io admission projection exceeds 61440 bytes");
-  return output;
+  const render = () => {
+    const output = JSON.stringify(["drain", "advance", "selection", "close"].includes(operation) ? receiptTransport(receipt) :
+      operation === "gate" && !receipt.finalGate
+        ? shareReplayGateTask(Array.isArray(receipt.gates) ? copyWorkerKnowledgePosts(taskGateWire(receipt), sameOutputCopy) : receipt) :
+          operation === "taskDelta" && receipt.P
+            ? shareReplayGateTask(copyWorkerKnowledgePosts(receipt, sameOutputCopy))
+            : operation === "baseline" ? copyWorkerKnowledgePosts(receipt, sameOutputCopy) : receipt);
+    if (Buffer.byteLength(output) > EXECUTE_TRANSPORT_MAX) throw new Error(`loop-io admission projection exceeds ${EXECUTE_TRANSPORT_MAX} bytes`);
+    return output;
+  };
+  return receipt.analyses || receipt.P?.prompt.closing || receipt.P?.prompt.transition?.drained ||
+    receipt.selectionCancellation || receipt.pendingSelectionCancellation
+    ? checkTransport(operation, render) : render();
+}
+
+function checkTransport(operation, produce) {
+  try { return produce(); }
+  catch (error) {
+    if (error.message === `loop-io admission projection exceeds ${EXECUTE_TRANSPORT_MAX} bytes`)
+      throwContinuationBudget(operation, error.message);
+    throw error;
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

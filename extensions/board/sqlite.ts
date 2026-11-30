@@ -5,6 +5,7 @@
  */
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
+import { SqliteReadSafetyError, withDarwinWalReader } from "./sqlite-darwin-wal.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -29,7 +30,7 @@ interface SyncDb {
     all(...params: unknown[]): unknown[];
     run(...params: unknown[]): { lastInsertRowid?: number | bigint; changes?: number };
   };
-  close(): void;
+  close(throwOnError?: boolean): void;
 }
 
 export async function openSqlite(file: string, options: { readOnly?: boolean; setWal?: boolean } = {}): Promise<SqlDatabase> {
@@ -53,7 +54,7 @@ export function openSqliteSync(file: string, options: { readOnly?: boolean; setW
     if (!readOnly && options.setWal !== false) db.exec("PRAGMA journal_mode = WAL");
     return wrap(db);
   } catch (error) {
-    db.close();
+    closeDatabase(db);
     throw error;
   }
 }
@@ -76,9 +77,8 @@ async function openBun(file: string, readOnly: boolean): Promise<SyncDb> {
 
 type BunDatabase = new (path: string, options?: { create?: boolean; readonly?: boolean; readwrite?: boolean }) => SyncDb;
 
-// Bun on macOS uses Apple's system SQLite, which cannot read a closed WAL database through a
-// read-only connection (SQLITE_CANTOPEN on first read). Reopen that existing file read-write
-// without create and refuse writes with query_only.
+// Apple's SQLite needs a writable connection to initialize missing WAL sidecars.
+// Configure that connection not to checkpoint, then finish on the read-only handle.
 function openBunDatabase(Database: BunDatabase, file: string, readOnly: boolean): SyncDb {
   const db = new Database(file, { create: !readOnly, readonly: readOnly });
   if (!readOnly) return db;
@@ -86,12 +86,35 @@ function openBunDatabase(Database: BunDatabase, file: string, readOnly: boolean)
     db.prepare("PRAGMA schema_version").get();
     return db;
   } catch (error) {
-    db.close();
+    if (process.platform === "darwin") {
+      try {
+        if ((error as { code?: unknown }).code !== "SQLITE_CANTOPEN" || !existsSync(file)) throw error;
+        const sourceId = () => (db.prepare("SELECT sqlite_source_id() AS id").get() as { id?: unknown } | undefined)?.id;
+        withDarwinWalReader(file, sourceId, BUSY_TIMEOUT_MS, () => {
+          try { db.prepare("PRAGMA schema_version").get(); }
+          catch (cause) {
+            if ((cause as { code?: unknown }).code === "SQLITE_CANTOPEN") throw new SqliteReadSafetyError(cause);
+            throw cause;
+          }
+        });
+        return db;
+      } catch (fallbackError) {
+        closeDatabase(db);
+        throw fallbackError;
+      }
+    }
+    closeDatabase(db);
     if ((error as { code?: unknown }).code !== "SQLITE_CANTOPEN" || !existsSync(file)) throw error;
   }
   const fallback = new Database(file, { create: false, readwrite: true });
   fallback.exec("PRAGMA query_only = ON");
   return fallback;
+}
+
+function closeDatabase(db: SyncDb): void {
+  // Bun's default close can leave prepared statements and WAL cleanup until garbage collection.
+  if (typeof Bun !== "undefined") db.close(true);
+  else db.close();
 }
 
 function wrap(db: SyncDb): SqlDatabase {
@@ -114,7 +137,7 @@ function wrap(db: SyncDb): SqlDatabase {
       };
     },
     close() {
-      db.close();
+      closeDatabase(db);
     },
   };
 }

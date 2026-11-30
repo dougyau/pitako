@@ -319,7 +319,9 @@ function validateV3(db: SqlDatabase, dbPath: string): void {
 }
 
 class SqliteBoard implements Board {
-  constructor(private readonly db: SqlDatabase) {}
+  private readonly db: SqlDatabase;
+
+  constructor(db: SqlDatabase) { this.db = db; }
 
   close(): void {
     this.db.close();

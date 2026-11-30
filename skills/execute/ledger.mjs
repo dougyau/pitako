@@ -5,7 +5,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { pathToFileURL } from "node:url";
 import { canonicalDigest, canonicalJSON, sha256 as digest } from "../../extensions/canonical.mjs";
 const { PitakoStore, StoreError } = await import("../../extensions/pitako-store.ts");
-const { readContinuation } = await import("../../extensions/execute-state.ts");
+const { baselineHistoryFacts, closingArchiveFields, copyWorkerKnowledge, copyWorkerKnowledgePosts, normalizedWorkerKnowledge, readContinuation, summarizeRequestPage, workerKnowledgeReference } =
+  await import("../../extensions/execute-state.ts");
+const { BOARD_PREVIEW_ITEMS_MAX, EXECUTE_PREVIEW_MAX, EXECUTE_PREVIEW_TARGET_EXTRA, EXECUTE_PREVIEW_TARGET_MIN, EXECUTE_TRANSPORT_MAX,
+  FINAL_ACCEPTANCE_MAX, FOLDED_GATE_TAIL_MAX, LOOP_SUMMARIES_MAX, LOOP_SUMMARY_TEXT_MAX, REQUEST_PREVIEW_ITEMS_MAX,
+  assertAttemptBudget, assertClosingComplianceBudget, assertContinuationFits, assertWorkerLaunchBudget, continuationBytes,
+  isContinuationBudgetCode, selectedTaskProjection, sharedCloseReserve, successorCloseReserve, throwContinuationBudget } = await import("./budget.ts");
 
 import { safePath, validateExpected, readRequest } from "../../extensions/hash-ledger.mjs";
 
@@ -231,6 +236,159 @@ export function sameOutputCopy(source, same, target) {
   return digest === canonicalDigest(target) ? { same, digest } : source;
 }
 
+export function compactBacklogStep(operation, name, result) {
+  if (name === "prepare" || name === "apply" && operation !== "selection") {
+    delete result.acceptance;
+    delete result.acceptanceHistory;
+  }
+  if (name === "apply" && operation !== "selection") delete result.view;
+  if (name === "apply" && (operation !== "selection" || result.selected !== null))
+    delete result.completedTasks;
+}
+
+export function finalGateSelectionRow(rows, gateKey) {
+  const key = gateKey.replace(/\.r\d+$/, "").replace(/\.acceptance\.g[23]\.gate$/, ".acceptance.gate");
+  return rows.findLast(row => row.kind === "operation" && row.body.operation === "selection" &&
+    row.body.request.apply?.key?.replace(/\.selection(?:\.d1)?$/, ".acceptance.gate") === key);
+}
+
+export function finalGateSelectionResult(rows, row, before = Infinity) {
+  const selection = row.body.request;
+  const selected = rows.find(candidate => candidate.kind === "receipt" &&
+    candidate.body.key === selection.key && candidate.seq > row.seq && candidate.seq < before);
+  const applied = selected?.body.result?.steps.find(step => step.operation === "apply")?.result;
+  if (!applied || applied.selected !== null || selection.baseline)
+    throw new StoreError("store-corrupt", "Final acceptance gate/selection integrity mismatch");
+  if (selected.body.requestDigest !== row.requestDigest)
+    throw new Error("Committed selection replay differs from its exact receipt.");
+  return { applied, selected, selection };
+}
+
+export function closeGateWithoutView(receipt, definitions) {
+  const { view, gates, ...gate } = receipt;
+  const capped = gates.map(entry => ({ ...entry, tail: entry.tail.slice(0, FOLDED_GATE_TAIL_MAX) }));
+  const ids = capped.map(entry => entry.id);
+  const gateIds = sameOutputCopy(ids, ["P", "prompt", "selectedTask", "gates", "ids"], definitions?.map(entry => entry.id));
+  // The receipt and selected definitions have the same ordered IDs when all
+  // gates ran. One authenticated list is cheaper than one pointer per result.
+  const full = { ...gate, gates: capped };
+  if (gateIds === ids) return full;
+  const compact = { ...gate, gateIds, gates: capped.map(({ id, ...entry }) => entry) };
+  return Buffer.byteLength(JSON.stringify(compact)) < Buffer.byteLength(JSON.stringify(full)) ? compact : full;
+}
+
+export function sharedCloseGate(P, receipt) {
+  const folded = P?.prompt.execution?.foldedContinuation?.gate?.receipt;
+  if (folded && receipt?.view) {
+    const gate = closeGateWithoutView(receipt, P.prompt.selectedTask?.gates);
+    const shared = sameOutputCopy(gate, ["P", "prompt", "execution", "foldedContinuation", "gate", "receipt"], folded);
+    if (shared !== gate) return shared;
+  }
+}
+
+export function resolveRequestSnapshot(summary, rows, invocation) {
+  if (summary == null || Array.isArray(summary.requests)) return summary;
+  const fail = () => { throw new StoreError("execute-continuation-integrity", "Committed request snapshot integrity mismatch"); };
+  const { count, cursor, next, digest } = summary;
+  if (!keys(summary, "count,cursor,digest,next") || !isHash(digest) ||
+      !Number.isSafeInteger(count) || count < 0 || !Number.isSafeInteger(cursor) || cursor < 0)
+    fail();
+  const limit = cursor + count;
+  if (!Number.isSafeInteger(limit) || !(next === null || next === limit && next > cursor)) fail();
+  const windows = [];
+  for (const row of rows) {
+    if (row.kind !== "observation" || row.body.operation !== "requests") continue;
+    const { result: page, observation } = row.body;
+    const address = observation
+      ? /^requests:.+:(\d+)$/.exec(row.opKey)
+      : /^requests:(\d+):[a-f0-9]{64}$/.exec(row.opKey);
+    const start = Number(address?.[1]);
+    if (!Number.isSafeInteger(start) || start < cursor || start > limit ||
+        page?.version !== 1 || page.ok !== true || page.invocation !== invocation ||
+        !Array.isArray(page.requests)) continue;
+    const end = start + page.requests.length;
+    if (!(page.next === null || page.next === end && end > start)) continue;
+    windows.push({ row, page, observation, start, end });
+  }
+  const verify = ({ row, page, observation, start }) => {
+    const pageDigest = canonicalDigest(page);
+    if (observation
+      ? row.opKey !== `requests:${observation.key}:${start}` ||
+        row.requestDigest !== canonicalDigest({ invocation, cursor: start, observation }) ||
+        !rows.some(source => source.kind === "operation" && source.seq < row.seq &&
+          source.seq === observation.input?.seq && source.digest === observation.input.digest)
+      : row.opKey !== `requests:${start}:${pageDigest}` || row.requestDigest !== pageDigest) fail();
+  };
+  const prefix = [];
+  // TODO requests are append-only; overlapping committed windows carry the same records.
+  // A grouped wire page can be shorter than its source, so use offsets, not page boundaries.
+  for (const window of windows.sort((a, b) => a.start - b.start)) {
+    const offset = window.start - cursor, end = window.end - cursor;
+    if (offset > prefix.length) break;
+    if (window.end === limit && window.page.next === next) {
+      verify(window);
+      const snapshot = { ...window.page, requests: prefix.slice(0, offset).concat(window.page.requests) };
+      if (canonicalDigest(snapshot) === digest) return snapshot;
+    }
+    if (Math.min(count, end) > prefix.length) {
+      verify(window);
+      for (let i = prefix.length; i < Math.min(count, end); i++)
+        prefix.push(window.page.requests[i - offset]);
+    }
+  }
+  return fail();
+}
+
+export function taskReviewRequestSnapshot(rows, gate, invocation) {
+  const windows = rows.filter(row => row.kind === "observation" && row.body.operation === "requests" &&
+    row.body.observation?.input.seq === gate.seq && row.body.observation.input.digest === gate.digest);
+  if (!windows.length) return { snapshot: null, cancellation: null, observation: null };
+  const fail = () => { throw new StoreError("execute-continuation-integrity", "Task review request snapshot integrity mismatch"); };
+  const source = rows.find(row => row.kind === "operation" && row.body.operation === "gate" &&
+    row.seq === gate.seq && row.digest === gate.digest);
+  const start = windows.findLastIndex(row => row.opKey === `requests:${row.body.observation.key}:0`);
+  if (!source || start < 0) fail();
+  const pages = windows.slice(start);
+  const requests = [];
+  let cursor = 0;
+  for (const row of pages) {
+    const { observation, result } = row.body;
+    if (cursor === null || row.opKey !== `requests:${observation.key}:${cursor}` || !Array.isArray(result?.requests))
+      fail();
+    for (const request of result.requests) requests.push(request);
+    cursor = result.next;
+    if (!(cursor === null || cursor === requests.length && result.requests.length > 0)) fail();
+  }
+  const { observation, result } = pages.at(-1).body;
+  const snapshot = summarizeRequestPage({ ...result, requests }, 0, canonicalDigest);
+  const exact = resolveRequestSnapshot(snapshot, [source, ...pages], invocation);
+  // Only the first request for the selected task can change the reducer.
+  const cancellation = exact.requests.find(request => request.taskId === source.body.request.task.id) ?? null;
+  return { snapshot, cancellation, observation };
+}
+
+export function taskReviewWorkerHistory(input, records) {
+  const operation = records.find(row => row.seq === input.seq && row.digest === input.digest);
+  const request = operation?.body.request;
+  const gate = records.find(row => row.opKey === `worker-gate:${request?.key}`) ??
+    records.findLast(row => row.kind === "marker" && row.body.operation === "gate" &&
+      row.body.request?.key === request?.key);
+  const original = gate?.body.workerOriginal;
+  if (operation?.kind !== "operation" || operation.body.operation !== "gate" || gate?.kind !== "marker" ||
+      gate.seq <= operation.seq || !original?.value || !request.worker || original.reference?.key !== request.worker.key ||
+      original.reference.runId !== request.worker.runId ||
+      canonicalDigest({ operation: "gate", ...request }) !== operation.requestDigest)
+    throw new StoreError("execute-continuation-integrity", "Task review recovery lacks its committed gate worker original.");
+  return { ref: { seq: gate.seq, digest: gate.digest, contentDigest: canonicalDigest(original.value) },
+    reference: original.reference, value: original.value };
+}
+
+export function taskReviewContextHistory(row) {
+  if (row?.kind !== "task-review-context" || row.opKey !== `task-review-context:${row.body.key}`)
+    throw new StoreError("execute-continuation-integrity", "Missing or changed task review context row.");
+  return { ref: { seq: row.seq, digest: row.digest, contentDigest: canonicalDigest(row.body) }, context: row.body };
+}
+
 function foldExecuteProjection(rows, sources) {
   const recovery = sources.findLast(row => row.kind === "task-review-recovery");
   const operation = sources.findLast(row => row.kind === "operation");
@@ -244,15 +402,30 @@ function foldExecuteProjection(rows, sources) {
     const prefix = sources.filter(row => row.seq <= gate.seq);
     const P = foldExecuteProjection(rows === sources ? prefix : projectionRows(prefix), prefix);
     const baseline = sources.find(row => row.seq === recovery.body.baseline);
-    P.prompt.execution.taskReviewRecovery = { ...recovery.body,
+    const { workerValueRef, ...body } = recovery.body;
+    if (workerValueRef) {
+      const { ref, reference } = taskReviewWorkerHistory(body.gate, prefix);
+      const { value, ...worker } = P.prompt.execution.worker;
+      if (canonicalDigest(ref) !== canonicalDigest(workerValueRef) ||
+          canonicalDigest(worker.reference) !== canonicalDigest(reference) || canonicalDigest(value) !== ref.contentDigest)
+        throw new StoreError("execute-continuation-integrity", "Task review recovery worker reference differs from its gate.");
+      P.prompt.execution.worker = { ...worker, valueRef: ref };
+    }
+    P.prompt.execution.taskReviewRecovery = { ...body,
       baseline: baseline ? { checkpoint: baseline.body, intent: { seq: baseline.seq, digest: baseline.digest } } : null,
       drains: (recovery.body.drains ?? []).map(seq => {
         const row = sources.find(row => row.seq === seq && row.kind === "receipt");
         if (!row) throw new StoreError("store-corrupt", "Missing recovered cancellation receipt");
+        const { result } = row.body;
+        const steps = result.steps.map(step => {
+          const value = { ...step.result };
+          compactBacklogStep(result.operation, step.operation, value);
+          return { ...step, result: value };
+        });
         return { key: row.body.key,
           path: path.join(ledgerPath(request.checkpoint.association.root, request.checkpoint.association.invocation),
           "loop-io", "receipts", digest(row.body.key), "000000.json"),
-          digest: digest(canonicalJSON(row.body)), projection: row.body.result };
+          digest: digest(canonicalJSON(row.body)), projection: { ...result, steps } };
       }) };
     return P;
   }
@@ -278,15 +451,14 @@ function foldExecuteProjection(rows, sources) {
     if (startedAt !== undefined) prompt.loopOpen = { number, startedAt };
   }
   let admission = null, selection = null, selectionIntent = null, workerOriginal = null, workerCheckpoint = null;
-  let baselineRequest = null, closeReceipt = null, backlogPath = null, taskReviewRecovery = null;
+  let baselineRow = null, closeReceipt = null, backlogPath = null, taskReviewRecovery = null;
   let demand = null;
   let tasks = [];
   function selectTask(id, reference) {
     const selected = tasks.find(task => task.id === id) ?? null;
-    prompt.selectedTask = selected;
+    prompt.selectedTask = selected ? selectedTaskProjection(selected) : null;
     control.selectedTask = selected ? {
-      id: selected.id, status: selected.status, dependsOn: selected.dependsOn,
-      gates: selected.gates, metric: selected.metric, ref: reference,
+      id: selected.id, status: selected.status, ref: reference,
     } : null;
   }
   const summaries = summarizeLoops(ledger);
@@ -320,7 +492,7 @@ function foldExecuteProjection(rows, sources) {
         selection = row.body.request;
         selectionIntent = workerOriginal = workerCheckpoint = null;
       }
-      if (row.body.operation === "baseline") baselineRequest = row.body.request;
+      if (row.body.operation === "baseline") baselineRow = row;
       if (row.body.operation === "advance")
         control.operation.loop = row.body.request.prepare.loop;
       demand = row.body.request.demand ?? null;
@@ -390,7 +562,7 @@ function foldExecuteProjection(rows, sources) {
     if (view) {
       const posts = projectionPage(view.posts.map(post => ({
         id: post.id, type: post.type, content: projectionText(post.content, 256),
-      })), 768, reference);
+      })), BOARD_PREVIEW_ITEMS_MAX, reference);
       P.view = { topicId: view.topicId, authority: view.authority, ...posts,
         omitted: (view.omitted ?? 0) + posts.omitted };
     }
@@ -403,7 +575,7 @@ function foldExecuteProjection(rows, sources) {
       P.pendingDemand.requests = { ...projectionPage(result.requests.map(request => ({
         ...request,
         at: typeof request.at === "string" ? projectionText(request.at, 64) : request.at,
-      })), 2048, reference), next: result.next };
+      })), REQUEST_PREVIEW_ITEMS_MAX, reference), next: result.next };
     if (row.body.operation === "seal" && result.receipt?.restored && P.lastAttempt)
       P.lastAttempt = { ...P.lastAttempt, restore: reference };
     if (row.body.operation === "gate" && !result.receipt.mutated) {
@@ -435,22 +607,34 @@ function foldExecuteProjection(rows, sources) {
     control.lastConfirmed = ledger.findLast(entry => entry.kind === "unit")?.body.checkpoint ?? null;
     if (["selection", "close", "gate", "baseline"].includes(control.operation.operation) && selection?.plan && selectionIntent) {
       const checkpoint = workerCheckpoint ?? selectionIntent;
+      const baselineRequest = baselineRow?.body.request;
       const continuation = [checkpoint.key, selectionIntent.key].includes(baselineRequest?.intent?.key)
         ? readContinuation(baselineRequest.continuation) : null;
+      if (continuation?.requests)
+        resolveRequestSnapshot(continuation.requests, sources.slice(0, baselineRow.seq - 1), baselineRequest.invocation);
+      if (hasIntentReference(continuation?.taskFrame))
+        continuationIntents(continuation, sources.slice(0, baselineRow.seq - 1), baselineRequest.intent);
+      if (continuation) verifyContinuationKnowledge(continuation, sources.slice(0, baselineRow.seq - 1));
+      const history = continuation && baselineHistory(baselineRow);
+      let baseline = continuation;
+      if (history) {
+        const { results, intentions, taskState, view, ...current } = continuation;
+        baseline = { ...current, history: history.ref };
+      }
       // A close can supply the just-closed attempt or the baseline it captured.
       // Use the surrounding receipt to select it before interpreting its packet.
       const next = closeReceipt?.body.result.steps.find(step => step.operation === "nextBaseline")?.result;
       const priorKey = checkpoint.key.replace(/\.a([2-9]|[1-9]\d+)$/, (_, attempt) => `.a${Number(attempt) - 1}`);
       const foldedContinuation = closeReceipt && (closeReceipt.body.key === `${checkpoint.key}.close` ||
         !continuation && next?.captured && priorKey !== checkpoint.key && closeReceipt.body.key === `${priorKey}.close`)
-        ? foldCloseContinuation(closeReceipt, sources) : null;
+        ? foldCloseContinuation(closeReceipt, sources, prompt.selectedTask?.gates, history, workerOriginal?.reference.key) : null;
       prompt.execution = { plan: selection.plan, backlogPath, checkpoint: workerCheckpoint ?? selectionIntent, worker: workerOriginal,
         ...(control.operation.operation === "selection" && selection.recoveries ? { recoveries: selection.recoveries } : {}),
         ...(taskReviewRecovery?.gate.seq === control.operation.input.seq ? { taskReviewRecovery } : {}),
         ...(control.operation.operation === "close" &&
             foldedContinuation?.attempt.key === (workerCheckpoint ?? selectionIntent).key
           ? { continuationRef: foldedContinuation.ref, foldedContinuation }
-          : continuation?.attempt.key === selectionIntent.key ? { continuation } :
+          : continuation?.attempt.key === selectionIntent.key ? { continuation: baseline } :
             foldedContinuation?.checkpoint.key === (workerCheckpoint ?? selectionIntent).key
               ? { continuationRef: foldedContinuation.ref, foldedContinuation } : {}) };
       const execution = prompt.execution;
@@ -471,6 +655,7 @@ function foldExecuteProjection(rows, sources) {
         execution.foldedContinuation = { ...foldedContinuation,
           worker: sameOutputCopy(foldedContinuation.worker, ["execution", "worker"], execution.worker),
           checkpoint: sameOutputCopy(foldedContinuation.checkpoint, ["execution", "checkpoint"], checkpoint),
+          lastConfirmed: sameOutputCopy(foldedContinuation.lastConfirmed, ["control", "lastConfirmed"], control.lastConfirmed),
           attempt: { ...foldedContinuation.attempt,
             checkpoint: sameOutputCopy(foldedContinuation.attempt.checkpoint, ["execution", "checkpoint"], checkpoint) },
         };
@@ -481,10 +666,13 @@ function foldExecuteProjection(rows, sources) {
         ...(selection.recoveries ? { recoveries: selection.recoveries } : {}) };
   }
   delete P.lastAttempt;
+  // Don't charge a second copy of remaining when the exact task is present.
+  const selectedPreview = P.admittedTasks.items.find(task => task.id === prompt.selectedTask?.id);
+  if (selectedPreview) delete selectedPreview.remaining;
   P.criterionStatuses = projectionPage(criterionStatuses, 768, criterionRef);
   // Only previews may shrink; exact decision and prompt fields share the transport budget.
   const exactBytes = Buffer.byteLength(JSON.stringify({ control, prompt }));
-  const pageBudget = Math.max(6144, exactBytes + 2048);
+  const pageBudget = Math.max(EXECUTE_PREVIEW_TARGET_MIN, exactBytes + EXECUTE_PREVIEW_TARGET_EXTRA);
   const size = () => exactBytes + Buffer.byteLength(',"preview":') + Buffer.byteLength(JSON.stringify(P));
   const pages = [P.pendingDemand.requests, P.admittedTasks, P.criterionStatuses, P.view].filter(Boolean);
   while (size() > pageBudget) {
@@ -503,58 +691,184 @@ function foldExecuteProjection(rows, sources) {
         if (typeof summary[key] === "string") summary[key] = projectionText(summary[key], bytes);
     for (const rejection of P.planRejections) rejection.diagnostic = projectionText(rejection.diagnostic, bytes);
     for (const task of P.admittedTasks.items)
-      for (const key of ["title", "goal", "remaining"]) task[key] = projectionText(task[key], bytes);
+      for (const key of ["title", "goal", "remaining"])
+        if (key in task) task[key] = projectionText(task[key], bytes);
     for (const post of P.view?.items ?? []) post.content = projectionText(post.content, bytes);
   }
-  if (Buffer.byteLength(JSON.stringify(P)) > 8192) throw new Error("Execute preview exceeds 8192 bytes");
+  if (Buffer.byteLength(JSON.stringify(P)) > EXECUTE_PREVIEW_MAX) throw new Error(`Execute preview exceeds ${EXECUTE_PREVIEW_MAX} bytes`);
   if (Buffer.byteLength(JSON.stringify(control)) > 8192)
     throw new Error("Execute control projection exceeds 8192 bytes");
   const projection = { control, preview: P, prompt };
-  if (Buffer.byteLength(JSON.stringify(projection)) > 61440)
+  if (Buffer.byteLength(JSON.stringify(projection)) > EXECUTE_TRANSPORT_MAX)
     throw new Error("Execute decision projection exceeds its transport budget");
   return projection;
 }
 
-function foldCloseContinuation(row, sources) {
+function closeSource(row, sources, ref, kind) {
+  const source = sources.find(source => source.seq < row.seq && source.seq === ref?.seq &&
+    source.digest === ref.digest && source.kind === kind);
+  if (!source) throw new StoreError("store-corrupt", "Close continuation reference integrity mismatch");
+  return source.body;
+}
+
+function closedWorkerDecision(original) {
+  const { knowledge, ...value } = original.value;
+  return value;
+}
+
+function closedWorkerDecisionRef(ref, value) {
+  return { ...ref, contentDigest: canonicalDigest(value) };
+}
+
+function referenceClosedWorkerDecision(worker, ref) {
+  const { value, ...rest } = worker;
+  return { ...rest, valueRef: closedWorkerDecisionRef(ref, value) };
+}
+
+export function referenceClosePredecessor(P, successorKey) {
+  const { execution } = P.prompt;
+  const folded = execution?.foldedContinuation;
+  if (!folded?.worker?.value || execution.checkpoint?.key !== successorKey ||
+      folded.attempt.number + 1 !== execution.checkpoint.attempt) return P;
+  // The successor already has its own W. The host binds the predecessor's
+  // exact decision from this committed close, as on standalone gate replay.
+  return { ...P, prompt: { ...P.prompt, execution: { ...execution, foldedContinuation: {
+    ...folded, worker: referenceClosedWorkerDecision(folded.worker, folded.ref),
+  } } } };
+}
+
+// A captured repair has two checkpoints with the same authority. Keep the
+// committed bodies for CLI readers and share their exact authority on the wire.
+export function shareCloseCheckpointAuthority(P) {
+  const execution = P?.prompt?.execution;
+  const folded = execution?.foldedContinuation;
+  if (!folded || !execution.checkpoint || folded.attempt.key === execution.checkpoint.key) return P;
+  const share = checkpoint => checkpoint?.association ? { ...checkpoint,
+    association: sameOutputCopy(checkpoint.association, ["admission", "association"], P.prompt.admission?.association),
+    planRef: sameOutputCopy(checkpoint.planRef, ["execution", "plan", "ref"], execution.plan?.ref),
+  } : checkpoint;
+  return { ...P, prompt: { ...P.prompt, execution: { ...execution, checkpoint: share(execution.checkpoint),
+    foldedContinuation: { ...folded, attempt: { ...folded.attempt, checkpoint: share(folded.attempt.checkpoint) } },
+  } } };
+}
+
+// Host replay supplies the decision from the same committed marker as the fold.
+export function closedWorkerHistory(row, sources) {
+  const packet = readContinuation(row.body.continuation);
+  if (!packet?.next) return undefined;
+  const original = closeSource(row, sources, packet.gate, "marker").workerOriginal;
+  if (!original?.value || `${original.reference?.key}.close` !== row.body.key)
+    throw new StoreError("store-corrupt", "Close continuation worker source integrity mismatch");
+  const value = closedWorkerDecision(original);
+  return { ref: closedWorkerDecisionRef({ seq: row.seq, digest: row.digest }, value), reference: original.reference, value };
+}
+
+export function closeInputHistory(row, sources) {
+  const packet = readContinuation(row.body.continuation);
+  if (!packet) return undefined;
+  const continuation = readContinuation(closeSource(row, sources, packet.input, "operation").request.continuation);
+  if (!continuation?.taskState?.last) return undefined;
+  return { key: continuation.attempt.key, ref: packet.input,
+    facts: { taskState: continuation.taskState, results: continuation.results } };
+}
+
+function foldCloseContinuation(row, sources, definitions, history, activeWorkerKey) {
   const packet = readContinuation(row.body.continuation);
   if (!Array.isArray(packet.ledgerRefs))
     throw new StoreError("store-corrupt", "Missing close continuation ledger references");
-  const resolve = (ref, kind) => {
-    const source = sources.find(source => source.seq < row.seq && source.seq === ref?.seq &&
-      source.digest === ref.digest && source.kind === kind);
-    if (!source) throw new StoreError("store-corrupt", "Close continuation reference integrity mismatch");
-    return source.body;
-  };
+  const resolve = (ref, kind) => closeSource(row, sources, ref, kind);
   const request = resolve(packet.input, "operation").request;
   const continuation = readContinuation(request.continuation);
   const gate = resolve(packet.gate, "marker");
   const seal = resolve(packet.seal, "seal");
   const intent = resolve(packet.attempt, "intent");
+  const original = gate.workerOriginal;
+  if (!continuation || request.gate.checkpoint.key !== continuation.attempt.key ||
+      intent.key !== (packet.next ? request.nextBaseline[seal.result.receipt.outcome]?.key :
+        request.gate.checkpoint.key) || original?.reference?.key !== continuation.attempt.key ||
+      !original.reference.runId || original.reference.runId !== continuation.attempt.launch?.runId)
+    throw new StoreError("store-corrupt", "Close continuation source integrity mismatch");
+  const { key: workerKey, taskId } = continuation.attempt;
+  if (history?.key !== workerKey) history = undefined;
+  const prior = sources.slice(0, packet.input.seq - 1);
+  const captured = !prior.some(source => source.opKey === `operation:${workerKey}.baseline`);
+  verifyContinuationKnowledge(continuation, prior);
+  const ref = { seq: row.seq, digest: row.digest };
+  // Keep the closed decision through its own close replay. Once the captured
+  // successor has a W, replay resolves the predecessor via its committed close.
+  const worker = packet.next ? (() => {
+    const normalized = normalizedWorkerKnowledge(original.value.knowledge);
+    const decision = { ...original, value: closedWorkerDecision(original),
+      knowledgeRef: workerKnowledgeReference(original.reference, normalized, canonicalDigest) };
+    return activeWorkerKey === intent.key ? referenceClosedWorkerDecision(decision, ref) : decision;
+  })() : original;
+  continuationIntents(continuation, prior, request.gate.checkpoint);
+  const frame = source => {
+    const knowledge = source?.workerKnowledge;
+    return knowledge && Object.hasOwn(knowledge, workerKey)
+      ? { ...source, workerKnowledge: { ...knowledge,
+        [workerKey]: copyWorkerKnowledge(knowledge[workerKey], worker.value?.knowledge, sameOutputCopy) } }
+      : source;
+  };
   // A gate receipt may have been carried by a prior standalone admission.
   // Fold its evidence, never the prior admission envelope and its projection.
-  const { P: priorProjection, head: priorHead, storeId: priorStore, view, gates, ...receipt } = gate.result.receipt;
+  const { P: priorProjection, head: priorHead, storeId: priorStore, ...receipt } = gate.result.receipt;
   const resultReference = result => {
     if (!result) throw new StoreError("store-corrupt", "Missing close continuation ledger result");
     return Object.fromEntries(["taskId", "attempt", "sealed", "checkpoint", "ref"]
       .filter(key => result[key] !== undefined).map(key => [key, result[key]]));
   };
+  // The close receipt references every drained unit. Other tasks' knowledge stays
+  // in those verified rows; only live results need a drain projection.
+  const liveTasks = new Set([taskId, ...continuation.results.map(result => result.taskId)]);
   const drained = packet.ledgerRefs.flatMap(ref => resolve(ref, "ledger").entries)
-    .filter(entry => entry.kind === "unit").map(entry => ({
-      frame: Object.fromEntries(["reviewProjections", "workerKnowledge"]
-        .filter(key => entry.body.frame?.[key]).map(key => [key, entry.body.frame[key]])),
-      result: resultReference(entry.body.result), results: entry.body.results.map(resultReference),
-    }));
-  if (!continuation || request.gate.checkpoint.key !== continuation.attempt.key ||
-      intent.key !== (packet.next ? request.nextBaseline[seal.result.receipt.outcome]?.key :
-        request.gate.checkpoint.key) ||
-      gate.workerOriginal?.reference.key !== continuation.attempt.key)
-    throw new StoreError("store-corrupt", "Close continuation source integrity mismatch");
-  return { ref: { seq: row.seq, digest: row.digest }, intent: packet.attempt, checkpoint: intent,
-    ...continuation, requests: row.body.result.steps.find(step => step.operation === "nextRequests").result,
+    .filter(entry => entry.kind === "unit" && entry.loop === request.gate.checkpoint.loop &&
+      liveTasks.has(entry.body.taskId)).map(({ loop, body }) => {
+      const intentions = history?.facts.intentions ?? [];
+      const index = intentions.findIndex(intention => {
+        const record = intention.input?.record;
+        return intention.operation === "ledger" && record?.kind === "unit" && record.loop === loop &&
+          record.body.taskId === body.taskId && record.body.attempt === body.attempt;
+      });
+      const pending = intentions[index]?.input.record.body.frame;
+      const projected = Object.fromEntries(["reviewProjections", ...(body.taskId === taskId ? ["workerKnowledge"] : [])]
+        .filter(key => body.frame?.[key]).map(key => {
+          if (key === "workerKnowledge" && (packet.next || captured)) {
+            const last = continuation.taskState.last;
+            return [key, Object.fromEntries(Object.entries(body.frame[key]).map(([worker, knowledge]) => {
+              // Compaction needs every drained key, but only the live entry's value.
+              if (worker !== last?.knowledge?.key) return [worker, null];
+              const original = { key: last.ref.key, runId: last.ref.runId, sha256: last.ref.digest };
+              const reference = workerKnowledgeReference(original, knowledge, canonicalDigest);
+              resolveKnowledge(worker, reference, prior);
+              return [worker, reference];
+            }))];
+          }
+          const original = pending?.[key];
+          const resolved = key === "workerKnowledge" && original ? Object.fromEntries(Object.entries(original)
+            .map(([worker, value]) => [worker, resolveKnowledge(worker, value, prior)])) : original;
+          return [key, original !== undefined && canonicalDigest(resolved) === canonicalDigest(body.frame[key])
+            ? sameOutputCopy(original, ["baselineHistory", index, key], original) : body.frame[key]];
+        }));
+      return { frame: frame(projected), result: resultReference(body.result), results: body.results.map(resultReference) };
+    });
+  const requests = row.body.result.steps.find(step => step.operation === "nextRequests")?.result;
+  if (!Array.isArray(requests?.requests))
+    throw new StoreError("execute-continuation-integrity", "Missing committed close request page");
+  // A grouped baseline has no standalone history. Its close input already
+  // owns the exact prior task state and non-sealed results used by replay.
+  return { ref, intent: packet.attempt, checkpoint: intent,
+    ...continuation, taskFrame: frame(continuation.taskFrame),
+    ...(history ? { history: history.ref, results: sameOutputCopy(continuation.results, ["baselineHistory", "results"], history.facts.results),
+      taskState: sameOutputCopy(continuation.taskState, ["baselineHistory", "taskState"], history.facts.taskState) } :
+      captured && continuation.taskState?.last ? { taskState: sameOutputCopy(continuation.taskState, ["closeInput", "taskState"], continuation.taskState),
+        results: sameOutputCopy(continuation.results, ["closeInput", "results"], continuation.results),
+        closeInput: packet.input } : {}),
+    requests: summarizeRequestPage(requests, request.requests?.cursor ?? 0, canonicalDigest),
     // Repair diagnosis reads only these prefixes; the marker retains the original tails.
-    gate: { receipt: { ...receipt, gates: gates.map(gate => ({ ...gate, tail: gate.tail.slice(0, 128) })) },
+    gate: { receipt: closeGateWithoutView(receipt, definitions),
       contextPeak: gate.result.contextPeak }, seal: seal.result.receipt,
-    worker: gate.workerOriginal, drained };
+    worker, drained };
 }
 
 export function executeStore(root, invocation, writer = false, epoch = invocationStore.getStore()?.epoch ?? 0) {
@@ -584,9 +898,97 @@ export function executeStore(root, invocation, writer = false, epoch = invocatio
   return { store, scope, ...(writer ? { head } : {}) };
 }
 
-export function commitExecute(root, invocation, opKey, requestDigest, kind, body) {
+// Proposed rows used for sizing never leave this process. Reserve a full hash
+// and enough sequence digits for the grouped step marker before the receipt.
+export function proposedExecuteRow(rows, opKey, kind, body, offset = 1) {
+  const tip = rows.at(-1);
+  return {
+    scope: tip.scope, seq: tip.seq + offset, digest: "0".repeat(64), opKey, kind, body,
+  };
+}
+
+export function projectionWithRow(rows, opKey, kind, body, offset) {
+  return budgetProjection("baseline", () => executeProjection([...rows, proposedExecuteRow(rows, opKey, kind, body, offset)]));
+}
+
+export function validateWorkerLaunch(intent, P, view) {
+  const projection = shareCloseCheckpointAuthority(copyWorkerKnowledgePosts({ P }, sameOutputCopy).P);
+  if (P.control.operation?.operation === "selection") {
+    // The gate/close fold drops selection's planning context; the compact
+    // preview summaries still count toward the follow-on receipt.
+    const { loopSummaries, ...prompt } = projection.prompt;
+    assertWorkerLaunchBudget(intent.attempt, { ...projection, prompt }, view);
+  } else {
+    const gateWorkerCredit = continuationBytes(projection) - continuationBytes(referenceClosePredecessor(projection, intent.key));
+    assertWorkerLaunchBudget(intent.attempt, projection, view, gateWorkerCredit);
+  }
+}
+
+export function budgetProjection(op, project) {
+  try { return project(); }
+  catch (error) {
+    if (["Execute decision projection exceeds its transport budget", `Execute preview exceeds ${EXECUTE_PREVIEW_MAX} bytes`,
+      "Execute control projection exceeds 8192 bytes"].includes(error.message))
+      throwContinuationBudget(op, error.message);
+    throw error;
+  }
+}
+
+function validateExecuteAppend(rows, project, identity, validate) {
+  const row = rows.at(-1);
+  const { body, kind, opKey } = row;
+  const op = kind === "task-review-recovery" ? kind : kind === "intent" ? "baseline" :
+    kind === "operation" ? body.operation : kind === "receipt" ? body.result.operation ?? "drain" :
+      opKey.startsWith("worker-gate:") ? "gate" : kind;
+  if (kind === "intent" || op === "baseline" && kind === "operation")
+    assertAttemptBudget((kind === "intent" ? body : body.request.intent).attempt);
+  const P = budgetProjection(op, project);
+  // The grouped publisher checks the actual transport with staged rows; applying
+  // its operation-row reserve again would charge producer maxima on top of that.
+  if (kind === "receipt" && validate && ["selection", "advance"].includes(op)) {
+    validate(rows, P, identity);
+    return;
+  }
+  const closeGate = op === "close" && kind === "receipt"
+    ? body.result.steps.find(step => step.operation === "gate")?.result.receipt : undefined;
+  const shared = sharedCloseGate(P, closeGate);
+  let reserve = shared ? sharedCloseReserve(closeGate.view, shared) : undefined;
+  let projection = op === "gate" ? copyWorkerKnowledgePosts({ P, view: body.result?.view }, sameOutputCopy).P : P;
+  if (["gate", "close"].includes(op)) projection = shareCloseCheckpointAuthority(projection);
+  const execution = projection.prompt.execution;
+  const folded = execution?.foldedContinuation;
+  if (op === "close" && kind === "operation" && folded &&
+      execution.worker?.reference?.key === body.request.gate.checkpoint.key &&
+      folded.attempt.number + 1 === body.request.gate.checkpoint.attempt) {
+    // This row still carries the predecessor fold. The close receipt replaces
+    // it, so use the same replacement accounting as at the intent.
+    reserve = Math.max(0, successorCloseReserve(folded));
+  }
+  assertContinuationFits(op, projection, reserve);
+  if (op === "baseline" && kind === "operation") {
+    const intent = body.request.intent;
+    const launch = projectionWithRow(rows, `intent:${intent.key}`, "intent", intent);
+    validateWorkerLaunch(intent, launch, body.request.continuation?.view);
+  }
+  validate?.(rows, P, identity);
+}
+
+export function baselineHistory(row) {
+  if (row?.kind !== "operation" || row.body.operation !== "baseline") return undefined;
+  const request = row.body.request;
+  const packet = readContinuation(request.continuation);
+  const facts = baselineHistoryFacts(packet);
+  if (!facts) return undefined;
+  if (request.key !== `${packet.attempt.key}.baseline` || request.intent?.key !== packet.attempt.key ||
+      row.opKey !== `operation:${request.key}` || canonicalDigest({ operation: "baseline", ...request }) !== row.requestDigest)
+    throw new StoreError("execute-continuation-integrity", "Baseline history differs from its verified operation.");
+  return { key: packet.attempt.key, ref: { seq: row.seq, digest: row.digest, contentDigest: canonicalDigest(facts) }, facts };
+}
+
+export function commitExecute(root, invocation, opKey, requestDigest, kind, body, validate) {
   const { store, scope, head } = executeStore(root, invocation, true);
-  const saved = store.commit(scope, head, opKey, requestDigest, () => ({ kind, body }));
+  const saved = store.commit(scope, head, opKey, requestDigest, () => ({ kind, body }),
+    { validateAppend: (rows, project, identity) => validateExecuteAppend(rows, project, identity, validate) });
   if (saved.outcome === "superseded") throw new StoreError("superseded", "Execute scope was superseded.");
   if (!["appended", "replay"].includes(saved.outcome)) throw new Error(`Execute store ${saved.outcome}: ${opKey}`);
   return saved;
@@ -612,11 +1014,150 @@ export function admitExecuteRoot(root, invocation, admission) {
     "root-admission", admission);
 }
 
-export function committedIntent(intent, candidate) {
+export function committedIntent(intent, candidate, validate) {
   const bound = { ...intent, baseline: candidate };
   const saved = commitExecute(intent.association.root, intent.association.invocation, `intent:${intent.key}`,
-    canonicalDigest(bound), "intent", bound);
+    canonicalDigest(bound), "intent", bound, validate ?? ((rows, launch) => validateWorkerLaunch(intent, launch)));
   return { seq: saved.head.seq, digest: saved.head.hash };
+}
+
+// A slot's attempted intents form a contiguous prefix. The endpoint binds
+// the entire verified store prefix, not a lookup at the current tip.
+export function resolveSlotIntents(rows, through) {
+  const fail = () => { throw new StoreError("execute-continuation-integrity", "Committed slot intent reference integrity mismatch"); };
+  const endpoint = rows[through?.seq - 1];
+  if (!keys(through, "digest,seq") || !Number.isSafeInteger(through.seq) || through.seq < 1 ||
+      endpoint?.seq !== through.seq || endpoint.digest !== through.digest || endpoint.kind !== "intent")
+    fail();
+  const last = endpoint.body;
+  if (last?.version !== 2 || !last.association || !Object.hasOwn(last, "planRef")) fail();
+  const intents = [];
+  for (const row of rows.slice(0, through.seq)) {
+    if (row.kind !== "intent") continue;
+    const body = row.body;
+    if (body?.loop !== last.loop || body.cursor !== last.cursor) continue;
+    if (body.version !== 2 || body.taskId !== last.taskId || body.attempt !== intents.length + 1 ||
+        row.opKey !== `intent:${body.key}` || row.bodyDigest !== row.requestDigest ||
+        canonicalDigest(body.association ?? null) !== canonicalDigest(last.association) ||
+        !Object.hasOwn(body, "planRef") || canonicalDigest(body.planRef) !== canonicalDigest(last.planRef))
+      fail();
+    intents.push(body);
+  }
+  if (!intents.length || intents.length !== last.attempt) fail();
+  return intents;
+}
+
+export function resolveIntentSelection(rows, selection, position) {
+  const intents = resolveSlotIntents(rows, selection?.through);
+  const last = intents.at(-1);
+  if (position && (last.taskId !== position.taskId ||
+      last.loop !== position.loop || last.cursor !== position.cursor || last.attempt > position.attempt ||
+      canonicalDigest(last.association) !== canonicalDigest(position.association ?? null) ||
+      !Object.hasOwn(position, "planRef") || canonicalDigest(last.planRef) !== canonicalDigest(position.planRef)))
+    throw new StoreError("execute-continuation-integrity", "Committed intent belongs to a different slot");
+  if (!Object.hasOwn(selection, "keys")) return intents;
+  const byKey = new Map(intents.map(intent => [intent.key, intent]));
+  if (!Array.isArray(selection.keys) || !selection.keys.length ||
+      selection.keys.some((key, index) => !byKey.has(key) ||
+        index > 0 && byKey.get(key).attempt >= byKey.get(selection.keys[index - 1])?.attempt))
+    throw new StoreError("execute-continuation-integrity", "Committed intent selection integrity mismatch");
+  return selection.keys.map(key => byKey.get(key));
+}
+
+export function resolveSealerIntents(request) {
+  if (request.restoreSources === undefined || Array.isArray(request.restoreSources)) return request;
+  if (!keys(request.restoreSources, "keys,through"))
+    throw new StoreError("execute-continuation-integrity", "Invalid seal restoration intent reference");
+  const { intent } = request, { root, invocation } = intent.association;
+  const { store, scope } = executeStore(root, invocation, false, executeEpoch(invocation, intent.key));
+  const { records } = store.readRecords(scope, undefined, true);
+  return { ...request, restoreSources: resolveIntentSelection(records, request.restoreSources, intent) };
+}
+
+export function resolveRestoreIntents(source) {
+  if (!Object.hasOwn(source ?? {}, "through")) return source;
+  const { root, invocation, keys: sourceKeys } = source;
+  if (!keys(source, "invocation,keys,root,through") || root !== process.cwd() ||
+      typeof invocation !== "string" || !Array.isArray(sourceKeys) || typeof sourceKeys[0] !== "string")
+    throw new StoreError("execute-continuation-integrity", "Invalid restore intent reference");
+  const { store, scope } = executeStore(root, invocation, false, executeEpoch(invocation, sourceKeys[0]));
+  const { records } = store.readRecords(scope, undefined, true);
+  const intents = resolveIntentSelection(records, source);
+  if (intents[0].association.root !== root || intents[0].association.invocation !== invocation)
+    throw new StoreError("execute-continuation-integrity", "Restore intent reference identity mismatch");
+  return intents;
+}
+
+export function hasIntentReference(frame) {
+  return Object.hasOwn(frame?.intents ?? {}, "through");
+}
+
+function resolveFrameIntents(frame, rows, position) {
+  if (!keys(frame.intents, "through"))
+    throw new StoreError("execute-continuation-integrity", "Invalid committed frame intent reference");
+  const intents = resolveIntentSelection(rows, frame.intents, position);
+  const byKey = Object.fromEntries(intents.map(intent => [intent.key, intent]));
+  if (intents.at(-1).taskId !== frame.taskId || frame.sources?.some(key => !Object.hasOwn(byKey, key)))
+    throw new StoreError("execute-continuation-integrity", "Committed frame intent reference integrity mismatch");
+  return byKey;
+}
+
+export function continuationIntents(packet, rows, position) {
+  const frame = packet?.taskFrame;
+  if (!hasIntentReference(frame)) return frame?.intents;
+  const intents = resolveFrameIntents(frame, rows, position);
+  const { pauseSource, restore } = packet.attempt;
+  const ordered = Object.keys(intents);
+  const restoreKeys = restore && ordered.toReversed().filter(key => frame.sources?.includes(key));
+  if (ordered.length !== position.attempt - 1 ||
+      pauseSource && (!Object.hasOwn(intents, pauseSource.key) ||
+        path.join(position.association.root, ".pi/subagents/checkpoints", pauseSource.key, "pause.json") !==
+          pauseSource.confirmation?.checkpointRef) ||
+      restore && (!restoreKeys.length || canonicalDigest(restore.sourceKeys ?? null) !== canonicalDigest(restoreKeys)))
+    throw new StoreError("execute-continuation-integrity", "Committed continuation source intent integrity mismatch");
+  return intents;
+}
+
+const isKnowledgeReference = value => Object.hasOwn(value ?? {}, "original");
+function resolveKnowledge(key, value, rows) {
+  if (!isKnowledgeReference(value)) return value;
+  const { original, digest, handoff } = value;
+  const source = rows.findLast(row => row.kind === "marker" &&
+    row.body.workerOriginal?.reference?.key === key &&
+    row.body.workerOriginal.reference.runId === original?.runId &&
+    row.body.workerOriginal.reference.sha256 === original.sha256)?.body.workerOriginal;
+  const normalized = normalizedWorkerKnowledge(source?.value.knowledge);
+  if (original?.key !== key || !source || canonicalDigest(normalized) !== digest || normalized.handoff !== handoff)
+    throw new StoreError("execute-continuation-integrity", "Committed worker knowledge reference integrity mismatch");
+  return normalized;
+}
+
+function verifyContinuationKnowledge(packet, rows) {
+  const frames = [packet.taskFrame, ...(packet.intentions ?? []).flatMap(intention =>
+    intention.operation === "ledger" && intention.input.record.kind === "unit" ? [intention.input.record.body.frame] : [])];
+  for (const frame of frames)
+    for (const [key, value] of Object.entries(frame?.workerKnowledge ?? {})) resolveKnowledge(key, value, rows);
+}
+
+// Unit rows keep the historical full frame, knowledge and review-intent identities.
+export function resolveUnitIntents(record, rows) {
+  let frame = record?.kind === "unit" && record.body?.frame;
+  const knowledge = Object.entries(frame?.workerKnowledge ?? {});
+  if (knowledge.some(([, value]) => isKnowledgeReference(value))) {
+    frame = { ...frame, workerKnowledge: Object.fromEntries(knowledge.map(([key, value]) =>
+      [key, resolveKnowledge(key, value, rows)])) };
+    record = { ...record, body: { ...record.body, frame } };
+  }
+  if (!hasIntentReference(frame)) return record;
+  const intents = resolveFrameIntents(frame, rows);
+  const last = Object.values(intents).at(-1);
+  if (last.loop !== record.loop || last.attempt !== record.body.attempt ||
+      last.taskId !== record.body.taskId || last.key !== record.body.result.ref.key)
+    throw new StoreError("execute-continuation-integrity", "Unit intent reference integrity mismatch");
+  // Source-only interrupted attempts never had an admitted worker result.
+  const reviewed = new Set([last.attempt, ...record.body.results.map(result => result.attempt)]);
+  const reviewIntents = Object.values(intents).filter(intent => reviewed.has(intent.attempt)).map(intent => intent.key);
+  return { ...record, body: { ...record.body, frame: { ...frame, intents, reviewIntents } } };
 }
 
 export function committedSeal(request, receipt) {
@@ -637,7 +1178,10 @@ export function verifyLedger(root, invocation, expected, epoch = invocationStore
   validateExpected(expected);
   if (expected.count === 0) return [];
   const { store, scope } = executeStore(root, invocation, false, epoch);
-  const records = ledgerRecords(store.readRecords(scope).records).slice(0, expected.count);
+  return verifyLedgerRecords(ledgerRecords(store.readRecords(scope).records).slice(0, expected.count), expected);
+}
+
+function verifyLedgerRecords(records, expected) {
   for (let seq = 0; seq < records.length; seq++)
     validateRecord(records[seq], seq, seq === 0 ? null : ledgerDigest(records[seq - 1]));
   if (records.length !== expected.count || ledgerDigest(records.at(-1)) !== expected.head)
@@ -650,15 +1194,71 @@ export function loopSummaries(root, invocation, expected) {
   return summarizeLoops(verifyLedger(root, invocation, expected));
 }
 
+export function closingFinishKey(invocation, loop, complianceKey, epoch = invocationStore.getStore()?.epoch ?? 0) {
+  const base = complianceKey?.replace(/\.compliance$/, "") ??
+    `invoke-${invocation}${epoch ? `.e${epoch}` : ""}.l${loop}`;
+  return `${base}.finishDrain.drain`;
+}
+
+export function closingArchiveSource(rows, number) {
+  const row = rows.findLast(row => row.kind === "review-originals" && row.body.archiveSeed?.body?.number === number);
+  if (!row) return;
+  const { input, body } = row.body.archiveSeed;
+  const fields = closingArchiveFields(body);
+  return { input, fields, ref: { seq: row.seq, digest: row.digest, contentDigest: canonicalDigest(fields) } };
+}
+
+export function closingAdvancePacket(rows, P, identity, body) {
+  const entries = ledgerRecords(rows);
+  const ledger = { count: entries.length, head: ledgerDigest(entries.at(-1)) };
+  const tip = rows.at(-1);
+  const source = closingArchiveSource(rows, body.number);
+  let archive = { body };
+  if (source) {
+    if (canonicalDigest(closingArchiveFields(body)) !== source.ref.contentDigest)
+      throw new StoreError("execute-continuation-integrity", "Closing archive differs from its committed review seed.");
+    const { acceptanceHistory, finalAttempt, cancelledScope, ...inline } = body;
+    archive = { body: inline, source: source.ref };
+  }
+  return { head: { seq: tip.seq, hash: tip.digest }, storeId: identity.storeId,
+    P: { ...P, control: { ...P.control, ledger },
+      prompt: { ...P.prompt, admission: rows.find(row => row.kind === "root-admission")?.body,
+        closing: { ...archive, summaries: summarizeLoops(verifyLedgerRecords(entries, ledger)) } } } };
+}
+
+function validateClosingAdvanceArchive(rows, project, identity, invocation) {
+  const { body: closing, loop } = rows.at(-1).body.entries.at(-1);
+  if (closing?.kind !== "final" || !closing.observation) return;
+  if (closing.compliance?.original?.key) assertClosingComplianceBudget(closing.compliance);
+  const P = budgetProjection("advance", project);
+  const store = closingAdvancePacket(rows, P, identity, closing);
+  // Both closing outputs already include the array. Reserve the remaining room
+  // up to its cap without discounting actual bytes in a retained definition.
+  const acceptanceReserve = closing.acceptance === undefined ? 0 :
+    Math.max(0, FINAL_ACCEPTANCE_MAX - continuationBytes(closing.acceptance));
+  // Size the post-drain fold, not just the archive row's projection. The
+  // replay adds finishDrain, the whole archive, and the bounded summaries.
+  const finishKey = closingFinishKey(invocation, loop, closing.compliance?.original?.key);
+  const finish = proposedExecuteRow(rows, `loop-io:loop-io/receipts/${digest(finishKey)}/000000.json`,
+    "receipt", { key: finishKey, result: { invocation, steps: [] } });
+  const prefix = [...rows, finish];
+  const replay = budgetProjection("advance", () => executeProjection(prefix));
+  assertContinuationFits("advance", closingAdvancePacket(prefix, replay, identity, closing), acceptanceReserve);
+  // The live observer also emits the observation, summaries and a newline.
+  assertContinuationFits("advance", { ...closing.observation, ledger: store.P.control.ledger,
+    summaries: store.P.prompt.closing.summaries, store }, acceptanceReserve + 1);
+}
+
 /** Resolve the store prefix containing this exact published ledger anchor, not the tip. */
-export function ledgerProjection(root, invocation, expected) {
+export function ledgerProjection(root, invocation, expected, closing) {
   validateExpected(expected);
   const { store, scope } = executeStore(root, invocation);
   const row = store.readRecords(scope).records.find(row => row.kind === "ledger" &&
     row.body.entries.some(entry => entry.seq + 1 === expected.count &&
       ledgerDigest(entry) === expected.head));
   if (!row) throw new Error("Ledger head mismatch.");
-  const { identity, head, P } = store.read(scope, { seq: row.seq, hash: row.digest });
+  const { identity, head, P, records } = store.read(scope, { seq: row.seq, hash: row.digest });
+  if (closing) return closingAdvancePacket(records, P, identity, closing);
   return { storeId: identity.storeId, head, P };
 }
 
@@ -667,13 +1267,13 @@ export function summarizeLoops(records) {
   const bounded = value => {
     const text = typeof value === "string" ? value : JSON.stringify(value ?? null);
     // Bound encoded bytes too: escaped controls and multibyte text must fit stdout.
-    if (Buffer.byteLength(JSON.stringify(text)) <= 512) return text;
+    if (Buffer.byteLength(JSON.stringify(text)) <= LOOP_SUMMARY_TEXT_MAX) return text;
     const marker = " [truncated; see verified ledger]";
-    let limit = Math.min(text.length, 512);
-    while (Buffer.byteLength(JSON.stringify(text.slice(0, limit) + marker)) > 512) limit--;
+    let limit = Math.min(text.length, LOOP_SUMMARY_TEXT_MAX);
+    while (Buffer.byteLength(JSON.stringify(text.slice(0, limit) + marker)) > LOOP_SUMMARY_TEXT_MAX) limit--;
     return text.slice(0, limit) + marker;
   };
-  return records.filter(record => record.kind === "loop").slice(-3).map(record => {
+  return records.filter(record => record.kind === "loop").slice(-LOOP_SUMMARIES_MAX).map(record => {
     const body = record.body;
     const gate = body.finalAttempt?.gate;
     const receipt = gate?.receipt;
@@ -716,7 +1316,8 @@ export function verifyExecuteStoreForWrite(root, store = new PitakoStore(root), 
 
 /** Readers report ledger failures; only deterministic writers may quarantine. */
 export function isLedgerIntegrityError(error) {
-  return error?.code === "ENOENT" || error?.code === "store-corrupt" || /Ledger (?:publication conflict|head mismatch|spec (?:digest|origin) mismatch|has a gap|path traverses)|Invalid ledger record or chain link|Noncanonical ledger record/.test(error?.message ?? "");
+  return !isContinuationBudgetCode(error?.code) && (error?.code === "ENOENT" || error?.code === "store-corrupt" ||
+    /Ledger (?:publication conflict|head mismatch|spec (?:digest|origin) mismatch|has a gap|path traverses)|Invalid ledger record or chain link|Noncanonical ledger record/.test(error?.message ?? ""));
 }
 
 /** Bodies are explicit persisted projections owned by the workflow, never live runtime objects. */
@@ -724,6 +1325,11 @@ export function appendLedger(root, invocation, request) {
   if (!(keys(request, "expected,record,spec") || keys(request, "expected,record")) || !keys(request.record, "body,kind,loop") ||
       !["unit", "loop"].includes(request.record.kind) || !Number.isSafeInteger(request.record.loop) || request.record.loop < 1)
     throw new Error("Invalid ledger append request.");
+  if (request.record.kind === "unit" && (hasIntentReference(request.record.body?.frame) ||
+      Object.values(request.record.body?.frame?.workerKnowledge ?? {}).some(isKnowledgeReference))) {
+    const { store, scope } = executeStore(root, invocation);
+    request = { ...request, record: resolveUnitIntents(request.record, store.readRecords(scope).records) };
+  }
   const { expected, record } = request;
   validateExpected(expected);
   const records = verifyLedger(root, invocation, expected);
@@ -748,7 +1354,10 @@ export function appendLedger(root, invocation, request) {
     const current = ledgerRecords(rows);
     if (current.length !== expected.count) throw new Error("Ledger publication conflict.");
     return { kind: "ledger", body: { entries } };
-  });
+  }, { validateAppend: (rows, project, identity) => {
+    if (record.kind === "loop") validateClosingAdvanceArchive(rows, project, identity, invocation);
+    validateExecuteAppend(rows, project, identity);
+  } });
   if (saved.outcome === "superseded") throw new StoreError("superseded", "Execute scope was superseded.");
   if (!["appended", "replay"].includes(saved.outcome)) throw new Error(`Ledger publication conflict: ${saved.outcome}`);
   return { count: entry.seq + 1, head: digest(canonicalJSON(entry)) };

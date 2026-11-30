@@ -8,17 +8,20 @@ import type { createGitFake } from "./git-fake.ts";
 import { gitFakeBootstrap } from "./git-fake-env.ts";
 import { gitFakeFixture } from "./git-fake-fixture.ts";
 import { childResponse } from "./plan-execute-composition.ts";
-const { admitExecuteRoot, appendLedger, verifyLedger, loopSummaries, ledgerProjection, summarizeLoops, committedIntent, commitExecute, executeEpoch, executeScope, executeStore, withExecuteStore } =
+const { admitExecuteRoot, appendLedger, verifyLedger, loopSummaries, ledgerProjection, summarizeLoops, committedIntent, commitExecute, executeEpoch, executeScope, executeStore, resolveSealerIntents, withExecuteStore } =
   await import(path.resolve("skills/execute/ledger.mjs"));
-const { resolveStoredGroupedInput, recoverStoredWorker, receiptTransport, receiptData, transportOutput, commitStoredGate, commitFinalGate, publishFinalReview, commitTaskReviewContext, recordBaselineInput, closeContinuation, recordFinalDrainInput, retainSelectionRejection, replaySelectionRejection } = await import("../../skills/execute/loop-io.mjs");
+const { resolveStoredGroupedInput, recoverStoredWorker, receiptTransport, receiptData, transportOutput, commitStoredGate, commitFinalGate, publishFinalReview, commitTaskReviewContext, taskDeltaIntents, recordBaselineInput, closeContinuation, groupedBaselineBudget, recordFinalDrainInput, retainSelectionRejection, replaySelectionRejection } = await import("../../skills/execute/loop-io.mjs");
+const { commitRequestObservation } = await import(path.resolve("skills/execute/observe.mjs"));
 import { canonicalDigest, canonicalJSON as canonicalViewJSON } from "../../extensions/canonical.mjs";
+import { openSqliteSync } from "../../extensions/board/sqlite.ts";
 import { captureBaseline, captureCheckpoint } from "../../extensions/execute-checkpoint.ts";
 import { readExecuteIntentContext } from "../../extensions/execute-intent.ts";
-import { boundEpochAdvanceReplay, boundExecuteHostHalt, readExecuteAdmission, readExecuteSelectionReplay, readExecuteTimeoutProjection, readInitialAdvanceReplay } from "../../extensions/execute-progress.ts";
+import { A_max, CONTINUATION_BUDGET_CODE_PATTERN, CONTINUATION_BUDGET_PREFIX, isContinuationBudgetCode } from "../../skills/execute/budget.ts";
+import { boundClosingArchiveSource, boundEpochAdvanceReplay, boundExecuteBaselineHistory, boundExecuteHostHalt, readExecuteAdmission, readExecuteSelectionReplay, readExecuteTimeoutProjection, readInitialAdvanceReplay } from "../../extensions/execute-progress.ts";
 import { StoreError, type VerifiedStoreRecord } from "../../extensions/pitako-store.ts";
-import { boundRetainedAnalyses, earlyAnalysisReplayGap, retainedExecuteHalt } from "../../extensions/execute-retained.ts";
+import { boundRetainedAnalyses, earlyAnalysisReplayGap, earlyAnalysisReplayRole, retainedExecuteHalt } from "../../extensions/execute-retained.ts";
 import { checkoutEvidence, digest, inspectionSnapshot, specBinding, specChunks } from "../../extensions/spec-plans.ts";
-import { updateProgress, apply, reviewOriginals, readReviewOriginal, readWorkerOriginal, cancelledScope, readBacklog, readTaskGateWire } from "../../skills/execute/loop.ts";
+import { updateProgress, apply, reviewOriginals, readReviewOriginal, readWorkerOriginal, cancelledScope, readBacklog, readTaskGateWire, type GateResult, type Selection } from "../../skills/execute/loop.ts";
 import { closingCompliance, closingArchive, resolveClosingPublication } from "../../skills/execute/closing.mjs";
 import { reviewSynthesisScript } from "../../skills/review/synthesis.mjs";
 import { planConflictReason, checkpointMismatchReason, settledBarrier, inspectorConflictReason, viewOverflowReason, checkpointWitnessIssue, nativeReference } from "../../skills/execute/halt-evidence.mjs";
@@ -32,8 +35,19 @@ import { runWorkflowScript, type WorkflowScriptChildResult } from "../../node_mo
 import { pitakoAgentFamily, pitakoReviewerAgent } from "../../skills/agent-names.mjs";
 
 const executeSource = readFileSync(new URL("../../skills/execute/workflow.js", import.meta.url), "utf8");
-const reviewSource = readFileSync(new URL("../../skills/workflow-canonical.js", import.meta.url), "utf8") + "\n" +
-  reviewSynthesisScript + readFileSync(new URL("../../skills/review/workflow.js", import.meta.url), "utf8");
+const canonicalSource = readFileSync(new URL("../../skills/workflow-canonical.js", import.meta.url), "utf8");
+const reviewSource = canonicalSource + "\n" + reviewSynthesisScript +
+  readFileSync(new URL("../../skills/review/workflow.js", import.meta.url), "utf8");
+
+export function continuationCodec(script = executeContinuationScript()) {
+  return new Function(`${canonicalSource}
+${script}
+const config = { stateVersion: ${EXECUTE_STATE_VERSION} };
+const clone = value => JSON.parse(JSON.stringify(value));
+const text = value => typeof value === "string" && value.trim().length > 0;
+${executeSource.slice(executeSource.indexOf("function same("), executeSource.indexOf("// Pure policy:"))}
+return { encodeContinuation, decodeLoopIOOutput, admitTaskReviewProjection, StoreError };`)();
+}
 
 // Shared by tests/execute-workflow-*.test.ts. Mutable state lives in the per-file
 // factory below: each test file owns its roots and settlements, even when Bun
@@ -62,6 +76,8 @@ export function maximalCursor(schema: any): any {
   if (schema.type === "null") return null;
   if (schema.type === "string") {
     if (schema.pattern === "^[\\s\\S]*(?![\\s\\S])") return "界".repeat(schema.maxLength);
+    if (schema.pattern === CONTINUATION_BUDGET_CODE_PATTERN)
+      return CONTINUATION_BUDGET_PREFIX + "a".repeat(schema.maxLength - CONTINUATION_BUDGET_PREFIX.length);
     if (schema.pattern.includes("{8}")) return "ffffffff-ffff-ffff-ffff-ffffffffffff";
     if (schema.pattern.includes("{64}")) return "f".repeat(schema.maxLength);
     if (schema.pattern.includes("[^/")) return "\0".repeat(schema.maxLength - 2) + "/\0";
@@ -112,8 +128,10 @@ const task = (id: string, kind = "implementation") => ({ id, kind, goal: `Goal $
   dependsOn: [] as { taskId: string; reason: string }[],
   checks: [{ id: `${id}-check`, requirement: "spec:criterion-1", command: `bun test ${id}`, cwd: config.root }] });
 type FixtureOptions = { humanPosts?: any[]; metadataPadding?: number; taskCount?: number; findings?: boolean; readOnly?: boolean;
-  realCheckout?: boolean; retainSnapshots?: boolean; rawWorkerReceipts?: boolean;
-  gateTail?: (key: string, id: string) => string | undefined };
+  realCheckout?: boolean; retainSnapshots?: boolean; rawWorkerReceipts?: boolean; keepWalOpen?: boolean;
+  gateTail?: (key: string, id: string) => string | undefined;
+  boardAuthority?: string;
+  gatePosts?: (key: string, receipt: Record<string, unknown> & { gates: GateResult[] }) => unknown[] };
 type OwnedResources = { roots: string[]; settlements: Promise<unknown>[]; disposers: (() => void)[]; controlledProcesses: (() => Processes)[] };
 export function executeControllerFixture(fake?: ReturnType<typeof createGitFake>) {
   const owned: OwnedResources = { roots: [], settlements: [], disposers: [], controlledProcesses: [] };
@@ -155,7 +173,7 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
     if (!options.realCheckout) return copy(checkout);
     const { head, fingerprint } = checkoutEvidence(root); return { head, fingerprint };
   };
-  function controlledGate(key: string, id: string, pass: boolean, defaultTail: string) {
+  function controlledGate(key: string, id: string, pass: boolean, defaultTail: string): GateResult {
     const tail = options.gateTail?.(key, id);
     const logRef = tail === undefined ? `/native/gates/${key}/${id}.log`
       : executeStore(root, config.invocation).store.writeGateLog(Buffer.from(tail), Buffer.byteLength(tail));
@@ -170,6 +188,7 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
   const storage = new Map<string, any>(), native = new Map<string, Result>();
   const admittedCloses = new Map<string, string>();
   const snapshots: any[] = [];
+  let walReaderOpen = false;
   const publish = (request: any) => appendLedger(root, config.invocation, request);
   const summaries = (anchor: any) => loopSummaries(root, config.invocation, anchor);
   let saveObserver: ((value: any, bytes: number, serialized: string) => void) | undefined;
@@ -199,7 +218,7 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
     origin: { kind: "spec" as const, ref: "spec:criterion-1" }, specRefs: ["spec:criterion-1"], dependsOn: [],
     gates: [{ id: `${id}-check`, command: `bun test ${id}`, cwd: root, timeoutMs: 1800000 }], metric: null,
     parent: null, remaining: "", progress: { nonImproving: 0, last5: [] }, history: [] });
-  const plan = (loop = 1) => {
+  const plan = (loop = 1): Selection => {
     const existing = readBacklog(root, "spec").backlog;
     const tasks = existing?.tasks ?? Array.from({ length: options.taskCount ?? 1 }, (_, index) => backlogTask(`change${index + 1}`));
     return { select: tasks.find(t => t.status === "pending")?.id ?? null,
@@ -283,7 +302,15 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
       const storedInput = ["gate", "baseline"].includes(input.operation) && input.refs;
       if (storedInput) {
         const { operation, ...stored } = input;
-        input = { operation, ...resolveStoredGroupedInput(operation, stored) };
+        try {
+          input = { operation, ...resolveStoredGroupedInput(operation, stored) };
+          if (input.replay?.finalGate)
+            return { ...normalExternal(request), output: transportOutput(operation, input.replay) };
+        } catch (error) {
+          if (!(error instanceof StoreError)) throw error;
+          return { ...normalExternal(request), ok: false, results: [{ exitCode: 1 }],
+            output: JSON.stringify({ error: "loop-io", reason: error.message, code: error.code, recovery: error.recovery }) };
+        }
       }
       if (input.replay) {
         input = copy(input);
@@ -302,39 +329,39 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
         return { ...result, output: JSON.stringify(resolveStoredGroupedInput("gate", envelope).replay) };
       }
       if (input.operation === "taskDelta") {
-        let delta;
         if (!options.realCheckout) {
-          const touched = captures.has(input.intents.at(-1).key) ? ["src/change1.ts"] : [];
+          const touched = captures.has(taskDeltaIntents(input).at(-1)!.key) ? ["src/change1.ts"] : [];
           const scope = executeScope(input.invocation);
           const patch = "Controlled patch\n";
           const body = { patch, overflow: [] }, requestDigest = canonicalDigest(body);
           const record = touched.length ? commitExecute(root, input.invocation,
             `task-delta:${requestDigest}`, requestDigest, "task-delta", body) : null;
-          delta = { touched, netChanged: [], overflow: null, diff: record ? {
+          const delta = { touched, netChanged: [], overflow: null, diff: record ? {
             store: { storeId: record.identity.storeId, scope, seq: record.head.seq }, digest: record.head.hash,
             sha256: digest(patch), bytes: Buffer.byteLength(patch), lines: 1, omitted: 0,
           } : null };
+          return { ok: true, key: request.key, agent: request.agent, runId: `native-${request.key}`,
+            output: JSON.stringify(commitTaskReviewContext(input, delta)), results: [{ exitCode: 0 }] } as Result;
         }
-        else {
-          budget.counts.loopIO++;
-          // Keep the real cwd/operation boundary without cold Node TypeScript transformation per review.
-          const response = spawnSync(process.execPath, ["--eval", `
-            Bun.plugin({name:"controlled-typescript-loader",setup(build){
-              build.onLoad({filter:/\\/skills\\/execute\\/loader\\.mjs$/},()=>({contents:"",loader:"js"}));
-            }});
-            await import(${JSON.stringify(gitFakeBootstrap)});
-            const { taskDelta } = await import(${JSON.stringify(path.resolve("skills/execute/loop-io.mjs"))});
-            console.log(JSON.stringify(taskDelta(JSON.parse(await Bun.stdin.text()))));
-          `],
-            { cwd: root, env: process.env, input: request.task, encoding: "utf8" });
-          if (response.status !== 0) throw new Error(response.stdout + response.stderr);
-          delta = JSON.parse(response.stdout);
-        }
-        return { ok: true, key: request.key, agent: request.agent, runId: `native-${request.key}`,
-          output: JSON.stringify(commitTaskReviewContext(input, delta)), results: [{ exitCode: 0 }] } as Result;
+        budget.counts.loopIO++;
+        // Run the CLI in its real cwd without cold Node TypeScript transformation per review.
+        const response = spawnSync(process.execPath, ["--eval", `
+          Bun.plugin({name:"controlled-typescript-loader",setup(build){
+            build.onLoad({filter:/\\/skills\\/execute\\/loader\\.mjs$/},()=>({contents:"",loader:"js"}));
+          }});
+          await import(${JSON.stringify(gitFakeBootstrap)});
+          process.argv[1] = ${JSON.stringify(path.resolve("skills/execute/loop-io.mjs"))};
+          await import(process.argv[1]);
+        `],
+          { cwd: root, env: process.env, input: request.task, encoding: "utf8" });
+        if (response.status === null || !response.stdout)
+          throw new Error(String(response.error ?? response.stderr));
+        return { ...normalExternal(request), ok: response.status === 0,
+          output: response.stdout, results: [{ exitCode: response.status }] };
       }
       if (input.operation === "gate" && native.get(request.key)?.ok) return copy(native.get(request.key)!);
-      const view = { topicId: 1, authority: "spec and frozen amendments > DECISION > FINDING > HANDOFF; code wins over any map", posts: options.humanPosts ?? [], omitted: 0 };
+      const view = { topicId: 1, authority: options.boardAuthority ??
+        "spec and frozen amendments > DECISION > FINDING > HANDOFF; code wins over any map", posts: options.humanPosts ?? [], omitted: 0 };
       if (input.operation !== "gate") {
         try {
           if (input.operation === "reviewOriginals" && input.refs) {
@@ -408,12 +435,12 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
       const passed = gates.filter((gate: { status: string }) => gate.status === "pass").length;
       const progress = updateProgress(previous, { value: input.task.metric?.target ?? null,
         fingerprint: checkout.fingerprint, gatesPassed: passed, gatesTotal: input.task.gates.length }, input.task.metric?.target ?? null);
-      const value = { before: copy(checkout), after: copy(checkout), mutated: false,
+      const evidence = { before: copy(checkout), after: copy(checkout), mutated: false,
         ...(input.worker ? { workerOriginal: readWorkerOriginal(input).reference } : {}),
         gates,
         metric: input.task.metric ? { value: input.task.metric.target, error: null } : null,
-        progress, stalled: progress.nonImproving >= 3,
-        view };
+        progress, stalled: progress.nonImproving >= 3 };
+      const value = { ...evidence, view: { ...view, posts: options.gatePosts?.(request.key, evidence) ?? view.posts } };
       return { ok: true, key: request.key, agent: request.agent, runId: `native-${request.key}`,
         output: JSON.stringify(input.worker && !grouped ? commitStoredGate(
           Object.fromEntries(Object.entries(input).filter(([key]) => key !== "operation")), value) : value),
@@ -434,7 +461,7 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
           import ${JSON.stringify(gitFakeBootstrap)};
           import { sealCheckpointRequest } from ${JSON.stringify(path.resolve("extensions/execute-checkpoint.ts"))};
           console.log(JSON.stringify(sealCheckpointRequest(JSON.parse(await Bun.stdin.text()))));
-        `], { cwd: root, env: process.env, input: request.task, encoding: "utf8" });
+        `], { cwd: root, env: process.env, input: JSON.stringify(resolveSealerIntents(input)), encoding: "utf8" });
         if (response.status !== 0) throw new Error(response.stderr);
         observed = JSON.parse(response.stdout);
       }
@@ -455,19 +482,17 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
       const publication = raw.input ? resolveClosingPublication(root, raw) : raw;
       const { invocation, ...expected } = publication.expected;
       let observation = observationResponse ? observationResponse(request.key, { version: 1, ok: true, root, commonDir: metadata.commonDir, checkout: { ...checkout } }) : { version: 1, ok: true, root, commonDir: metadata.commonDir, checkout: { ...checkout } };
+      const body = { ...publication.body.record.body, observation };
       let ledger;
       try {
         ledger = observation.ok ? publish({ expected, ...publication.body,
-          record: { ...publication.body.record, body: { ...publication.body.record.body, observation } } }) : undefined;
+          record: { ...publication.body.record, body } }) : undefined;
       } catch (error) {
-        observation = { version: 1, ok: false, error: "ledger-integrity", reason: String(error), nextStep: "Human reconciliation required" };
+        observation = { version: 1, ok: false, reason: String(error), nextStep: "Human reconciliation required",
+          ...(error instanceof StoreError && isContinuationBudgetCode(error.code) ? { code: error.code } : { error: "ledger-integrity" }) };
       }
-      const store = ledger ? ledgerProjection(root, invocation, ledger) : undefined;
-      if (store && publication.body.record.body.kind === "final") {
-        store.P.control = { ...store.P.control, ledger };
-        store.P.prompt = { ...store.P.prompt, admission: publication.admission, closing: {
-          body: { ...publication.body.record.body, observation }, summaries: summaries(ledger) } };
-      }
+      const store = ledger ? ledgerProjection(root, invocation, ledger,
+        publication.body.record.body.kind === "final" ? body : undefined) : undefined;
       return { ok: true, key: request.key,
       agent: request.agent, runId: `native-${request.key}`, asyncDir: `/native/async/${request.key}`, artifactPaths: [],
       output: JSON.stringify({ ...observation, ...(ledger ? { ledger, summaries: summaries(ledger),
@@ -573,10 +598,9 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
       }
     }
     if (request.agent === "pitako.request-observer" && response.ok) {
-      const input = JSON.parse(request.task);
-      if (input.observation) commitExecute(root, config.invocation,
-        `requests:${input.observation.key}:${input.cursor}`, canonicalDigest(input),
-        "observation", { operation: "requests", result: JSON.parse(response.output!), observation: input.observation });
+      const { epoch, storeId, expectedHead, ...input } = JSON.parse(request.task);
+      const result = JSON.parse(response.output!);
+      if (result.ok === true) response.output = JSON.stringify(commitRequestObservation(root, input, result));
     }
     if (response.runId) native.set(response.runId, copy(response)); native.set(request.key, copy(response));
     return response;
@@ -642,6 +666,13 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
       let admissionReference: { seq: number; digest: string } | undefined;
       if (input.admission) {
         const saved = admitExecuteRoot(root, config.invocation, input.admission);
+        if (options.keepWalOpen && !walReaderOpen) {
+          // Long controller drives don't test last-close checkpoints. Leave each child
+          // transaction independent without forcing a WAL checkpoint on every child exit.
+          const reader = openSqliteSync(executeStore(root, config.invocation).store.file, { readOnly: true });
+          disposers.push(() => reader.close());
+          walReaderOpen = true;
+        }
         committedAdmission = saved.result;
         admissionReference = { seq: saved.head.seq, digest: saved.head.hash };
         input.admission = committedAdmission;
@@ -665,10 +696,13 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
           const response = await operation(call);
           if (!response.ok) throw response;
           value = JSON.parse(response.output!); groupSteps.set(intention.key, value);
-          if (intention.operation === "apply")
+          if (intention.operation === "apply") {
+            const current = readBacklog(root, data.specId);
             commitExecute(root, config.invocation, `loop-io:loop-io/${key}.drain/steps/${digest(intention.key)}/000000.json`,
               canonicalDigest(intention), "marker", { key: intention.key, operation: "apply", result: value,
-                resultDigest: canonicalDigest(value) });
+                resultDigest: canonicalDigest(value),
+                context: { tasks: current.backlog?.tasks ?? [], digest: current.digest, current: value.selected } });
+          }
         }
         results.set(intention.key, value);
         drained.push({ key: intention.key, operation: intention.operation, result: value });
@@ -719,13 +753,16 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
         task: JSON.stringify({ invocation: input.invocation, cursor: 0 }) } as Request);
       async function baseline(name: string, intent: any, eligible: boolean, details: any = {}) {
         const cancelled = requests.requests.some((entry: any) => entry.taskId === intent.taskId);
-        if (eligible && !cancelled && requests.next === null) {
+        const overLimit = name === "nextBaseline" && intent.attempt > A_max;
+        if (eligible && !cancelled && requests.next === null && !overLimit) {
+          groupedBaselineBudget(input.operation, input, name, intent, details, steps);
           const value = await step(name, io(`${intent.key}.baseline`, { operation: "baseline", intent }));
           Object.assign(steps.at(-1).result, { captured: true, ...details });
           return value;
         }
         steps.push({ key: `${key}.${name}`, operation: name, result: { captured: false, ...details,
-          ...(details.variant !== undefined ? { variant: null } : {}), reason: cancelled ? "cancelled" : "not-eligible" } });
+          ...(details.variant !== undefined ? { variant: null } : {}),
+          reason: cancelled ? "cancelled" : eligible && overLimit ? "attempt-limit" : "not-eligible" } });
       }
       if (input.operation === "selection" && input.baseline) await baseline("baseline", input.baseline, selected.selected?.id === input.baseline.taskId);
       let contextPeak: any;
@@ -737,7 +774,7 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
             gate.gates.some((result: any) => result.id === command.id && result.status === "pass")) ? "unit" : "pause";
         const sealed = await step("seal", { ...request, key: `${input.gate.checkpoint.key}.seal`,
           agent: "pitako.checkpoint-sealer",
-          task: JSON.stringify({ ...input.seal[kind], kind }) } as Request);
+          task: JSON.stringify(resolveSealerIntents({ ...input.seal[kind], kind })) } as Request);
         steps[steps.length - 2].result = { receipt: gate, contextPeak };
         steps.at(-1).result = { kind, workerStatus: input.gate.workerStatus, mutated: gate.mutated,
           after: gate.after, gate: { path: drain.path, digest: drain.digest }, receipt: sealed };
@@ -761,13 +798,13 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
         ...(input.operation === "close" ? { contextPeak } : {}),
       }, input.operation === "close" ? closeContinuation(input, steps) : undefined);
       const { projection, ...reference } = receipt;
-      return { ...normalExternal(request), output: input.operation === "close"
-        ? transportOutput("close", reference) : JSON.stringify(receipt) };
+      return { ...normalExternal(request), output: transportOutput(input.operation, reference) };
     } catch (error) {
       const failed = error as Result;
       return { ...normalExternal(request), ok: false, ...(failed.stopped ? { stopped: true } : {}),
         ...(failed.error ? { error: failed.error } : {}), results: [{ exitCode: 1 }],
-        output: failed.output ?? JSON.stringify({ error: "loop-io", reason: String(error) }) } as Result;
+        output: failed.output ?? JSON.stringify({ error: "loop-io", reason: String(error),
+          ...(error instanceof StoreError ? { code: error.code } : {}) }) } as Result;
     }
   }
   function normalExternal(request: Request): Result {
@@ -809,7 +846,8 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
       const synthesisHalt = cursor?.halt?.stage === "semantic-block" && cursor.action.key?.endsWith(".review.director-synthesis");
       retained = sealerHalt || gateHalt || finalReviewTimeout || retainedInspector || taskReviewIntention || timeoutProjection || synthesisHalt ||
         cursor?.halt?.stage === "task-review-model" && cursor.action.runId ||
-        closingInterruption || ["native-barrier", "native-permission"].includes(cursor?.halt?.stage)
+        closingInterruption || ["native-barrier", "native-permission"].includes(cursor?.halt?.stage) ||
+        cursor && earlyAnalysisReplayRole(cursor) === "review"
         ? boundRetainedAnalyses(root, metadata.commonDir, selected.source, selected.digest,
         config.preliminary.binding, { missionId: config.missionId, missionPath: config.missionPath,
           invocation: config.invocation, sourceRefs: [] }) : undefined;
@@ -834,14 +872,20 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
         digest(JSON.stringify([value.retainedAnalyses, value.retainedReferences])) } : value;
   }
   function workflowConfig(override: object) {
-    let observed;
+    let observed, baselineHistory, closingArchiveSource;
     try {
       const verifiedHostHalt = boundExecuteHostHalt(root, { ...config, amendments: [] });
       if (verifiedHostHalt) return { ...config, verifiedHostHalt, ...override };
       observed = admissionValue();
+      if (!observed.initialAdvance) {
+        baselineHistory = boundExecuteBaselineHistory(root, config, storage.get("pitako-execute"));
+        closingArchiveSource = boundClosingArchiveSource(root, config, storage.get("pitako-execute"));
+      }
     }
     catch { return { ...config, ...override }; } // Actual failure still occurs at the host boundary.
-    return { ...config, ...(observed.storeFailure ? { preliminaryStoreFailure: observed.storeFailure } : {}),
+    return { ...config, ...(baselineHistory ? { baselineHistory } : {}),
+      ...(closingArchiveSource ? { closingArchiveSource } : {}),
+      ...(observed.storeFailure ? { preliminaryStoreFailure: observed.storeFailure } : {}),
       ...(observed.initialAdvance && storage.get("pitako-execute")?.invocation === config.invocation
         ? { initialAdvance: observed.initialAdvance } : {}),
       ...(observed.recoveryDigest ? { recovery: {

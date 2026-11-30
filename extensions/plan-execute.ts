@@ -5,7 +5,7 @@ import { registerAgentViaEvents, type RuntimeAgentRegistration } from "pi-subage
 import { registerWorkflowResource, type WorkflowResourceRegistration } from "pi-subagents/workflow-resources";
 import { designatedWorkspace, executionAmendments, preliminarySpec, validatePlanId, validateSpec } from "./spec-plans.ts";
 import { boundRetainedAnalyses } from "./execute-retained.ts";
-import { boundEpochAdvanceReplay, boundExecuteHostHalt, boundExecuteTimeoutProjection } from "./execute-progress.ts";
+import { boundClosingArchiveSource, boundEpochAdvanceReplay, boundExecuteBaselineHistory, boundExecuteHostHalt, boundExecuteTimeoutProjection } from "./execute-progress.ts";
 import { PitakoStore, StoreError } from "./pitako-store.ts";
 import { EXECUTE_STATE_VERSION, executeContinuationScript, executionStatePath } from "./execute-state.ts";
 import { executeCursorValidationScript } from "./execute-cursor.ts";
@@ -94,7 +94,7 @@ export function executionResource(platform: NodeJS.Platform = process.platform) 
     const context = { missionId: args.missionId, missionPath: args.missionPath, invocation: args.invocation, sourceRefs, amendments };
     // Preliminary synchronous discovery is data capture, not native admission.
     const preliminary = preliminarySpec(root, args.id, args.source as string | undefined);
-    let recovery, timeoutRecovery, verifiedHostHalt, initialAdvance;
+    let recovery, timeoutRecovery, verifiedHostHalt, initialAdvance, baselineHistory, closingArchiveSource;
     let preliminaryStoreFailure;
     try {
       verifiedHostHalt = boundExecuteHostHalt(preliminary.root, context);
@@ -103,6 +103,10 @@ export function executionResource(platform: NodeJS.Platform = process.platform) 
         recovery = boundRetainedAnalyses(preliminary.root, preliminary.commonDir, preliminary.source,
           preliminary.digest, preliminary.binding, context);
         timeoutRecovery = boundExecuteTimeoutProjection(preliminary.root, context);
+        if (!initialAdvance) {
+          baselineHistory = boundExecuteBaselineHistory(preliminary.root, context);
+          closingArchiveSource = boundClosingArchiveSource(preliminary.root, context);
+        }
       }
     } catch (error) {
       // The native inspector reports the observation; only a deterministic writer may recover.
@@ -116,6 +120,8 @@ export function executionResource(platform: NodeJS.Platform = process.platform) 
     inspections.push(...[1, 2].map(retry => ({ ...inspections[0]!, key: `inspect-initial.r${retry}` })));
     const config = { root: preliminary.root, id: args.id, invocation: args.invocation, missionId: args.missionId, missionPath: args.missionPath, sourceRefs, amendments, inspections, preliminary, ...(recovery ? { recovery } : {}), ...(timeoutRecovery ? { timeoutRecovery } : {}), ...(verifiedHostHalt ? { verifiedHostHalt } : {}),
       ...(initialAdvance ? { initialAdvance } : {}),
+      ...(baselineHistory ? { baselineHistory } : {}),
+      ...(closingArchiveSource ? { closingArchiveSource } : {}),
       ...(preliminaryStoreFailure ? { preliminaryStoreFailure } : {}),
       // Derived from the same bytes the root binds at admission; advisory only.
       originalProblem: validateSpec(preliminary.content, args.id),
