@@ -43,11 +43,24 @@ export function checkpointWitnessIssue(witness, expected) {
 }
 
 export function checkpointMismatchReason(paths) {
-  const details = paths.map(entry =>
-    `${entry.path}: journaled sha256 ${entry.journaled ?? "absence"}, actual sha256 ${entry.actual ?? "absence"}, last step partially applied: ${entry.partiallyApplied}`).join("; ");
+  const octal = mode => mode == null ? "unknown" : `0${mode.toString(8).padStart(3, "0")}`;
+  // Show known mode changes before a long bytes-only entry can fill the excerpt.
+  const hasModeChange = entry => entry.journaledMode != null && entry.actualMode != null &&
+    entry.journaledMode !== entry.actualMode;
+  const details = [...paths].sort((left, right) => Number(hasModeChange(right)) - Number(hasModeChange(left))).map(entry => {
+    const modeChange = entry.journaledMode !== entry.actualMode
+      ? `mode ${octal(entry.journaledMode)} → ${octal(entry.actualMode)} at ` : "";
+    return `${modeChange}${entry.path}: journaled sha256 ${entry.journaled ?? "absence"}, actual sha256 ${entry.actual ?? "absence"}, last step partially applied: ${entry.partiallyApplied}`;
+  }).join("; ");
   const diagnostic = details.length > 300 ? `${details.slice(0, 300).toWellFormed()}…` : details;
-  return `Checkpoint journal integrity conflict: ${diagnostic}.
-Return the files to their journaled bytes before starting a new invocation.`;
+  // Legacy halt digests include the exact reason text.
+  if (paths.every(entry => entry.journaledMode === undefined))
+    return `Checkpoint journal integrity conflict: ${diagnostic}.\nReturn the files to their journaled bytes before starting a new invocation.`;
+  const modes = [...new Set(paths.flatMap(entry => entry.journaledMode == null ? [] : [octal(entry.journaledMode)]))];
+  const restore = modes.length ? `Restore the journaled bytes and mode (${modes.join(", ")}) before starting a new invocation.` : "";
+  const inspect = paths.some(entry => entry.journaledMode == null)
+    ? "Inspect the checkpoint journal for paths without a journaled mode before starting a new invocation." : "";
+  return `Checkpoint journal integrity conflict: ${diagnostic}.\n${[restore, inspect].filter(Boolean).join(" ")}`;
 }
 
 /** Project native references without retaining output bodies. */

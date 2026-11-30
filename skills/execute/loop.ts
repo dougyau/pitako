@@ -12,7 +12,7 @@ import { MAX_GATE_LOG_BYTES, PitakoStore, StoreError } from "../../extensions/pi
 import { pitakoAgentFamily } from "../agent-names.mjs";
 import { openBoard, viewEntry, viewBudget, GATE_RESERVE, BINDING_BAND_BYTES, BOARD_VIEW_AUTHORITY, type Board, type Post } from "../../extensions/board/store.ts";
 import { ACCEPTANCE_HISTORY_ENTRIES_MAX, ACCEPTANCE_HISTORY_MAX, CANCELLED_SCOPE_MAX, COMPLETED_TASKS_MAX, GATE_TASK_MAX, GROUPED_BOARD_VIEW_MAX,
-  SELECTED_TASK_MAX, W_MAX, assertFinalAcceptanceBudget, decodeExecuteColumn, isContinuationBudgetCode, packTaskProgress, readPackedTaskProgress, selectedTaskBudgetBytes, throwContinuationBudget } from "./budget.ts";
+  SELECTED_TASK_MAX, W_MAX, assertFinalAcceptanceBudget, assertFinalAcceptanceSelectionBudget, decodeExecuteColumn, isContinuationBudgetCode, packTaskProgress, readPackedTaskProgress, selectedTaskBudgetBytes, throwContinuationBudget } from "./budget.ts";
 
 const require = createRequire(import.meta.url);
 const { canonicalDigest } = require("../../extensions/canonical.mjs") as { canonicalDigest(value: unknown): string };
@@ -52,11 +52,12 @@ export type Change = { kind: "add"; task: Task; reason: string } |
 export type Selection = { select: string | null; changes: Change[]; reason: string; acceptance?: Backlog["acceptance"] };
 export type BoardView = { topicId: number; authority: string; posts: (Pick<Post, "id" | "type" | "content" | "metadata"> & Partial<Pick<Post, "author" | "createdAt">>)[]; omitted: number };
 export type GateResult = { id: string; status: "pass" | "fail" | "timeout" | "error"; exit: number | null; ms: number; tail: string; logRef: string };
-export type FinalAcceptance = { loop: number; gateKey: string; candidate: { head: string; fingerprint: string };
+type AcceptanceGateRef = { loop: number; gateKey: string };
+export type FinalAcceptance = AcceptanceGateRef & { candidate: { head: string; fingerprint: string };
   exec: Command[]; results: GateResult[] };
 export type GateReceipt = { before: Pick<ReturnType<typeof checkoutEvidence>, "head" | "fingerprint">; after: Pick<ReturnType<typeof checkoutEvidence>, "head" | "fingerprint">;
   mutated: boolean; gates: GateResult[]; metric: { value: number | null; error: string | null; logRef: string } | null;
-  progress: Progress; stalled: boolean; contextPeak?: number | null; view: BoardView; reused?: { loop: number; gateKey: string };
+  progress: Progress; stalled: boolean; contextPeak?: number | null; view: BoardView; reused?: AcceptanceGateRef; rerunOf?: AcceptanceGateRef;
   workerOriginal?: { key: string; runId: string; path: string; sha256: string } };
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
@@ -173,7 +174,6 @@ export function validateBacklog(value: unknown): asserts value is Backlog {
     command(c, false);
     assert(c.exception === undefined || record(c.exception) && Number.isSafeInteger(c.exception.humanRef) && Number(c.exception.humanRef) > 0 && text(c.exception.reason), "Invalid acceptance exception: expected positive humanRef and reason");
   });
-  assertFinalAcceptanceBudget("backlog", value.acceptance);
   assert(Array.isArray(value.acceptanceHistory), "Invalid acceptanceHistory");
   validateAcceptanceHistoryBudget(value.acceptanceHistory);
   for (const entry of value.acceptanceHistory) assert(record(entry) && text(entry.invocation) && Number.isSafeInteger(entry.loop) && Number(entry.loop) >= 1 &&
@@ -306,6 +306,7 @@ export async function prepare(input: { root: string; specId: string; previousCon
     view: boardView(board, workspace, topicId, { taskId: input.taskId, doneTaskIds: state.backlog?.tasks.filter(t => t.status === "done").map(t => t.id) }), lastConfirmedUnit }));
 }
 function selectTask(backlog: Backlog, selected: string | null, currentHumanIds?: number[] | null) {
+  assertFinalAcceptanceSelectionBudget(backlog.acceptance);
   if (selected === null) { assert(!backlog.tasks.some(t => t.status === "pending" || t.status === "blocked"), "Invalid final selection: unfinished tasks remain"); assert(backlog.acceptance.length > 0, "Final phase requires non-empty acceptance commands"); validateAcceptanceExceptions(backlog.acceptance, currentHumanIds); return null; }
   const task = backlog.tasks.find(t => t.id === selected);
   assert(task && task.status === "pending", "Selected task must be pending");
@@ -795,21 +796,27 @@ export async function gate(input: GateInput, finalRequest?: { digest: string; pr
   }
   const before = cached?.before ?? current;
   const reuse = input.reuse;
-  const reused = !cached && input.task.id === "final-acceptance" && !input.task.metric && reuse &&
+  const qualifiesForReuse = !cached && input.task.id === "final-acceptance" && !input.task.metric && reuse &&
     Number.isSafeInteger(reuse.loop) && reuse.loop > 0 && reuse.loop < input.loop && text(reuse.gateKey) &&
     reuse.candidate?.head === before.head && reuse.candidate?.fingerprint === before.fingerprint &&
     Array.isArray(reuse.exec) && canonicalDigest(executed(reuse.exec)) === canonicalDigest(executed(input.task.gates));
+  let reused = cached?.reused, rerunOf = cached?.rerunOf;
   if (cached) gates.push(...structuredClone(cached.gates));
-  else if (reused) {
+  else if (qualifiesForReuse) {
     assert(Array.isArray(reuse.results) && reuse.results.length === input.task.gates.length &&
       reuse.results.every((result, index) => result.id === input.task.gates[index]?.id &&
         ["pass", "fail", "timeout", "error"].includes(result.status) && (result.exit === null || Number.isInteger(result.exit)) &&
         Number.isFinite(result.ms) && result.ms >= 0 && typeof result.tail === "string" && text(result.logRef)), "Invalid reused acceptance results");
-    gates.push(...structuredClone(reuse.results));
+    const source = { loop: reuse.loop, gateKey: reuse.gateKey };
+    if (reuse.results.every(result => result.status === "pass" && result.exit === 0)) {
+      reused = source;
+      gates.push(...structuredClone(reuse.results));
+    } else rerunOf = source;
   }
   let metric: GateReceipt["metric"] = cached?.metric ?? null;
-  if (cached || reused) {
-    const refs = [...gates.map(g => g.logRef), ...(metric ? [metric.logRef] : [])];
+  const priorGates = cached?.gates ?? (qualifiesForReuse ? reuse.results : undefined);
+  if (priorGates) {
+    const refs = [...priorGates.map(g => g.logRef), ...(metric ? [metric.logRef] : [])];
     for (const ref of new Set(refs)) store.verifyGateLogForWrite(ref, scope);
   }
   if (!cached && input.task.metric) {
@@ -830,7 +837,7 @@ export async function gate(input: GateInput, finalRequest?: { digest: string; pr
       after: { head: after.head, fingerprint: after.fingerprint }, mutated, gates, metric, progress, contextPeak, stalled: progress.nonImproving >= 3,
       ...(original ? { workerOriginal: original.reference } : {}),
       view: boardView(board, workspace, topicId, { taskId: input.task.id }),
-      ...(cached?.reused ? { reused: cached.reused } : reused ? { reused: { loop: reuse.loop, gateKey: reuse.gateKey } } : {}) };
+      ...(reused ? { reused } : {}), ...(rerunOf ? { rerunOf } : {}) };
     // Keep the full diagnostic even when the wire representation needs smaller tails/views.
     const diagnostic = { ...receipt, gates: finalRequest ? structuredClone(gates) : gates, before, after,
       identity: { ...identityInput, after: receipt.after } };

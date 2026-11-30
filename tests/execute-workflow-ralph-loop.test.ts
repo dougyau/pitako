@@ -11,14 +11,14 @@ import { realCheckoutCompositionFixture } from "./fixtures/plan-execute-composit
 import { expectProcessBudget } from "./fixtures/process-budget.ts";
 import { PitakoStore } from "../extensions/pitako-store.ts";
 import { openSqliteSync } from "../extensions/board/sqlite.ts";
-import { openBoard } from "../extensions/board/store.ts";
+import { BINDING_BAND_BYTES, GATE_RESERVE, openBoard, viewBudget, viewEntry } from "../extensions/board/store.ts";
 import { repositoryIdentity } from "../extensions/board/workspace.ts";
 import { appendExecuteTodoRecords } from "../extensions/execute-todo-projection.ts";
 import { MAX_SPEC_BYTES, SPEC_SECTIONS, inspectionSnapshot, validateSpec } from "../extensions/spec-plans.ts";
 import { canonicalDigest, canonicalJSON, sha256 } from "../extensions/canonical.mjs";
 import { executeStore } from "../skills/execute/ledger.mjs";
 import { resolveStoredGroupedInput, commitFinalGate, commitStoredGate } from "../skills/execute/loop-io.mjs";
-import { ACCEPTANCE_HISTORY_MAX, FINAL_ACCEPTANCE_MAX, REQUEST_PAGE_MAX, continuationBytes } from "../skills/execute/budget.ts";
+import { ACCEPTANCE_HISTORY_MAX, FINAL_ACCEPTANCE_COUNT_MAX, FINAL_ACCEPTANCE_ID_BYTES_MAX, FINAL_ACCEPTANCE_MAX, REQUEST_PAGE_MAX, continuationBytes } from "../skills/execute/budget.ts";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
 
 const acceptanceComposition = realCheckoutCompositionFixture();
@@ -1161,43 +1161,85 @@ test.each(["pass", "fail", "timeout", "error", "superseded", "blocking-failure"]
 
 
 const finalGates = (host: ReturnType<typeof fixture>) => host.calls.filter(isFinalGate);
-function repeatedAcceptanceFixture() {
+const acceptanceSource = { loop: 1, gateKey: "invoke-human-1.l1.acceptance.gate" };
+const rerunGateKey = "invoke-human-1.l3.acceptance.gate";
+// Leave room for the initial failing shell to exit even under parallel load.
+const rerunTimeoutMs = 1_000;
+function repeatedAcceptanceFixture(mode: string) {
   const humanPosts: any[] = [];
-  const host = fixture(undefined, { realCheckout: true, taskCount: 0, humanPosts }); host.setLimit(5);
-  let allowException = false;
-  host.setRespond((request, normal) => {
+  const host = fixture(undefined, { realCheckout: true, taskCount: 0, humanPosts, findings: mode === "pass" });
+  host.setLimit(mode === "pass" ? 5 : 3);
+  const rerunCommand = mode === "pass" ? "true" : mode === "mutated" ? "echo changed > candidate-drift; false"
+    : mode === "timeout" ? 'if test ! -f .pi/suite-timed-out; then : > .pi/suite-timed-out; kill -STOP "$$"; fi' : "false";
+  const command = `echo run >> .pi/suite-runs; if test ! -f .pi/suite-started; then
+    : > .pi/suite-started; echo first; exit 1; fi; echo rerun; ${rerunCommand}`;
+  host.setRespond(async (request, normal) => {
     const checkout = acceptanceCheckout(host, request);
     if (checkout) return checkout;
-    // This fixture asserts real acceptance commands/log reuse, not product edits.
     if (request.agent === "pitako.worker")
       return host.result(request, { status: "complete", work: "No product changes", remaining: [] });
+    // Legacy stdout is supplied by the fixture's pre-upgrade gate double only.
+    if (mode !== "legacy" && isFinalGate(request)) {
+      const { operation, ...input } = JSON.parse(request.task);
+      const receipt = await runGate({ ...input, dbPath: `${host.root}/.pi/final-gate-board.db` },
+        { digest: canonicalDigest(input), producer: request.key });
+      if (mode === "excepted") receipt.view.posts = [...humanPosts];
+      return { ok: true, key: request.key, agent: request.agent, runId: `native-${request.key}`,
+        output: JSON.stringify(receipt), results: [{ exitCode: 0 }] } as Result;
+    }
     const result = normal();
-    if (request.agent === "pitako.execution-director" && (request.key.includes(".l1.") || allowException))
+    const allowException = mode === "excepted" && request.key === "invoke-human-1.l3.director";
+    if (allowException) humanPosts.push({ id: 42, type: "HUMAN", content: "Suite may fail",
+      metadata: { quote: "Suite may fail", saidAt: "2026-11-08" } });
+    if (request.agent === "pitako.execution-director" && (request.key.includes(".l1.") || allowException)) {
       result.structuredOutput.acceptance = [
         { id: "blocking", command: "true", cwd: "." },
-        { id: "suite", command: "echo run >> .pi/suite-runs; false", cwd: ".",
+        { id: "suite", command, cwd: ".", ...(mode === "timeout" ? { timeoutMs: rerunTimeoutMs } : {}),
           ...(allowException ? { exception: { humanRef: 42, reason: "Human permits suite failure" } } : {}) },
       ];
+    }
+    if (mode === "pass" && request.key === "invoke-human-1.l3.review.director-synthesis") {
+      result.structuredOutput.screening.verdict = "material-gaps";
+      result.structuredOutput.screening.reason = "Required behavior missing";
+      result.structuredOutput.screening.assessments[0].material = true;
+    }
     return result;
   });
-  return { host, authorizeException: () => {
-    allowException = true;
-    humanPosts.push({ id: 42, type: "HUMAN", content: "Suite may fail", metadata: { quote: "Suite may fail", saidAt: "2026-11-08" } });
-  } };
+  return host;
 }
 
-test("fresh then reused acceptance failure halts with original logs and relaunch re-finishes unchanged", async () => {
-  const { host } = repeatedAcceptanceFixture();
-  const output = await host.execute();
+function committedFinalReceipt(host: ReturnType<typeof fixture>, key: string) {
+  return storeBody<{ receipt: Awaited<ReturnType<typeof runGate>> }>(committed(host).records
+    .find(row => row.opKey === `final-gate:${key}`)?.body).receipt;
+}
+
+function cutAfterRerun(host: ReturnType<typeof fixture>) {
+  host.setFailSave(value => value.action?.opKey === rerunGateKey &&
+    committed(host, value).records.at(-1)?.opKey === `final-gate:${rerunGateKey}`);
+}
+
+test.each(["fail", "post-gate-cut"])("fresh acceptance rerun failure durably halts without a third run: %s", async mode => {
+  const host = repeatedAcceptanceFixture(mode);
+  if (mode === "post-gate-cut") cutAfterRerun(host);
+  let output = await host.execute();
+  if (mode === "post-gate-cut") {
+    expect(output.reason).toContain("Essential persistence failed");
+    expect(readFileSync(`${host.root}/.pi/suite-runs`, "utf8")).toBe("run\nrun\n");
+    host.setFailSave(undefined);
+    output = await host.execute();
+    expect(host.launches.filter(call => call.key === `${rerunGateKey}.r1`)).toHaveLength(1);
+  }
   expect(output.status, output.reason).toBe("blocked");
   expect(output.loopReport?.halt?.code, output.reason).toBe("repeat-acceptance");
   const record = JSON.parse(finalGates(host)[1]!.task).reuse;
-  expect(record).toMatchObject({ loop: 1, gateKey: "invoke-human-1.l1.acceptance.gate" });
+  expect(record).toMatchObject(acceptanceSource);
   expect(Object.keys(record).sort()).toEqual(["candidate", "exec", "gateKey", "loop", "results"]);
-  expect(finalGates(host)).toHaveLength(2);
-  expect(JSON.parse(finalGates(host)[1]!.task).reuse).toEqual(record);
-  expect(readFileSync(`${host.root}/.pi/suite-runs`, "utf8")).toBe("run\n");
-  expect(output.reason).toContain(record.results[1].logRef);
+  const receipt = committedFinalReceipt(host, rerunGateKey);
+  expect(receipt.rerunOf).toEqual(acceptanceSource);
+  expect(receipt).not.toHaveProperty("reused");
+  expect(receipt.gates[1]!.logRef).not.toBe(record.results[1].logRef);
+  expect(output.reason).toContain("still fails after a fresh rerun");
+  expect(output.reason).toContain(receipt.gates[1]!.logRef);
   const calls = host.calls.length, hostCalls = host.hostCalls.length;
   const replay = await host.execute();
   expect(replay.status).toBe("blocked");
@@ -1206,9 +1248,121 @@ test("fresh then reused acceptance failure halts with original logs and relaunch
   expect(host.hostCalls.slice(hostCalls)).toEqual(["inspect-initial"]);
   expect(replay.loopReport.halt).toEqual(output.loopReport.halt);
   expect(host.current().budget.consumedLoops).toBe(3);
+  expect(readFileSync(`${host.root}/.pi/suite-runs`, "utf8")).toBe("run\nrun\n");
 });
 
+test("passing rerun recovers early review and is reusable by the next final selection", async () => {
+  const host = repeatedAcceptanceFixture("pass");
+  host.setFailSave(value => value.action?.key === "invoke-human-1.l3.review.director-prepare" && Boolean(value.action.runId));
+  expect((await host.execute()).reason).toContain("Essential persistence failed");
+  expect(host.current().action.key).toBe("invoke-human-1.l3.review.director-prepare");
+  expect(committedFinalReceipt(host, rerunGateKey)).toMatchObject({ rerunOf: acceptanceSource,
+    gates: [expect.objectContaining({ status: "pass" }), expect.objectContaining({ status: "pass" })] });
+  host.setFailSave(undefined);
+  const output = await host.execute();
+  expect(output.status, output.reason).toBe("complete");
+  expect(host.launches.filter(call => call.key === `${rerunGateKey}.r1`)).toHaveLength(1);
+  expect(JSON.parse(finalGates(host).at(-1)!.task).reuse).toMatchObject({ loop: 3, gateKey: rerunGateKey });
+  expect(committedFinalReceipt(host, "invoke-human-1.l5.acceptance.gate").reused).toEqual({ loop: 3, gateKey: rerunGateKey });
+  expect(readFileSync(`${host.root}/.pi/suite-runs`, "utf8")).toBe("run\nrun\n");
+});
 
+test.each(["excepted", "mutated"])("fresh acceptance rerun keeps %s verdict semantics", async mode => {
+  const host = repeatedAcceptanceFixture(mode);
+  const output = await host.execute();
+  const receipt = committedFinalReceipt(host, rerunGateKey);
+  expect(receipt.rerunOf).toEqual(acceptanceSource);
+  expect(receipt.gates[1]!.status).toBe("fail");
+  expect(receipt.mutated).toBe(mode === "mutated");
+  expect(output.status, output.reason).toBe(mode === "excepted" ? "complete" : "partial");
+  if (mode === "excepted") expect(output.exceptions).toEqual([expect.objectContaining({ id: "suite", humanRef: 42 })]);
+  else expect(output.loopReport?.halt).toBeFalsy();
+  expect(readFileSync(`${host.root}/.pi/suite-runs`, "utf8")).toBe("run\nrun\n");
+});
+
+test("fresh acceptance rerun timeout survives interruption and renews without reuse", async () => {
+  const host = repeatedAcceptanceFixture("timeout");
+  cutAfterRerun(host);
+  expect((await host.execute()).reason).toContain("Essential persistence failed");
+  expect(readFileSync(`${host.root}/.pi/suite-runs`, "utf8")).toBe("run\nrun\n");
+  host.setFailSave(undefined);
+  const first = await host.execute();
+  expect(first.status, first.reason).toBe("partial");
+  expect(first.loopReport.halt).toMatchObject({ code: "timeout", class: "final-acceptance", launchedMs: rerunTimeoutMs });
+  expect(committedFinalReceipt(host, rerunGateKey)).toMatchObject({ rerunOf: acceptanceSource,
+    gates: [expect.objectContaining({ status: "pass" }), expect.objectContaining({ status: "timeout" })] });
+  const retained = await host.execute();
+  expect(retained.loopReport?.halt, retained.reason).toEqual(first.loopReport.halt);
+  expect(readFileSync(`${host.root}/.pi/suite-runs`, "utf8")).toBe("run\nrun\n");
+  const output = await host.execute({ timeouts: { gateFloorMs: 2 * rerunTimeoutMs } });
+  expect(output.status, output.reason).toBe("complete");
+  const renewal = finalGates(host).at(-1)!;
+  expect(renewal.key).toBe("invoke-human-1.l3.acceptance.g2.gate");
+  expect(JSON.parse(renewal.task)).not.toHaveProperty("reuse");
+  expect(committedFinalReceipt(host, renewal.key)).not.toHaveProperty("rerunOf");
+  expect(readFileSync(`${host.root}/.pi/suite-runs`, "utf8")).toBe("run\nrun\nrun\n");
+});
+
+test("legacy reused acceptance halt replays with its byte-identical reason and digest", async () => {
+  const host = repeatedAcceptanceFixture("legacy");
+  const first = await host.execute();
+  expect(first.status, first.reason).toBe("blocked");
+  const receipt = committedFinalReceipt(host, rerunGateKey);
+  expect(receipt.reused).toEqual(acceptanceSource);
+  expect(receipt).not.toHaveProperty("rerunOf");
+  const halt = { status: "blocked", code: "repeat-acceptance",
+    reason: `Repeated final acceptance from loop 1 (invoke-human-1.l1.acceptance.gate) still fails: suite: fail (${receipt.gates[1]!.logRef})` };
+  const digest = canonicalDigest(halt);
+  expect(first.loopReport.halt).toEqual(halt);
+  expect(host.current().halt).toEqual({ stage: "repeat-acceptance", digest });
+  const calls = host.calls.length;
+  const replay = await host.execute();
+  expect(replay.loopReport?.halt, replay.reason).toEqual(halt);
+  expect(host.current().halt).toEqual({ stage: "repeat-acceptance", digest });
+  expect(host.calls).toHaveLength(calls);
+  expect(readFileSync(`${host.root}/.pi/suite-runs`, "utf8")).toBe("run\n");
+});
+
+test("maximal generation-1 acceptance rerun preserves the full binding band and caches its provenance", async () => {
+  const host = fixture(undefined, { realCheckout: true });
+  acceptanceComposition.fake.set(host.root, ["rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
+    { stdout: `${"a".repeat(64)}\nmain\n`, stderr: "", status: 0 });
+  const dbPath = `${host.root}/.pi/final-gate-board.db`, board = await openBoard(dbPath);
+  let binding;
+  try {
+    const workspace = repositoryIdentity(host.root);
+    const topicId = board.ensureOwnedTopic(workspace, topicOwner(host.root, "spec"), { title: "Execute spec" }).id;
+    const post = board.post(workspace, { topicId, type: "DECISION", content: "x" });
+    const next = { ...post, id: post.id + 1, metadata: { supersedes: post.id } };
+    const padding = BINDING_BAND_BYTES - continuationBytes([viewEntry(next)]);
+    binding = board.post(workspace, { topicId, type: "DECISION", content: "x".repeat(padding + 1), metadata: next.metadata });
+    expect(continuationBytes([viewEntry(binding)])).toBe(BINDING_BAND_BYTES);
+  } finally { board.close(); }
+  const gates = Array.from({ length: FINAL_ACCEPTANCE_COUNT_MAX }, (_, i) => ({
+    id: `gate-${i}-\x01é`, command: `printf ${i} >> .pi/maximal-runs; printf '%2048s' ${i}; exit ${i}`, cwd: ".", timeoutMs: 1800000,
+  }));
+  gates[0]!.id += "x".repeat(FINAL_ACCEPTANCE_ID_BYTES_MAX - gates.reduce((sum, { id }) => sum + continuationBytes(id), 0));
+  gates[0]!.command += " ".repeat(FINAL_ACCEPTANCE_MAX - continuationBytes(gates));
+  expect(continuationBytes(gates)).toBe(FINAL_ACCEPTANCE_MAX);
+  const input = { root: host.root, invocation: "human-1", specId: "spec", dbPath, loop: 29, attempt: 1,
+    key: "a".repeat(123) + ".gate", writerSettled: true as const, workerStatus: "complete",
+    task: { id: "final-acceptance", gates, metric: null, progress: { nonImproving: 0, last5: [] } } };
+  const first = await runGate(input, { digest: canonicalDigest(input), producer: input.key });
+  const source = { loop: input.loop, gateKey: input.key };
+  const rerun = { ...input, key: "later.gate", loop: 30,
+    reuse: { ...source, candidate: first.after, exec: gates, results: first.gates } };
+  const request = { digest: canonicalDigest(rerun), producer: rerun.key };
+  const receipt = await runGate(rerun, request);
+  expect(receipt.rerunOf).toEqual(source);
+  const { view, ...wire } = receipt;
+  expect(view.posts).toEqual([viewEntry(binding)]);
+  const emptyTails = { ...wire, gates: wire.gates.map(gate => ({ ...gate, tail: "" })) };
+  expect(continuationBytes(emptyTails) + 1).toBeLessThanOrEqual(GATE_RESERVE);
+  expect(continuationBytes(receipt)).toBeLessThanOrEqual(viewBudget(0));
+  expect((await runGate(rerun, request)).rerunOf).toEqual(source);
+  const invocation = gates.map((_, i) => String(i)).join("");
+  expect(readFileSync(`${host.root}/.pi/maximal-runs`, "utf8")).toBe(invocation.repeat(2));
+});
 
 test("a reused passing receipt proceeds through review on the unchanged candidate", async () => {
   const host = fixture(undefined, { realCheckout: true, taskCount: 0, findings: true }); host.setLimit(3);
@@ -1420,6 +1574,8 @@ test("director guidance and update schema match the runtime update whitelist", a
   await host.execute();
   const director = host.calls.find(call => call.agent === "pitako.execution-director")!;
   expect(director.task).toContain("acceptance: [{id, command, cwd, verifies?, exception?: {humanRef, reason}}]");
+  expect(director.task).toContain(`Final acceptance limits: ${FINAL_ACCEPTANCE_COUNT_MAX} commands, ${FINAL_ACCEPTANCE_ID_BYTES_MAX} serialized UTF-8 bytes total for IDs, and ${FINAL_ACCEPTANCE_MAX} serialized UTF-8 bytes for the complete definitions.`);
+  expect(director.outputSchema.properties.acceptance).not.toHaveProperty("maxItems");
   expect(director.task).toContain("only when a current HUMAN in the view exempts that command; humanRef is that post's id");
   expect(director.task).toContain("At least one entry stays blocking");
   expect(director.task).toContain("update patches only goal, expectedResult, specRefs, dependsOn, gates, metric, remaining and title");

@@ -1226,9 +1226,24 @@ export function closingAdvancePacket(rows, P, identity, body) {
         closing: { ...archive, summaries: summarizeLoops(verifyLedgerRecords(entries, ledger)) } } } };
 }
 
-function validateClosingAdvanceArchive(rows, project, identity, invocation) {
+export function checkoutObservationEnvelope(observation, ledger, summaries, store) {
+  return { ...observation, ledger, summaries, store };
+}
+
+function validateCheckoutPublication(rows, project, identity, invocation) {
   const { body: closing, loop } = rows.at(-1).body.entries.at(-1);
-  if (closing?.kind !== "final" || !closing.observation) return;
+  if (!closing?.observation) return;
+  if (closing.kind !== "final") {
+    const tip = rows.at(-1);
+    const P = budgetProjection("advance", project);
+    const entries = ledgerRecords(rows);
+    const ledger = { count: entries.length, head: ledgerDigest(entries.at(-1)) };
+    const summaries = summarizeLoops(verifyLedgerRecords(entries, ledger));
+    const store = { storeId: identity.storeId, head: { seq: tip.seq, hash: tip.digest }, P };
+    // The observer reads this same prefix by ledger anchor after the append.
+    assertContinuationFits("advance", checkoutObservationEnvelope(closing.observation, ledger, summaries, store), 1);
+    return;
+  }
   if (closing.compliance?.original?.key) assertClosingComplianceBudget(closing.compliance);
   const P = budgetProjection("advance", project);
   const store = closingAdvancePacket(rows, P, identity, closing);
@@ -1245,8 +1260,8 @@ function validateClosingAdvanceArchive(rows, project, identity, invocation) {
   const replay = budgetProjection("advance", () => executeProjection(prefix));
   assertContinuationFits("advance", closingAdvancePacket(prefix, replay, identity, closing), acceptanceReserve);
   // The live observer also emits the observation, summaries and a newline.
-  assertContinuationFits("advance", { ...closing.observation, ledger: store.P.control.ledger,
-    summaries: store.P.prompt.closing.summaries, store }, acceptanceReserve + 1);
+  assertContinuationFits("advance", checkoutObservationEnvelope(closing.observation, store.P.control.ledger,
+    store.P.prompt.closing.summaries, store), acceptanceReserve + 1);
 }
 
 /** Resolve the store prefix containing this exact published ledger anchor, not the tip. */
@@ -1355,7 +1370,7 @@ export function appendLedger(root, invocation, request) {
     if (current.length !== expected.count) throw new Error("Ledger publication conflict.");
     return { kind: "ledger", body: { entries } };
   }, { validateAppend: (rows, project, identity) => {
-    if (record.kind === "loop") validateClosingAdvanceArchive(rows, project, identity, invocation);
+    if (record.kind === "loop") validateCheckoutPublication(rows, project, identity, invocation);
     validateExecuteAppend(rows, project, identity);
   } });
   if (saved.outcome === "superseded") throw new StoreError("superseded", "Execute scope was superseded.");

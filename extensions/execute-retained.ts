@@ -9,7 +9,7 @@ import { readExecuteAdmission, readExecuteProgress } from "./execute-progress.ts
 import { canonicalDigest } from "./canonical.mjs";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
 import { StoreError } from "./pitako-store.ts";
-import { FOLDED_GATE_TAIL_MAX } from "../skills/execute/budget.ts";
+import { EXECUTE_TRANSPORT_MAX, FOLDED_GATE_TAIL_MAX } from "../skills/execute/budget.ts";
 import { nativeSettlementMatchesAgent, readWorkerOriginal } from "../skills/execute/loop.ts";
 import { planConflictReason, checkpointMismatchReason, settledBarrier, inspectorConflictReason, viewOverflowReason, checkpointWitnessIssue } from "../skills/execute/halt-evidence.mjs";
 import type { ExecuteIntentBody } from "./execute-intent.ts";
@@ -462,7 +462,8 @@ export function retainedExecuteHalt(root: string, value: ExecuteCursor) {
 		});
 		const results = failed.map((result: { id: string; status: string; logRef: string }) =>
 			`${result.id}: ${result.status} (${result.logRef})`).join("; ");
-		return { acceptance: { reused: gate.reused, results: results.slice(0, 360) } };
+		return { acceptance: { reused: gate.reused, ...(gate.rerunOf ? { rerunOf: gate.rerunOf } : {}),
+			results: results.slice(0, 360) } };
 	}
 }
 
@@ -677,8 +678,25 @@ function retainedProjection(root: string, source: string, digest: string, contex
 						const { task, output, structuredOutput, ...control } = entry;
 						return control;
 					});
+					// After receipt replay, the halt can name the replay child, not the
+					// child that ran the commands. Bind its output to the exact gate row.
+					const row = records.at(-1);
+					const final = action.kind === "pending" && row?.kind === "final-gate" &&
+						row.opKey === `final-gate:${action.opKey}`
+						? row.body as { producer: string; receiptDigest: string; receipt: { rerunOf?: unknown } } : undefined;
+					let replayedGateDigest;
+					if (row && final?.receipt.rerunOf && final.producer !== ref.key) {
+						if (!settled.ok || typeof output !== "string" || Buffer.byteLength(output) > EXECUTE_TRANSPORT_MAX)
+							throw new Error("Final acceptance timeout replay lacks its terminal receipt.");
+						const replay = JSON.parse(output.trim().split("\n").at(-1)!);
+						if (replay.storeId !== cursor.storeId || replay.finalGate?.seq !== row.seq ||
+							replay.finalGate?.digest !== row.digest || replay.finalGate?.producer !== final.producer ||
+							canonicalDigest(replay.receipt ?? null) !== final.receiptDigest)
+							throw new Error("Final acceptance timeout replay differs from the committed gate.");
+						replayedGateDigest = row.digest;
+					}
 					return { ...identity, gate, path: journal, digest: canonicalDigest(settled),
-						witnessDigest: canonicalDigest(gate) };
+						witnessDigest: canonicalDigest(gate), ...(replayedGateDigest ? { replayedGateDigest } : {}) };
 				}
 				return { ...identity, sealer: settled, digest: canonicalDigest(settled) };
 			}

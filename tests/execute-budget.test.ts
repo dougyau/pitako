@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { PitakoStore, StoreError } from "../extensions/pitako-store.ts";
 import { SPEC_SECTIONS } from "../extensions/spec-plans.ts";
-import { ACCEPTANCE_HISTORY_ENTRIES_MAX, ACCEPTANCE_HISTORY_MAX, FINAL_ACCEPTANCE_MAX, GATE_TASK_MAX, SELECTED_TASK_MAX, SETTLEMENT_REMAINING_UNITS,
+import { ACCEPTANCE_HISTORY_ENTRIES_MAX, ACCEPTANCE_HISTORY_MAX, FINAL_ACCEPTANCE_COUNT_MAX, FINAL_ACCEPTANCE_MAX, GATE_TASK_MAX, SELECTED_TASK_MAX, SETTLEMENT_REMAINING_UNITS,
   continuationBytes, selectedTaskBudgetBytes, throwContinuationBudget } from "../skills/execute/budget.ts";
 import { inspect } from "../skills/execute/inspect.ts";
 import { executeScope, isLedgerIntegrityError } from "../skills/execute/ledger.mjs";
@@ -41,7 +41,7 @@ test("validateBacklog measures the complete gate definition array in UTF-8 bytes
   }));
 });
 
-test("validateBacklog budgets the complete final acceptance array in UTF-8 bytes", () => {
+test("validateBacklog admits persisted final acceptance over the definition byte budget", () => {
   const backlog = backlogWithGates([]);
   const exception = { humanRef: 1, reason: "Waive the optional check\n" };
   backlog.acceptance = [{ id: "full", command: "true # ", cwd: "." },
@@ -52,10 +52,8 @@ test("validateBacklog budgets the complete final acceptance array in UTF-8 bytes
   expect(() => validateBacklog(backlog)).not.toThrow();
 
   exception.reason += "x";
-  expect(() => validateBacklog(backlog)).toThrow(expect.objectContaining({
-    code: "execute-continuation-budget:backlog",
-    message: expect.stringContaining(`use ${FINAL_ACCEPTANCE_MAX + 1} serialized UTF-8 bytes`),
-  }));
+  expect(Buffer.byteLength(JSON.stringify(backlog.acceptance))).toBe(FINAL_ACCEPTANCE_MAX + 1);
+  expect(() => validateBacklog(backlog)).not.toThrow();
 });
 
 test("validateBacklog caps acceptance history by entries and full serialized UTF-8 bytes", () => {
@@ -77,7 +75,7 @@ test("validateBacklog caps acceptance history by entries and full serialized UTF
   }));
 });
 
-test.each(["gates", "task"] as const)("fresh admission rejects oversized %s before creating the store", async field => {
+test.each(["gates", "task", "acceptance"] as const)("fresh admission distinguishes oversized %s without creating the store", async field => {
   const { root } = fixture(`---\npitako-spec: 1\nid: spec\nstatus: complete\n---\n${SPEC_SECTIONS.map(title =>
     `## ${title}\nAgreed ${title}.\n`).join("\n")}`);
   const file = backlogPath(root, "spec");
@@ -85,22 +83,28 @@ test.each(["gates", "task"] as const)("fresh admission rejects oversized %s befo
   const backlog = backlogWithGates([{ id: "focused", command: "true", cwd: ".", timeoutMs: 1000 }]);
   const task = backlog.tasks[0]!;
   if (field === "gates") task.gates[0]!.command = "x".repeat(GATE_TASK_MAX + 1);
-  else {
+  else if (field === "task") {
     task.progress.stalls = 0;
     const room = SELECTED_TASK_MAX - selectedTaskBudgetBytes(task);
     task.goal += "é".repeat(Math.floor(room / 2)) + "x".repeat(room % 2);
     expect(selectedTaskBudgetBytes(task)).toBe(SELECTED_TASK_MAX);
     expect(() => validateBacklog(backlog)).not.toThrow();
     task.goal += "x";
-  }
+  } else backlog.acceptance = Array.from({ length: FINAL_ACCEPTANCE_COUNT_MAX + 1 },
+    (_, i) => ({ id: `acceptance-${i}`, command: "true", cwd: "." }));
   const bytes = JSON.stringify(backlog);
   writeFileSync(file, bytes);
   const response = JSON.parse(await inspect([root, "spec", "", "admission", JSON.stringify({
     missionId: "mission", missionPath: path.join(root, "mission.json"), invocation: "budget", sourceRefs: [], amendments: [],
     admission: { sourceRefs: [], agentDir: path.join(root, "agent") },
   })]));
-  expect(response).toMatchObject({ storeFailure: { code: "execute-continuation-budget:backlog" } });
-  expect(response).not.toHaveProperty("admission");
+  if (field === "acceptance") {
+    expect(response).toMatchObject({ admission: { maxCycles: expect.any(Number) } });
+    expect(response).not.toHaveProperty("storeFailure");
+  } else {
+    expect(response).toMatchObject({ storeFailure: { code: "execute-continuation-budget:backlog" } });
+    expect(response).not.toHaveProperty("admission");
+  }
   expect(existsSync(new PitakoStore(root).file)).toBe(false);
   expect(readFileSync(file, "utf8")).toBe(bytes);
 });
