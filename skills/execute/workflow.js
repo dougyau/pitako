@@ -8065,7 +8065,9 @@ no unresolved material gaps and this SAME candidate. Otherwise gaps or blocked. 
       reason += `${error?.nativeBarrier ? ` Observed native barrier: ${error.nativeBarrier}.` : ""} ${String(saveError?.message ?? saveError)}`;
     }
   }
-  return finish(status, reason);
+  const disposition = finish(status, reason);
+  return loop?.phase === "closing" && error?.code === "execute-continuation-integrity"
+    ? { ...disposition, code: error.code } : disposition;
 } finally {
   // Join original native promises even when helpers await derived chains.
   await Promise.allSettled(nativeCalls);

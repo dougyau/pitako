@@ -21,7 +21,7 @@ import { boundClosingArchiveSource, boundEpochAdvanceReplay, boundExecuteBaselin
 import { StoreError, type VerifiedStoreRecord } from "../../extensions/pitako-store.ts";
 import { boundRetainedAnalyses, earlyAnalysisReplayGap, earlyAnalysisReplayRole, retainedExecuteHalt } from "../../extensions/execute-retained.ts";
 import { checkoutEvidence, digest, inspectionSnapshot, specBinding, specChunks } from "../../extensions/spec-plans.ts";
-import { updateProgress, apply, reviewOriginals, readReviewOriginal, readWorkerOriginal, cancelledScope, readBacklog, readTaskGateWire, type GateResult, type Selection } from "../../skills/execute/loop.ts";
+import { updateProgress, apply, reviewOriginals, readReviewOriginal, readWorkerOriginal, cancelledScope, readBacklog, taskGateWireReader, type GateResult, type Selection } from "../../skills/execute/loop.ts";
 import { closingCompliance, closingArchive, resolveClosingPublication } from "../../skills/execute/closing.mjs";
 import { reviewSynthesisScript } from "../../skills/review/synthesis.mjs";
 import { planConflictReason, checkpointMismatchReason, settledBarrier, inspectorConflictReason, viewOverflowReason, checkpointWitnessIssue, nativeReference } from "../../skills/execute/halt-evidence.mjs";
@@ -52,7 +52,7 @@ return { encodeContinuation, decodeLoopIOOutput, admitTaskReviewProjection, Stor
 // Shared by tests/execute-workflow-*.test.ts. Mutable state lives in the per-file
 // factory below: each test file owns its roots and settlements, even when Bun
 // loads several files in one process.
-export const source = `${closingCompliance.toString()}\n${closingArchive.toString()}\n${readTaskGateWire.toString()}\n${planConflictReason.toString()}\n${checkpointMismatchReason.toString()}\n${settledBarrier.toString()}\n${inspectorConflictReason.toString()}\n${viewOverflowReason.toString()}\n${checkpointWitnessIssue.toString()}\n${nativeReference.toString()}\n${executeCursorValidationScript()}\n${executeContinuationScript()}\nconst pitakoReviewLibraryMode = true;\n${reviewSource}\n${executeSource}`;
+export const source = `${closingCompliance.toString()}\n${closingArchive.toString()}\nconst readTaskGateWire = (${taskGateWireReader})(decodeExecuteColumn, readPackedTaskProgress);\n${planConflictReason.toString()}\n${checkpointMismatchReason.toString()}\n${settledBarrier.toString()}\n${inspectorConflictReason.toString()}\n${viewOverflowReason.toString()}\n${checkpointWitnessIssue.toString()}\n${nativeReference.toString()}\n${executeCursorValidationScript()}\n${executeContinuationScript()}\nconst pitakoReviewLibraryMode = true;\n${reviewSource}\n${executeSource}`;
 const globalConfig = {
   root: "/owned/designated", id: "spec", invocation: "human-1", missionId: "native.mission-1", missionPath: "/native/exact-mission",
   inspections: ["initial", "loop-1", "loop-2", "loop-3", "loop-4", "initial.r1", "initial.r2"].map(phase => ({ key: `inspect-${phase}`, command: "READ" })),
@@ -1059,9 +1059,9 @@ function ownedFixture({ roots, settlements, disposers, controlledProcesses }: Ow
       startWorkflow();
       return track(new AsyncFunction("config", "runs", "state", "emit", "Date", script)(workflowConfig(override), runs, state, (value: any) => emits.push(copy(value)), controlledDate));
     },
-    executeNative: (override = {}): Promise<Outcome> => track((async () => {
+    executeNative: (override = {}, script = source): Promise<Outcome> => track((async () => {
       startWorkflow();
-      const observed = await runWorkflowScript({ script: `const config = ${JSON.stringify(workflowConfig(override))};\n${source}`, state,
+      const observed = await runWorkflowScript({ script: `const config = ${JSON.stringify(workflowConfig(override))};\n${script}`, state,
         admit: calls => admission?.(calls),
         launch: async (key, params) => ({ key, artifactPaths: [], ...(await runs.all([{ ...params, key } as Request]))[0] } as WorkflowScriptChildResult),
         status: async ref => ({ key: ref, output: "", artifactPaths: [], ...await runs.status(ref) } as WorkflowScriptChildResult),

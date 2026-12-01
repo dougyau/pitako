@@ -41,20 +41,24 @@ export function closingArchiveFields(body: Record<string, unknown>) {
 
 type ClosingArchiveRef = { seq: number; digest: string; contentDigest: string };
 type ClosingArchiveSource = { ref: ClosingArchiveRef; fields: Record<string, unknown> };
-export function restoreClosingArchiveBody(packet: { body: Record<string, unknown>; source?: ClosingArchiveRef },
-  head: { seq: number }, source?: ClosingArchiveSource) {
-  const { body, source: ref } = packet;
-  const validBody = body && typeof body === "object" && !Array.isArray(body);
-  if (validBody && !Object.hasOwn(packet, "source") && Object.hasOwn(body, "finalAttempt") &&
-      Object.hasOwn(body, "acceptanceHistory") &&
-      (!source || canonicalDigest(closingArchiveFields(body)) === source.ref.contentDigest)) return body;
-  if (!validBody || !source || !ref || !Number.isSafeInteger(head?.seq) || ref.seq >= head.seq || ref.seq !== source.ref.seq ||
-      ref.digest !== source.ref.digest || ref.contentDigest !== source.ref.contentDigest ||
-      ["acceptanceHistory", "finalAttempt", "cancelledScope"].some(key => Object.hasOwn(body, key)) ||
-      canonicalDigest(source.fields) !== ref.contentDigest)
-    throw new StoreError("execute-continuation-integrity", "Missing or changed execute closing archive source.");
-  return { ...body, ...JSON.parse(JSON.stringify(source.fields)) };
+function closingArchiveRestorer(digest: typeof canonicalDigest, ErrorType: typeof StoreError) {
+  return function restoreClosingArchiveBody(packet: { body: Record<string, unknown>; source?: ClosingArchiveRef },
+    head: { seq: number }, source?: ClosingArchiveSource) {
+    const { body, source: ref } = packet;
+    const validBody = body && typeof body === "object" && !Array.isArray(body);
+    if (validBody && !Object.hasOwn(packet, "source") && Object.hasOwn(body, "finalAttempt") &&
+        Object.hasOwn(body, "acceptanceHistory") &&
+        (!source || digest(closingArchiveFields(body)) === source.ref.contentDigest)) return body;
+    if (!validBody || !source || !ref || !Number.isSafeInteger(head?.seq) || ref.seq >= head.seq || ref.seq !== source.ref.seq ||
+        ref.digest !== source.ref.digest || ref.contentDigest !== source.ref.contentDigest ||
+        ["acceptanceHistory", "finalAttempt", "cancelledScope"].some(key => Object.hasOwn(body, key)) ||
+        digest(source.fields) !== ref.contentDigest)
+      throw new ErrorType("execute-continuation-integrity", "Missing or changed execute closing archive source.");
+    return { ...body, ...JSON.parse(JSON.stringify(source.fields)) };
+  };
 }
+
+export const restoreClosingArchiveBody = closingArchiveRestorer(canonicalDigest, StoreError);
 
 // A standalone baseline already commits these exact bytes before the next
 // worker. Keep that history out of subsequent gate and close projections.
@@ -313,7 +317,7 @@ ${readPackedTaskProgress.toString()}
 ${unpackSelectedTask.toString()}
 ${gateTaskProgressSource.toString()}
 ${closingArchiveFields.toString()}
-${restoreClosingArchiveBody.toString()}
+const restoreClosingArchiveBody = (${closingArchiveRestorer})(canonicalDigest, StoreError);
 ${baselineHistoryFacts.toString()}
 ${summarizeRequestPage.toString()}
 ${retainedText.toString()}

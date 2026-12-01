@@ -86,24 +86,28 @@ export function taskGateWire<T extends GateReceipt>(receipt: T) {
 }
 
 /** Pure decoder embedded in the workflow sandbox (no Buffer or filesystem). */
-export function readTaskGateWire<T extends { gates?: unknown; progress?: unknown }>(
-  receipt: T, definitions: readonly Pick<Command, "id">[], workerOriginal?: GateReceipt["workerOriginal"],
-) {
-  if (typeof receipt?.gates !== "string") return receipt;
-  const hex = (view: DataView, offset: number) => Array.from(
-    new Uint8Array(view.buffer, offset, 32), byte => byte.toString(16).padStart(2, "0"),
-  ).join("");
-  const results = decodeExecuteColumn(receipt.gates, 920);
-  if (results.byteLength !== 0 && results.byteLength !== 43 * definitions.length)
-    throw new Error("Invalid packed task gate receipt.");
-  const gates = results.byteLength === 0 ? [] : definitions.map(({ id }, i) => {
-    const offset = 43 * i, exit = results.getInt16(offset + 1);
-    return { id, status: ["pass", "fail", "timeout", "error"][results.getUint8(offset)],
-      exit: exit === -1 ? null : exit, ms: results.getFloat64(offset + 3), tail: "", logRef: hex(results, offset + 11) };
-  });
-  return { ...receipt, gates, progress: readPackedTaskProgress(receipt.progress),
-    ...(workerOriginal ? { workerOriginal } : {}) };
+export function taskGateWireReader(decode: typeof decodeExecuteColumn, readProgress: typeof readPackedTaskProgress) {
+  return function readTaskGateWire<T extends { gates?: unknown; progress?: unknown }>(
+    receipt: T, definitions: readonly Pick<Command, "id">[], workerOriginal?: GateReceipt["workerOriginal"],
+  ) {
+    if (typeof receipt?.gates !== "string") return receipt;
+    const hex = (view: DataView, offset: number) => Array.from(
+      new Uint8Array(view.buffer, offset, 32), byte => byte.toString(16).padStart(2, "0"),
+    ).join("");
+    const results = decode(receipt.gates, 920);
+    if (results.byteLength !== 0 && results.byteLength !== 43 * definitions.length)
+      throw new Error("Invalid packed task gate receipt.");
+    const gates = results.byteLength === 0 ? [] : definitions.map(({ id }, i) => {
+      const offset = 43 * i, exit = results.getInt16(offset + 1);
+      return { id, status: ["pass", "fail", "timeout", "error"][results.getUint8(offset)],
+        exit: exit === -1 ? null : exit, ms: results.getFloat64(offset + 3), tail: "", logRef: hex(results, offset + 11) };
+    });
+    return { ...receipt, gates, progress: readProgress(receipt.progress),
+      ...(workerOriginal ? { workerOriginal } : {}) };
+  };
 }
+
+export const readTaskGateWire = taskGateWireReader(decodeExecuteColumn, readPackedTaskProgress);
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 function assert(ok: unknown, message: string): asserts ok { if (!ok) throw new Error(message); }
