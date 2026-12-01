@@ -14,7 +14,7 @@ import { reviewModels } from "./review-settings.ts";
 import { canonicalDigest, canonicalJSON } from "./canonical.mjs";
 import { packageRoot } from "./stack.ts";
 import { closingCompliance, closingArchive } from "../skills/execute/closing.mjs";
-import { readTaskGateWire } from "../skills/execute/loop.ts";
+import { taskGateWireReader } from "../skills/execute/loop.ts";
 import { reviewSynthesisScript } from "../skills/review/synthesis.mjs";
 import { PITAKO_LOOP_OPERATIONS, pitakoLoopAgent } from "../skills/agent-names.mjs";
 import { reviewCursorContract, reviewCursorScript } from "../skills/review/cursor.mjs";
@@ -127,7 +127,7 @@ export function executionResource(platform: NodeJS.Platform = process.platform) 
       originalProblem: validateSpec(preliminary.content, args.id),
       checkpointHelper: path.join(packageRoot(), "skills/execute/checkpoint.mjs"), stateVersion: EXECUTE_STATE_VERSION,
       ...(args.timeouts !== undefined ? { timeouts: args.timeouts } : {}), };
-    return { script: `${closingCompliance.toString()}\n${closingArchive.toString()}\n${readTaskGateWire.toString()}\n${planConflictReason.toString()}\n${checkpointMismatchReason.toString()}\n${settledBarrier.toString()}\n${inspectorConflictReason.toString()}\n${viewOverflowReason.toString()}\n${checkpointWitnessIssue.toString()}\n${nativeReference.toString()}\n${canonicalScript}\n${cursorValidationScript}\n${continuationScript}\n${reviewSynthesisScript}const config = ${JSON.stringify(config)};\nconst pitakoReviewLibraryMode = true;\n${reviewScript}\n${rootScript}`,
+    return { script: `${closingCompliance.toString()}\n${closingArchive.toString()}\nconst readTaskGateWire = (${taskGateWireReader})(decodeExecuteColumn, readPackedTaskProgress);\n${planConflictReason.toString()}\n${checkpointMismatchReason.toString()}\n${settledBarrier.toString()}\n${inspectorConflictReason.toString()}\n${viewOverflowReason.toString()}\n${checkpointWitnessIssue.toString()}\n${nativeReference.toString()}\n${canonicalScript}\n${cursorValidationScript}\n${continuationScript}\n${reviewSynthesisScript}const config = ${JSON.stringify(config)};\nconst pitakoReviewLibraryMode = true;\n${reviewScript}\n${rootScript}`,
       hostCommands: inspections };
   } };
 }
