@@ -31,6 +31,61 @@ retention limits and distinctions from optional observability.
 
 The skill is the authoritative usage procedure.
 
+## Discussion rounds
+
+The director prepares a common packet and selects perspectives. The first
+round collects independent reports. In later rounds, the script can send an
+early report as a peer challenge to the remaining participants. The planning
+branch resolves factual doubts before asking the human. Deliberation doubts
+go to the director's evaluation.
+
+```mermaid
+flowchart TD
+    A["Admit complete decision or verify continuation"] --> B["Director prepares a packet"]
+    B -->|Discuss| C["Verify round originals and dispatch perspectives"]
+    C --> D{"Planning consultation"}
+    D -->|No| H["Verify originals and run director evaluation"]
+    D -->|Yes| E["Verify originals and collect director doubts"]
+    E --> F["Verify originals and collect factual-provider reports"]
+    F -->|No human or experiment questions| H
+    F -->|Human or experiment questions| G["Verify frontier and pause as needs-human"]
+    G -->|Matching human answers on reentry| H
+    H --> I["Archive round or final decision in the ledger"]
+    I -->|Discuss within round limit| C
+    I -->|Finish or blocked| J["Verify final originals and expose the memo"]
+    B -->|Blocked, or finish after a valid round| I
+```
+
+`completed` means the director finished and the memo passed the final access
+gate. `blocked` can return a verified blocking question. `needs-human` returns
+the planning frontier by reference. A failed publication, inadequate
+perspective report, or native barrier can end the run without a conclusion.
+
+## Limits
+
+| Limit | Value | What it protects | What happens at the limit or on overflow |
+| --- | --- | --- | --- |
+| Perspective rounds | `maxRounds` defaults to 10; accepts integers from 1 through 10 | Comparison budget across reentry | Invalid input or a changed maximum on continuation is rejected. At the ceiling the director can finish or block, but cannot start another comparison. |
+| Perspectives per round | 2 to 4 distinct perspectives | Independent comparison of the complete decision | An invalid roster cannot start the round. |
+| Doubts per planning round | 8 factual, 8 deliberation, and 64 human or experiment combined | A bounded factual wave and exact coverage of pending human questions | Invalid doubts fail before factual providers launch. |
+| Native launch args | 16,384 compact UTF-8 B; at most 64 items per array, 16 fields per object, and depth 8 | Native argument admission, including answers on reentry | The launch rejects oversized or over-nested args. |
+| Mission state | 16,384 UTF-8 B for the pretty-printed architecture cursor wrapper; native whole-file limit 256 KiB | The saved continuation and capacity shared with other state keys | Invalid or oversized saves stop dependent dispatch. Prose stays in originals and closed-round records. |
+| Originals verifier and ledger transport | 1 MiB for verifier input; 61,440 B for a verifier or ledger receipt | A whole request and receipt, without truncation | Oversized input is not dispatched. An oversized receipt cannot admit the dependent phase. |
+
+## Validations
+
+| What the workflow checks | When | Result on failure |
+| --- | --- | --- |
+| Complete decision, mission and consultation identity, version-4 continuation, and ledger anchor | Admission and reentry | Missing or incompatible inputs do not start a round. Lost store data requires proof from exact native originals. |
+| Replacement revision, full obligation accounting, and retained human decisions and provenance | Before admitting a changed decision | A stale or incomplete replacement is rejected. A pending replacement only replays with identical content. |
+| Native producer and terminal state, schema, actual saved-output witness, and canonical digest | When confirming each original and before a phase consumes its essentials | Inadequate, contradictory, or unavailable essentials stop dependent dispatch. Native Stop or partial output cannot pass on schema alone. |
+| Valid round and director action | Before proceeding to a new round or offering a conclusion | Finish requires a valid multi-perspective round. `discuss` needs a valid roster and packet. An invalid result does not trigger a substitute producer. |
+| Doubt IDs, factual dependencies, and recommendations for human or experiment questions | Before dispatching factual providers or pausing | Invalid controls do not dispatch providers. A successfully published factual `blocked` report stays unresolved, not settled. |
+| Exact pending IDs, consultation, revision, round, dispositions, and provenance | On planning reentry with `humanAnswers` | Invalid or duplicate answers are rejected without advancing. `evidence` and `factualRetry` cannot substitute for answers while paused. |
+| Saved steering stage and matching native outcome | During a rolling round and reentry | An unconfirmed send is never resent. Contradictory evidence stops reentry. |
+
+## Continuation and retained evidence
+
 All consultations require an explicit mission, stable consultation identity and
 complete versioned `currentDecision`. Reentry requires the exact version-4
 continuation. Older incompatible formats are not migrated.

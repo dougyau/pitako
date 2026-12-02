@@ -317,6 +317,7 @@ promises of pi-subagents.
 
 - [Configuration](docs/configuration.md)
 - [Engineering layer](docs/engineering.md)
+- [Execute workflows](docs/execute.md)
 - [Contributing](AGENTS.md)
 - [Verification](GATES.md)
 - [Third-party provenance and licenses](THIRD_PARTY.md)
