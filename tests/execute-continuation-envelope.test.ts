@@ -17,7 +17,7 @@ import {
   continuationBytes, selectedTaskProjection, unpackSelectedTask,
 } from "../skills/execute/budget.ts";
 import { closingArchive, closingCompliance } from "../skills/execute/closing.mjs";
-import { admitExecuteRoot, appendLedger, closeGateWithoutView, closeInputHistory, closingAdvancePacket, closingArchiveSource, commitExecute, executeStore, ledgerPath, loopSummaries, taskReviewContextHistory, verifyLedger } from "../skills/execute/ledger.mjs";
+import { admitExecuteRoot, appendLedger, closeGateWithoutView, closeInputHistory, closingAdvancePacket, closingArchiveSource, commitExecute, executeStore, ledgerPath, loopSummaries, taskReviewContextHistory, validateWorkerLaunch, verifyLedger } from "../skills/execute/ledger.mjs";
 import { commitTaskReviewContext, resolveStoredGroupedInput, runOperation, transportOutput } from "../skills/execute/loop-io.mjs";
 import { apply, backlogPath, cancelledScope, planBacklogApply, readBacklog, readTaskGateWire, topicOwner, validateBacklog, type Backlog } from "../skills/execute/loop.ts";
 import { continuationCodec, executeControllerFixture, executeField, executeRecord, nativeRunId, type ControllerHost, type Result } from "./fixtures/execute-workflow.ts";
@@ -1126,11 +1126,18 @@ async function uninterruptedMaximalRepair(workHeavy = false) {
   expect(baseline.P.prompt.selectedTask.gates).toEqual(backlog.tasks[0]!.gates);
   if (workHeavy) {
     // The two repair baselines are captured inside their predecessor closes.
+    const { store, scope } = executeStore(host.root, invocation);
     for (let attempt = 1; attempt < A_max; attempt++) {
       const predecessor = outputs.get(`${attemptKey(attempt)}.close`);
       const next = attemptKey(attempt + 1);
       expect(resultOf(predecessor, "nextBaseline")).toMatchObject({ captured: true });
       expect(predecessor.P.prompt.execution.checkpoint.key).toBe(next);
+      const charge = validateWorkerLaunch(predecessor.P.prompt.execution.checkpoint,
+        store.read(scope, predecessor.head).P, predecessor.projection.view);
+      const wireBytes = Buffer.byteLength(host.native.get(`${attemptKey(attempt)}.close`)!.output!);
+      expect(charge).toBeLessThanOrEqual(EXECUTE_TRANSPORT_MAX);
+      expect(wireBytes).toBeLessThanOrEqual(EXECUTE_TRANSPORT_MAX);
+      console.log(`captured a${attempt + 1} after maximal failing predecessor: ${charge} B launch charge (${EXECUTE_TRANSPORT_MAX - charge} B spare); ${wireBytes} B close transport`);
       const fold = predecessor.P.prompt.execution.foldedContinuation;
       if (attempt === 2) expect(resultOf(predecessor, "seal").receipt).toMatchObject({ kind: "pause", outcome: "sealed" });
       const expected = fold.gate.receipt.gates.map((gate: { tail: string; status: string; logRef: string }, index: number) => {
@@ -1354,8 +1361,12 @@ test.each(["missing", "changed"] as const)("maximal repair relaunch rejects %s r
   const changed = structuredClone(retained!);
   expect(changed.sources).toHaveLength(1);
   changed.sources[0]!.facts.results = [];
+  const launches = host.launches.length;
   const outcome = await host.execute({ baselineHistory: seam === "changed" ? changed : null });
-  expect(outcome).toMatchObject({ status: "blocked", reason: "Missing or changed execute baseline history." });
+  expect(outcome).toMatchObject({ status: "blocked", code: "execute-continuation-integrity",
+    reason: "Missing or changed execute baseline history." });
+  expect(host.launches.slice(launches)).toEqual([]);
   expect(host.gateExecutions()).toBe(executions);
   expect(store.readRecords(scope)).toEqual(before);
+  expect(host.current()).toEqual(cursor);
 });

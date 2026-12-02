@@ -196,11 +196,17 @@ test.each(["admit", "reject", "gate-failure", "incomplete", "conflict", "stalled
         const close = retained.records.find(row => row.kind === "receipt" &&
           executeField(row.body, "key") === `${repair.key}.close`)!;
         const execution = store.read(scope, { seq: close.seq, hash: close.digest }).P.prompt.execution!;
-        expect(execution.checkpoint).toMatchObject({ attempt: 3 });
-        expect(execution.worker).toBeNull();
+        expect(execution.checkpoint).toMatchObject({ attempt: 2, key: repair.key });
+        expect((executeField(close.body, "result", "steps") as { operation: string; result: unknown }[])
+          .find(step => step.operation === "nextBaseline")?.result)
+          .toMatchObject({ captured: false });
+        expect(retained.records.some(row => row.opKey === "intent:invoke-human-1.l1.t1.a3")).toBe(false);
         const folded = execution.foldedContinuation;
-        expect(executeField(folded, "worker", "knowledgeRef")).toMatchObject({
-          original: { key: repair.key }, digest: digest(canonicalJSON(repairKnowledge)), handoff: repairKnowledge.handoff,
+        expect(execution.worker).toMatchObject({
+          reference: { key: repair.key }, value: { knowledge: repairKnowledge },
+        });
+        expect(executeField(folded, "worker")).toEqual({
+          same: ["execution", "worker"], digest: digest(canonicalJSON(execution.worker)),
         });
         expect(JSON.stringify(executeField(folded, "taskFrame"))).not.toContain(repairKnowledge.handoff);
         expect(units.at(-1)!.body.frame.workerKnowledge[repair.key]).toEqual(repairKnowledge);

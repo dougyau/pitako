@@ -3,12 +3,12 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { structuredPatch } from "diff";
-import { admitExecuteRoot, appendLedger, budgetProjection, closingAdvancePacket, closingFinishKey, compactBacklogStep,
+import { admitExecuteRoot, appendLedger, baselineHistory, budgetProjection, closingAdvancePacket, closingFinishKey, compactBacklogStep,
   committedIntent, commitExecute, continuationIntents, executeEpoch, executeScope,
   executeProjection, executeStore, finalGateSelectionRow, finalGateSelectionResult, hasIntentReference, withExecuteStore, isLedgerIntegrityError, verifyExecuteStoreForWrite, ledgerPath,
   loopSummaries, resolveIntentSelection, resolveRequestSnapshot, resolveSealerIntents, resolveSlotIntents,
   resolveUnitIntents, summarizeLoops, taskReviewContextHistory, taskReviewRequestSnapshot, taskReviewWorkerHistory,
-  readRequest, referenceClosePredecessor, sameOutputCopy, shareCloseCheckpointAuthority, sharedCloseGate, proposedExecuteRow,
+  readRequest, referenceClosePredecessor, sameOutputCopy, shareCheckpointAuthority, sharedCloseGate, proposedExecuteRow,
   projectionWithRow, storedGateEvidence, storedGateProjection, validateWorkerLaunch, verifyLedger } from "./ledger.mjs";
 import { safePath } from "../../extensions/hash-ledger.mjs";
 import { nativeReference, settledBarrier } from "./halt-evidence.mjs";
@@ -19,7 +19,7 @@ import { reviewAnalysisConforms, reviewSynthesisContract } from "../review/synth
 import { pitakoAgentFamily } from "../agent-names.mjs";
 const { BOARD_VIEW_AUTHORITY, viewBudget } = await import("../../extensions/board/store.ts");
 const { PitakoStore, StoreError } = await import("../../extensions/pitako-store.ts");
-const { admitTaskReviewProjection, carriedTaskReview, copyWorkerKnowledgePosts, EXECUTE_STATE_VERSION, readContinuation, summarizeRequestPage } =
+const { admitTaskReviewProjection, carriedTaskReview, closeSuccessorRefusal, copyWorkerKnowledgePosts, EXECUTE_STATE_VERSION, readContinuation, summarizeRequestPage } =
   await import("../../extensions/execute-state.ts");
 const { ADVANCE_DEMAND_REPLAY_RESERVE, ADVANCE_DRAIN_MAX, A_max, BOARD_PREVIEW_ITEMS_MAX, EXECUTE_PREVIEW_MAX, EXECUTE_PREVIEW_TARGET_EXTRA, EXECUTE_PREVIEW_TARGET_MIN,
   CLOSING_REVIEW_INVENTORY_MAX, EXECUTE_TRANSPORT_MAX, GROUPED_BOARD_VIEW_MAX, LOOP_SUMMARIES_BYTES_MAX, REQUEST_PAGE_MAX, REQUEST_PREVIEW_ITEMS_MAX, TASK_DELTA_PATHS_MAX, W_MAX,
@@ -27,7 +27,7 @@ const { ADVANCE_DEMAND_REPLAY_RESERVE, ADVANCE_DRAIN_MAX, A_max, BOARD_PREVIEW_I
   selectedTaskProjection, throwContinuationBudget, unpackSelectedTask } = await import("./budget.ts");
 const { captureBaseline, checkpointTaskDelta, readCheckpointTaskBytes, sealCheckpointRequest, observeTaskReviewSeal } = await import("../../extensions/execute-checkpoint.ts");
 const { checkoutEvidence } = await import("../../extensions/spec-plans.ts");
-const { prepare, apply, planBacklogApply, cancelledScope, gate, taskGateWire, currentHumanPostIds, readBacklog, nextAcceptanceHistory, validateSelectionGateBudget, reviewOriginals, readReviewOriginal, readWorkerOriginal, admitWorkerOriginal, readNativeOriginal } = await import("./loop.ts");
+const { prepare, apply, planBacklogApply, cancelledScope, gate, taskGateWire, currentHumanPostIds, selectedBoardView, readBacklog, nextAcceptanceHistory, validateSelectionGateBudget, reviewOriginals, readReviewOriginal, readWorkerOriginal, admitWorkerOriginal, readNativeOriginal } = await import("./loop.ts");
 const { boundRetainedAnalyses, isEarlyReviewProducer, readNativeSettlement } = await import("../../extensions/execute-retained.ts");
 const { boundExecuteTimeoutProjection, verifyExecuteTimeoutProjection } = await import("../../extensions/execute-progress.ts");
 function stepKey(value) {
@@ -41,6 +41,10 @@ function markerLocation(file) {
   if (parts.length !== 2) throw new Error("Invalid loop-io marker location");
   const [invocation, ...relative] = parts[1].split(path.sep);
   return { root: parts[0], invocation, opKey: `loop-io:${relative.join("/")}` };
+}
+
+function stepMarkerPath(directory, key) {
+  return path.join(directory, "steps", sha256(stepKey(key)), "000000.json");
 }
 
 function readMarker(file, writer = true) {
@@ -165,7 +169,8 @@ function requestWindowObservation(page, taskId) {
 // HUMAN #2391 (topic #197): the sandbox has no file API. Only validated,
 // bounded admission projections cross stdout; complete evidence remains on disk.
 export function receiptTransport(reference, outer = true, readProjection = readReceipt, stagedRows) {
-  if (reference.replayOperation === "baseline") return copyWorkerKnowledgePosts(reference, sameOutputCopy);
+  if (reference.replayOperation === "baseline")
+    return copyWorkerKnowledgePosts({ ...reference, P: shareCheckpointAuthority(reference.P) }, sameOutputCopy);
   if (reference.replayedDrain || reference.unlaunchedDrain || reference.P?.prompt.closing) return reference;
   const projection = readProjection(reference);
   const compact = JSON.parse(JSON.stringify(projection));
@@ -218,7 +223,7 @@ export function receiptTransport(reference, outer = true, readProjection = readR
     output.selectionCancellation = { ...selectionCancellation,
       cancelledScope: continuationBytes(shared) < continuationBytes(scope) ? shared : scope };
   }
-  if (output.P) output.P = shareCloseCheckpointAuthority(output.P);
+  if (output.P) output.P = shareCheckpointAuthority(output.P);
   const execution = output.P?.prompt.execution;
   const folded = readContinuation(execution?.foldedContinuation);
   const closePage = compact.operation === "close" ? compact.steps.find(step => step.operation === "nextRequests")?.result : undefined;
@@ -1340,7 +1345,7 @@ function reviewedTaskDelta(input) {
   return delta.unsettled ? delta : commitTaskReviewContext(normalized, delta);
 }
 
-export async function runOperation(operation, input) {
+export async function runOperation(operation, input, selectedView) {
   // withExecuteStore has already verified the cursor identity, fence and chain.
   if (operation === "verifySelection") return { ok: true };
   if (operation === "taskDelta" && input.requestObservation !== undefined) return reviewedTaskDelta(input);
@@ -1404,7 +1409,7 @@ export async function runOperation(operation, input) {
   }
   if (operation === "apply") {
     const prepared = await prepare({ root: input.root, specId: input.specId, previousConfirmedUnit: null,
-      taskId: value.selected?.id, invocation: input.invocation, loop: input.loop, dbPath: input.dbPath });
+      taskId: value.selected?.id, invocation: input.invocation, loop: input.loop, dbPath: input.dbPath }, selectedView);
     if (prepared.digest !== value.digest) throw new Error(`backlog-conflict: ${prepared.path}`);
     value.view = prepared.view;
   }
@@ -1938,9 +1943,11 @@ export function resolveStoredGroupedInput(operation, input) {
   if (input.refs !== undefined) {
     const allowed = ["root", "invocation", "key", "storeId", "scope", "expectedHead", "refs"];
     if (Object.keys(input).some(key => !allowed.includes(key)) ||
-        !input.refs || !["input", "closing,input", "input,reviewRecovery", "committed,input", "committed,gateFloorMs,input", "input,intent,worker",
+        !input.refs || !["input", "closing,input", "history,input,reviewRecovery", "committed,input", "committed,gateFloorMs,input", "input,intent,worker",
           ...(operation === "advance" ? ["analyses,input", "cancellationDrain,input", "input,retryDirector"] : []),
-          ...(operation === "gate" ? ["analyses,committed,gateFloorMs,input"] : []),
+          ...(operation === "gate" ? ["analyses,committed,gateFloorMs,input", "gateFloorMs,history,input,intent,request,worker",
+            "committed,gateFloorMs,history,input,intent,request,worker",
+            "gateFloorMs,history,input,intent,request,timeoutOriginal,worker"] : []),
           ...(operation === "drain" ? ["drain,input", "drain,input,unlaunched"] : []),
           ...(operation === "selection" ? ["input,uncertainWorker", "input,uncertainWorker,worker", "cancellationDrain,committed,input", "backlogDigest,consumedLoops,director,input,loop,reviewerMs",
             "backlogDigest,consumedLoops,director,input,loop,reviewerMs,spec",
@@ -1960,6 +1967,15 @@ export function resolveStoredGroupedInput(operation, input) {
     if (prefix.identity.storeId !== input.storeId) throw new Error("loop-io stored operation store mismatch");
     const ref = input.refs.input;
     let row = prefix.records.find(row => row.seq === ref.seq && row.digest === ref.digest);
+    function pinnedBaseline(attemptKey, allowUnpinnedGrouped = false) {
+      const history = baselineHistory(cursorPrefix.records.find(candidate =>
+        candidate.opKey === `operation:${attemptKey}.baseline`));
+      if (allowUnpinnedGrouped && !history && !Object.hasOwn(input.refs, "history")) return;
+      if (!Object.hasOwn(input.refs, "history") ||
+          canonicalDigest(input.refs.history) !== canonicalDigest(history?.ref ?? null))
+        throw new StoreError("execute-continuation-integrity", "Missing or changed execute baseline history.");
+      return history;
+    }
     function committedRestoration(source, worker) {
       const nextKey = source.key.replace(/\.a\d+$/, `.a${source.attempt + 1}`);
       if (nextKey === source.key) return;
@@ -2196,6 +2212,12 @@ export function resolveStoredGroupedInput(operation, input) {
       const gate = prefix.records.find(candidate => candidate.opKey === `worker-gate:${request.key}`) ??
         prefix.records.findLast(candidate => candidate.kind === "marker" &&
           candidate.body.operation === "gate" && candidate.body.request?.key === request.key);
+      // Recovery emits the gate-time fold, not the later review cursor's projection.
+      const gateProjection = gate && executeProjection(prefix.records.slice(0, gate.seq));
+      const gateExecution = gateProjection?.prompt.execution;
+      const folded = gateExecution?.foldedContinuation;
+      const history = pinnedBaseline(gateExecution?.checkpoint?.key === request.checkpoint.key && folded?.history
+        ? folded.attempt.key : request.checkpoint.key);
       const original = readWorkerOriginal(request);
       if (!gate || canonicalDigest(gate.body.workerOriginal) !== canonicalDigest(original))
         throw new StoreError("store-corrupt", "Task review recovery gate/worker integrity mismatch");
@@ -2207,7 +2229,7 @@ export function resolveStoredGroupedInput(operation, input) {
       const execution = prefix.P.prompt.execution;
       const continuation = [readContinuation(execution?.continuation), readContinuation(execution?.foldedContinuation)]
         .find(packet => packet?.attempt.key === request.checkpoint.key);
-      const frame = continuation?.taskFrame;
+      const frame = history?.key === request.checkpoint.key ? history.facts.taskFrame : continuation?.taskFrame;
       const sourceKeys = continuation?.attempt.restore?.sourceKeys;
       const restoreSources = sourceKeys && (hasIntentReference(frame)
         ? resolveIntentSelection(prefix.records, { ...frame.intents, keys: sourceKeys }, request.checkpoint)
@@ -2273,7 +2295,7 @@ export function resolveStoredGroupedInput(operation, input) {
       let recoveryOriginals = prior?.body.originals;
       if (!recoveryOriginals) {
         // A later cancellation or settlement apply clears the selected task.
-        const selected = originals.length && unpackSelectedTask(executeProjection(prefix.records.slice(0, gate.seq)).prompt.selectedTask);
+        const selected = originals.length && unpackSelectedTask(gateProjection.prompt.selectedTask);
         if (originals.length && selected?.id !== request.checkpoint.taskId)
           throw new StoreError("execute-continuation-integrity", "Task review recovery lacks its gate-time selected task.");
         const carried = selected ? carriedTaskReview(selected) : false;
@@ -2461,6 +2483,9 @@ export function resolveStoredGroupedInput(operation, input) {
           !(gate ? input.key === gateKey : [`${worker.key}.close`, `${worker.key}.recover`].includes(input.key)) ||
           !Number.isSafeInteger(gateFloorMs) || gateFloorMs < 0 || gateFloorMs > 86400000)
         throw new Error("loop-io worker close lacks its committed selection and intent");
+      if (gate && (checkpoint.attempt === 1 || Object.hasOwn(input.refs, "history")))
+        pinnedBaseline(row.body.operation === "close" ? predecessor.gate.checkpoint.key : checkpoint.key,
+          checkpoint.attempt === 1);
       if (recovery) {
         const restoration = committedRestoration(checkpoint, worker);
         if (restoration) return restoration;
@@ -2723,11 +2748,18 @@ export function groupedBaselineBudget(operation, input, name, intent, details, s
   const gate = operation === "close" ? steps.find(step => step.operation === "gate").result : undefined;
   if (gate) result.contextPeak = gate.contextPeak;
   const continuation = operation === "close" ? closeContinuation(input, result.steps, rows) : undefined;
-  const launch = projectionWithRow(rows, `loop-io:loop-io/receipts/${sha256(key)}/000000.json`, "receipt",
-    { key, result, continuation }, 2);
   const view = gate ? gate.receipt.view :
     steps.find(step => step.operation === "apply")?.result.view;
-  validateWorkerLaunch(intent, launch, view);
+  let launch;
+  try {
+    launch = projectionWithRow(rows, `loop-io:loop-io/receipts/${sha256(key)}/000000.json`, "receipt",
+      { key, result, continuation }, 2);
+    validateWorkerLaunch(intent, launch, view);
+  } catch (error) {
+    if (operation === "selection" && error.code === "execute-continuation-budget:baseline")
+      throwContinuationBudget(operation, `The selected worker launch does not fit: ${error.message}`);
+    throw error;
+  }
   if (gate) {
     // The pending-close cut carries this predecessor's actual steps, not the
     // successor gate's envelope. Size the same compact wire before capture.
@@ -2742,9 +2774,8 @@ export function groupedBaselineBudget(operation, input, name, intent, details, s
 }
 
 function groupedPreviewLimit({ preview, prompt }) {
-  // Staging uses empty mutable pages. If the live fold fits its soft target,
-  // its preview is at most that target; otherwise it clips the fixed fields
-  // at least as far as the empty-page fold and adds only these two pages.
+  // Bound the receipt preview independently of the staged view and requests.
+  // Allow either the soft target or the fixed fields plus both page budgets.
   const max = Number.MAX_SAFE_INTEGER;
   const page = value => ({ ...value, total: max, omitted: max, items: [], ref: { ...value.ref, seq: max } });
   const empty = { ...preview,
@@ -2763,16 +2794,21 @@ function advanceDemandReserve(P) {
     ? ADVANCE_DEMAND_REPLAY_RESERVE : 0;
 }
 
-function checkGroupedBudget(operation, input, key, directory, selectionRequest) {
+async function checkGroupedBudget(operation, input, key, directory, selectionRequest) {
   const { root, invocation } = input;
   const { store, scope } = executeStore(root, invocation);
   const rows = existsSync(store.file) ? [...store.readRecords(scope).records] : [];
-  if (rows.some(row => row.opKey === `operation:${key}`)) return; // Previously admitted replay.
+  const resumed = rows.some(row => row.opKey === `operation:${key}`);
+  const intent = selectionRequest ? input.baseline : undefined;
+  if (resumed && (!intent || rows.some(row => row.opKey === `intent:${intent.key}`) ||
+      readMarker(stepMarkerPath(directory, `${key}.baseline`), false))) return;
   const hash = "0".repeat(64);
   const stage = (opKey, kind, body) => {
+    if (resumed && rows.some(row => row.opKey === opKey)) return;
     const row = rows.length ? proposedExecuteRow(rows, opKey, kind, body) : { scope, seq: 1, digest: hash, opKey, kind, body };
     rows.push(row);
   };
+  const markerFor = key => readMarker(stepMarkerPath(directory, key), false);
   const stageMarker = (key, operation, fields = {}) =>
     stage(`loop-io:loop-io/steps/${sha256(key)}/000000.json`, "marker", { key, operation, ...fields });
   const stageReceipt = (key, result) =>
@@ -2784,14 +2820,14 @@ function checkGroupedBudget(operation, input, key, directory, selectionRequest) 
   if (input.admission && !existingAdmission) stage("root-admission", "root-admission", input.admission);
   const { admission, ...request } = input;
   stage(`operation:${key}`, "operation", { operation, request: { ...request, key } });
-  assertContinuationFits(operation, project());
+  if (!resumed) assertContinuationFits(operation, project());
 
   let ledger = rows.filter(row => row.kind === "ledger").flatMap(row => row.body.entries);
   const { current, planApply, applied } = backlogApplyPreview(root, invocation, operation);
   const drainSteps = [];
   for (const intention of input.intentions) {
     const { key, operation: name, input: request } = intention;
-    const marker = readMarker(path.join(directory, "steps", sha256(stepKey(key)), "000000.json"), false);
+    const marker = markerFor(key);
     let result;
     if (marker) {
       result = { ...marker.result };
@@ -2827,19 +2863,31 @@ function checkGroupedBudget(operation, input, key, directory, selectionRequest) 
   });
   const drain = { ...locator(`${key}.drain`), projection: { invocation, steps: drainSteps } };
   const archiveBytes = drainSteps.filter(step => step.result.summaries === null).length * LOOP_SUMMARIES_BYTES_MAX;
-  const drainProjection = project();
-  assertContinuationFits(operation, { ...drain, P: boundedPreview(drainProjection) }, archiveBytes);
+  if (!resumed) assertContinuationFits(operation, { ...drain, P: boundedPreview(project()) }, archiveBytes);
   stageReceipt(`${key}.drain`, drain.projection);
   stageMarker(`${key}.drain`, "drain");
 
   const name = selectionRequest ? "apply" : "prepare";
+  const backlogStep = `${key}.${name}`;
   const backlogRequest = selectionRequest ?? input.prepare;
   const state = current(backlogRequest.specId);
-  let result, tasks;
+  const appliedSelection = resumed ? markerFor(backlogStep) : null;
+  let selectionApplied = !!appliedSelection;
+  let result, tasks, view;
   if (selectionRequest) {
-    const { backlog, ...planned } = planApply(selectionRequest);
-    result = { ...planned, acceptance: backlog.acceptance, acceptanceHistory: backlog.acceptanceHistory };
-    tasks = backlog.tasks;
+    if (appliedSelection) {
+      result = { ...appliedSelection.result };
+      view = result.view;
+    } else {
+      const { backlog, ...planned } = planApply(selectionRequest);
+      selectionApplied = resumed && planned.replay;
+      result = { ...planned, acceptance: backlog.acceptance, acceptanceHistory: backlog.acceptanceHistory };
+      tasks = backlog.tasks;
+      // The same task-filtered view is published by apply; a Board writer
+      // cannot grow this launch between preflight and publication.
+      if (intent && result.selected?.id === intent.taskId)
+        view = await selectedBoardView(selectionRequest, result.selected.id);
+    }
   } else {
     const { backlog, path, digest } = state;
     tasks = backlog?.tasks ?? [];
@@ -2847,16 +2895,19 @@ function checkGroupedBudget(operation, input, key, directory, selectionRequest) 
       cancelledScope: backlog ? cancelledScope(backlog, operation) : [],
       lastConfirmedUnit: tasks.find(task => task.status === "done" && task.id === backlogRequest.previousConfirmedUnit)?.id ?? null };
   }
-  const backlogStep = `${key}.${name}`;
   stageMarker(backlogStep, name, {
-    result: { ...result, view: { posts: [], topicId: 1, authority: BOARD_VIEW_AUTHORITY } },
+    result: { ...result, view: view ?? { posts: [], topicId: 1, authority: BOARD_VIEW_AUTHORITY } },
     context: { tasks, digest: result.digest, current: result.selected ?? null },
   });
   compactBacklogStep(operation, name, result);
-  const page = readRequestPage({ invocation, cursor: input.requests?.cursor });
-  // A racing todo writer can add the observation row if it wasn't a replay.
-  stage("budget-request-observation", "observation", { operation: "requests", result: page });
-  stageMarker(`${key}.requests`, "requests", { result: { ...page, requests: [], next: 0 } });
+  const cursor = input.requests?.cursor;
+  const observed = resumed ? markerFor(`${key}.requests`) : null;
+  const page = observed?.result ?? readRequestPage({ invocation, cursor });
+  const observation = `requests:${cursor}:${canonicalDigest(page)}`;
+  if (!intent) stage("budget-request-observation", "observation", { operation: "requests", result: page });
+  else if (!observed && !rows.some(row => row.opKey === observation))
+    stage(observation, "observation", { operation: "requests", result: page });
+  stageMarker(`${key}.requests`, "requests", { result: intent ? page : { ...page, requests: [], next: 0 } });
   const steps = [
     { key: `${key}.drain`, operation: "drain", result: drain },
     { key: backlogStep, operation: name, result: { ...result, view: null, viewBytes: GROUPED_BOARD_VIEW_MAX, viewDigest: hash } },
@@ -2871,39 +2922,38 @@ function checkGroupedBudget(operation, input, key, directory, selectionRequest) 
       projection: { invocation, operation, steps: projectedSteps },
     }, GROUPED_BOARD_VIEW_MAX + REQUEST_PAGE_MAX + archiveBytes + (operation === "advance" ? advanceDemandReserve(P) : 0));
   };
-  fit(project());
-  const receiptRow = () => stageReceipt(key, { operation, steps });
-  if (input.baseline && selectionRequest) {
-    const intent = input.baseline;
-    const candidate = { head: hash, fingerprint: hash };
-    const captured = result.selected?.id === intent.taskId && page.next === null &&
-      !page.requests.some(request => request.taskId === intent.taskId);
+  if (!resumed) fit(project());
+  if (intent) {
+    const candidate = intent.baseline;
+    const captured = selectionCanCapture(intent, result, page);
     const baseline = { captured, candidate, intent: { seq: Number.MAX_SAFE_INTEGER, digest: hash }, reason: "requests-pending" };
-    steps.push({ key: `${key}.baseline`, operation: "baseline", result: baseline });
     if (captured) {
-      stage(`intent:${intent.key}`, "intent", { ...intent, baseline: candidate });
-      stageMarker(`${key}.baseline`, "baseline");
-      receiptRow();
-      const P = project();
-      fit(P);
-      // A view at its cap can carry at most this many bytes of post IDs. Each
-      // ID costs at least this much other JSON, plus its digits (up to 16).
-      const id = Number.MAX_SAFE_INTEGER;
-      const smallestPost = continuationBytes({ id, type: "FINDING", content: "", metadata: null });
-      const posts = Array.from({ length: Math.ceil(GROUPED_BOARD_VIEW_MAX / smallestPost) }, () => ({ id }));
+      stage(`intent:${intent.key}`, "intent", intent);
       try {
-        validateWorkerLaunch(intent, boundedPreview(P, groupedPreviewLimit(P)), { posts });
+        groupedBaselineBudget(operation, { ...input, key }, "baseline", intent, {}, [
+          steps[0], { ...steps[1], result: { ...result, view } }, { ...steps[2], result: page },
+        ], rows);
       } catch (error) {
-        if (error.code === "execute-continuation-budget:baseline" && intent.attempt <= A_max)
-          throwContinuationBudget(operation, `The selected worker launch does not fit: ${error.message}`);
-        throw error;
+        // Replay can see newer requests, or a newer view if the backlog
+        // was written but the apply marker was not committed.
+        if (!selectionApplied || error.code !== "execute-continuation-budget:selection") throw error;
+        return { view, page, deferCapture: true };
       }
-      return;
+      stageMarker(`${key}.baseline`, "baseline");
     }
+    steps.push({ key: `${key}.baseline`, operation: "baseline", result: baseline });
   }
-  receiptRow();
-  fit(project());
+  if (!resumed) {
+    stageReceipt(key, { operation, steps });
+    fit(project());
+  }
   if (operation === "advance") return { preparedDigest: state.digest };
+  return { view, page };
+}
+
+function selectionCanCapture(intent, applied, page) {
+  return applied.selected?.id === intent.taskId && page.next === null &&
+    !page.requests.some(request => request.taskId === intent.taskId);
 }
 
 export async function grouped(operation, input, hooks = {}) {
@@ -2966,7 +3016,7 @@ export async function grouped(operation, input, hooks = {}) {
     checkDrainCancelledScope(root, invocation, applies);
   }
   if (!exactReplay && operation !== "close") {
-    try { budget = checkGroupedBudget(operation, input, key, directory, selectionRequest); }
+    try { budget = await checkGroupedBudget(operation, input, key, directory, selectionRequest); }
     catch (error) {
       // Ordinary director rejection still goes through the recorded apply.
       // A budget rejection, in contrast, may not publish even the operation.
@@ -3000,11 +3050,11 @@ export async function grouped(operation, input, hooks = {}) {
   const operationSaved = commitExecute(root, invocation, `operation:${key}`, requestDigest, "operation",
     { operation, request: { ...request, key }, ...(admissionReference ? { admission: admissionReference } : {}) });
   const steps = [];
-  async function step(name, request, execute, verify = () => {}, validateIntent) {
+  async function step(name, request, execute, verify = () => {}, validateIntent, observedMarker) {
     const subkey = stepKey(`${key}.${name}`);
-    const markerPath = path.join(directory, "steps", sha256(subkey), "000000.json");
+    const markerPath = stepMarkerPath(directory, subkey);
     const digest = canonicalDigest(request);
-    let marker = readMarker(markerPath);
+    let marker = observedMarker === undefined ? readMarker(markerPath) : observedMarker;
     if (marker && (marker.key !== subkey || marker.requestDigest !== digest))
       throw new Error("loop-io grouped step replay differs");
     if (marker) await verify(marker.result);
@@ -3057,7 +3107,7 @@ export async function grouped(operation, input, hooks = {}) {
   if (selectionRequest) {
     const request = selectionRequest;
     try {
-      selected = await step("apply", request, () => runOperation("apply", request),
+      selected = await step("apply", request, () => runOperation("apply", request, budget?.view),
         receipt => {
           if (readBacklog(root, request.specId).digest !== receipt.digest)
             throw new Error("backlog-conflict: completed selection changed");
@@ -3071,7 +3121,7 @@ export async function grouped(operation, input, hooks = {}) {
   }
   const requests = { invocation, cursor: input.requests?.cursor };
   let page = await step("requests", requests, () => observeRequests(requests));
-  async function baseline(name, intent, eligible, reason, details = {}) {
+  async function baseline(name, intent, eligible, reason, details = {}, observedMarker) {
     const cancelled = page.requests.some(request => request.taskId === intent?.taskId);
     // Close offers a speculative successor; only the root decides whether to launch it.
     const overLimit = name === "nextBaseline" && intent.attempt > A_max;
@@ -3099,10 +3149,27 @@ export async function grouped(operation, input, hooks = {}) {
       if (saved.captured && !replayedCapture &&
           canonicalDigest(captureBaseline({ intent })) !== canonicalDigest({ candidate: saved.candidate }))
         throw new Error("loop-io completed baseline changed");
-    }, check);
+    }, check, observedMarker);
   }
-  if (operation === "selection" && input.baseline)
-    await baseline("baseline", input.baseline, selected.selected?.id === input.baseline.taskId, "not-selected");
+  if (operation === "selection" && input.baseline) {
+    const intent = input.baseline;
+    // Reuse this verified marker for the step's replay check below.
+    const saved = readMarker(stepMarkerPath(directory, `${key}.baseline`));
+    let deferCapture = budget?.deferCapture || saved?.request.reason === "requests-changed";
+    // Keep the late request observation. A racing todo append can increase
+    // the launch charge; an unadmitted snapshot may refuse grouped capture,
+    // but must not turn the already applied selection into a budget rejection.
+    if (budget && !deferCapture && selectionCanCapture(intent, selected, page) &&
+        canonicalDigest(page) !== canonicalDigest(budget.page)) {
+      try { groupedBaselineBudget(operation, { ...input, key }, "baseline", intent, {}, steps); }
+      catch (error) {
+        if (error.code !== "execute-continuation-budget:selection") throw error;
+        deferCapture = true;
+      }
+    }
+    await baseline("baseline", intent, !deferCapture && selected.selected?.id === intent.taskId,
+      deferCapture ? "requests-changed" : "not-selected", {}, saved);
+  }
   let contextPeak;
   if (operation === "close") {
     const request = gateRequest;
@@ -3145,9 +3212,12 @@ export async function grouped(operation, input, hooks = {}) {
           throw new Error("loop-io next baseline attempt mismatch");
       }
       const outcome = sealed.receipt.outcome;
-      const variant = kind === "pause" && request.workerStatus !== "blocked" && ["sealed", "observed"].includes(outcome) ? outcome : null;
+      const refusal = closeSuccessorRefusal(input.taskFrame, gateReceipt.receipt);
+      const variant = kind === "pause" && request.workerStatus !== "blocked" &&
+        (!refusal || request.checkpoint.attempt >= A_max) && ["sealed", "observed"].includes(outcome) ? outcome : null;
       await baseline("nextBaseline", input.nextBaseline[variant ?? "sealed"], variant !== null,
-        request.workerStatus === "blocked" ? "blocked" : kind === "unit" ? "unit" : outcome,
+        request.workerStatus === "blocked" ? "blocked" : kind === "unit" ? "unit" :
+          request.checkpoint.attempt >= A_max ? outcome : refusal ?? outcome,
         { variant, sealOutcome: outcome });
     }
   }
@@ -3157,7 +3227,7 @@ export async function grouped(operation, input, hooks = {}) {
 }
 
 function shareReplayGateTask(receipt) {
-  if (receipt.P) receipt = { ...receipt, P: shareCloseCheckpointAuthority(receipt.P) };
+  if (receipt.P) receipt = { ...receipt, P: shareCheckpointAuthority(receipt.P) };
   const task = receipt.gateTask;
   const selected = receipt.P?.prompt.selectedTask;
   if (!task || task.id !== selected?.id) return receipt;
@@ -3182,7 +3252,8 @@ export function transportOutput(operation, receipt) {
         ? shareReplayGateTask(Array.isArray(receipt.gates) ? copyWorkerKnowledgePosts(taskGateWire(receipt), sameOutputCopy) : receipt) :
           operation === "taskDelta" && receipt.P
             ? shareReplayGateTask(copyWorkerKnowledgePosts(receipt, sameOutputCopy))
-            : operation === "baseline" ? copyWorkerKnowledgePosts(receipt, sameOutputCopy) : receipt);
+            : operation === "baseline"
+              ? copyWorkerKnowledgePosts({ ...receipt, P: shareCheckpointAuthority(receipt.P) }, sameOutputCopy) : receipt);
     if (Buffer.byteLength(output) > EXECUTE_TRANSPORT_MAX) throw new Error(`loop-io admission projection exceeds ${EXECUTE_TRANSPORT_MAX} bytes`);
     return output;
   };

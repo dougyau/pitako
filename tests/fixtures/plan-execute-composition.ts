@@ -92,7 +92,8 @@ export function childResponse(key: string, request: any, metadata: any, checkout
     const base = require("node:url").pathToFileURL(metadata.loopIO ?? require("node:path").resolve("skills/execute/loop-io.mjs"));
     const { commitRequestObservation } = await import(new URL("./observe.mjs", base).href);
     const { executeEpoch, withExecuteStore } = await import(new URL("./ledger.mjs", base).href);
-    const page = { version: 1, ok: true, invocation: input.invocation, requests: [], next: null };
+    const page = metadata.readRequestPage?.(input) ??
+      { version: 1, ok: true, invocation: input.invocation, requests: [], next: null };
     const output = await withExecuteStore(metadata.root, input.invocation,
       () => commitRequestObservation(metadata.root, input, page),
       epoch ?? (input.observation ? executeEpoch(input.invocation, input.observation.key) : 0),
@@ -120,10 +121,20 @@ export function childResponse(key: string, request: any, metadata: any, checkout
     if (input.operation === "baseline" || input.operation === "reviewOriginals" && input.invocation) return (async () => {
       if (process.cwd() !== metadata.root && metadata.runDeterministic)
         return metadata.runDeterministic(key, request, metadata, checkout);
-      const runtime = await import(require("node:url").pathToFileURL(metadata.loopIO ?? require("node:path").resolve("skills/execute/loop-io.mjs")).href);
+      const entry = require("node:url").pathToFileURL(metadata.loopIO ?? require("node:path").resolve("skills/execute/loop-io.mjs"));
+      const runtime = await import(entry.href);
       const { operation, ...params } = input;
+      const run = () => runtime.runOperation(operation, params);
+      let receipt;
+      if (operation === "baseline") {
+        // Like the CLI, keep the baseline's verified reads and writes in one store session.
+        const { executeEpoch, withExecuteStore } = await import(new URL("./ledger.mjs", entry).href);
+        const invocation = params.invocation ?? params.intent.association.invocation;
+        receipt = await withExecuteStore(metadata.root, invocation, run, executeEpoch(invocation, params.key ?? key),
+          params.storeId ? { storeId: params.storeId, expectedHead: params.expectedHead } : undefined);
+      } else receipt = await run();
       return { key, ok: true, agent: request.agent, runId: nativeRunId,
-        output: JSON.stringify(await runtime.runOperation(operation, params)), results: [{ exitCode: 0 }] };
+        output: JSON.stringify(receipt), results: [{ exitCode: 0 }] };
     })();
     if (input.operation === "gate" && input.refs) return (async () => {
       const runtime = await import(require("node:url").pathToFileURL(metadata.loopIO ?? require("node:path").resolve("skills/execute/loop-io.mjs")).href);

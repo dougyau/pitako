@@ -1,13 +1,14 @@
 import type { PitakoStore, StoreRecord, StoreHead, CommitResult, VerifiedStoreRecord } from "../../extensions/pitako-store.ts";
 import type { CheckpointIntent, SealerRequest } from "../../extensions/execute-checkpoint.ts";
+import type { baselineHistoryFacts } from "../../extensions/execute-state.ts";
 import type { Backlog, GateResult } from "./loop.ts";
 
 export { canonicalJSON } from "../../extensions/canonical.mjs";
 export function readRequest(raw: string): unknown;
-export function baselineHistory(row: VerifiedStoreRecord): {
+export function baselineHistory(row: VerifiedStoreRecord | undefined): {
   key: string;
   ref: { seq: number; digest: string; contentDigest: string };
-  facts: { results: unknown[]; intentions: unknown[]; taskState: unknown; view: unknown };
+  facts: NonNullable<ReturnType<typeof baselineHistoryFacts>>;
 } | undefined;
 export function closedWorkerHistory(row: VerifiedStoreRecord, sources: readonly VerifiedStoreRecord[]): {
   ref: { seq: number; digest: string; contentDigest: string };
@@ -144,6 +145,8 @@ export function withExecuteStore<T>(root: string, invocation: string, fn: () => 
   cursor?: { storeId: string; expectedHead: StoreHead }): Promise<T>;
 export function executeProjection(rows: readonly StoreRecord[]): ExecuteProjection;
 export function fullExecuteProjection(rows: readonly StoreRecord[]): ExecuteProjection;
+export function projectionWithRow(rows: readonly StoreRecord[], opKey: string, kind: string, body: unknown, offset?: number): ExecuteProjection;
+export function validateWorkerLaunch(intent: CheckpointIntent, projection: ExecuteProjection, view?: { posts: { id: number }[] } | null): number;
 export function executeStore(root: string, invocation: string, writer?: boolean, epoch?: number): { store: PitakoStore<ExecuteProjection>; scope: string; head?: StoreHead };
 export function commitExecute(root: string, invocation: string, opKey: string, requestDigest: string, kind: string, body: unknown): ExecuteCommit;
 export function admitExecuteRoot(root: string, invocation: string, admission: RootAdmission): ExecuteCommit & { result: RootAdmission };

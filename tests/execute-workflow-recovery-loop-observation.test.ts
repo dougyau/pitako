@@ -3,7 +3,9 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import path from "node:path";
 import { readReviewOriginal, readBacklog } from "../skills/execute/loop.ts";
 import { canonicalDigest } from "../extensions/canonical.mjs";
-import { executeStore } from "../skills/execute/ledger.mjs";
+import { baselineHistory, executeStore, projectionWithRow, validateWorkerLaunch } from "../skills/execute/ledger.mjs";
+import { GROUPED_BOARD_VIEW_MAX, SELECTED_TASK_MAX, continuationBytes } from "../skills/execute/budget.ts";
+import { transportOutput } from "../skills/execute/loop-io.mjs";
 import { applyCheckpoint, restoreCheckpoint, type CheckpointIntent } from "../extensions/execute-checkpoint.ts";
 import { readExecuteIntentContext } from "../extensions/execute-intent.ts";
 import { EXECUTE_STATE_VERSION } from "../extensions/execute-state.ts";
@@ -13,7 +15,8 @@ import { validateToolArguments } from "@earendil-works/pi-ai";
 import { validateWorkflowScript } from "../node_modules/pi-subagents/src/workflows/scripted-workflow.js";
 import { MISSION_STATE_MAX_BYTES } from "../node_modules/pi-subagents/src/missions/workflow-state.js";
 import { digest, MAX_SPEC_BYTES, SPEC_SECTIONS } from "../extensions/spec-plans.ts";
-import { executeControllerFixture, executeField, source, copy, gaps, closedInterruptedProducer, cutAt, config, candidate, expectImpediment, publicationWitness, type Result } from "./fixtures/execute-workflow.ts";
+import { executeControllerFixture, executeField, source, copy, gaps, closedInterruptedProducer, cutAt, config, candidate,
+  expectImpediment, maximalExecuteViewOptions, publicationWitness, seedMaximalExecuteTask, type Result } from "./fixtures/execute-workflow.ts";
 import { childResponse, realCheckoutCompositionFixture } from "./fixtures/plan-execute-composition.ts";
 import { expectProcessBudget } from "./fixtures/process-budget.ts";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
@@ -3617,10 +3620,21 @@ describe("checkpoint-first interrupted selected-task continuation", () => {
     expect(result.status).toBe("complete");
   });
 
-  test.each(["before-restoration-launch", "before-result-save", "after-result-save"])("reconciles %s without repeating the interrupted or restored writer", async cut => {
-    const fx = fixture(undefined, { realCheckout: true, readOnly: true }); fx.setLimit(1);
-    const successor = "invoke-human-1.l1.t1.a2";
-    cutAt(fx, value => cut === "after-result-save" ? value.loop.cursor === 1
+  test.each(["after-restoration-baseline-commit", "after-baseline-max-bytes", "after-baseline-max-post-count",
+    "before-restoration-launch", "before-result-save", "after-result-save"])(
+    "reconciles %s without repeating the interrupted or restored writer", async cut => {
+    const maximal = cut.startsWith("after-baseline-max-");
+    const afterBaseline = maximal || cut === "after-restoration-baseline-commit";
+    const spec = "---\npitako-spec: 1\nid: spec\nstatus: complete\n---\n" +
+      SPEC_SECTIONS.map(section => `## ${section}\nRetain the exact admitted subject.\n`).join("\n");
+    const fx = fixture(afterBaseline ? spec : undefined, {
+      realCheckout: true, readOnly: true, ...(maximal
+        ? { ...maximalExecuteViewOptions(cut.endsWith("post-count")), rootPrefixBytes: 83 } : {}),
+    });
+    if (maximal) seedMaximalExecuteTask(fx, spec);
+    fx.setLimit(1);
+    const prior = "invoke-human-1.l1.t1.a1", successor = "invoke-human-1.l1.t1.a2";
+    if (!afterBaseline) cutAt(fx, value => cut === "after-result-save" ? value.loop.cursor === 1
       : cut === "before-restoration-launch"
         ? value.action.key === successor && value.action.kind === "launched" && value.action.runId === null
         : value.loop.attempt?.number === 2 && value.loop.attempt.stage === "result");
@@ -3629,21 +3643,71 @@ describe("checkpoint-first interrupted selected-task continuation", () => {
       if (request.key === successor) restoreRecordedAttempt(fx, request.key, "invoke-human-1.l1.t1.a1");
       return normal();
     });
-    const first = await fx.executeNative();
+    let liveWire: string | undefined, replayWire: string | undefined;
+    if (afterBaseline) {
+      fx.setFailSave(() => liveWire !== undefined);
+      fx.setLaunchRespond(async (request, normal) => {
+        const result = await normal();
+        if (request.key === `${successor}.baseline` && result.ok) {
+          liveWire = transportOutput("baseline", JSON.parse(result.output!));
+          return { ...result, output: liveWire };
+        }
+        if (request.key === `${prior}.recover.r1` && result.ok) replayWire = result.output;
+        return result;
+      });
+    }
+    const first = await (afterBaseline ? fx.executeRegistered() : fx.executeNative());
     expect(first.status).toBe("partial");
     expect(first.reason).toContain("Essential persistence failed");
     const count = fx.launches.length;
     const retained = copy(fx.current());
     const sealPath = path.join(fx.root, ".pi/subagents/checkpoints", successor, "unit.json");
     const priorSeal = cut === "after-result-save" ? readFileSync(sealPath) : undefined;
+    const gatesBefore = fx.gateExecutions();
+    const rows = afterBaseline ? storeTipRows(fx) : [];
+    const baseline = rows.find(row => row.opKey === `operation:${successor}.baseline`);
+    const history = baselineHistory(baseline);
+    if (afterBaseline) {
+      expect(retained.loop.attempt.number).toBe(1);
+      expect(retained.action).toMatchObject({ kind: "launched", role: "worker", op: "selection", key: prior });
+      expect(baseline!.seq).toBeGreaterThan(retained.head.seq);
+      expect(rows.some(row => row.seq > baseline!.seq && row.kind === "intent" &&
+        executeField(row.body, "key") === successor)).toBe(true);
+      expect(fx.native.has(successor)).toBe(false);
+      const request = executeField(baseline!.body, "request") as {
+        intent: Parameters<typeof validateWorkerLaunch>[0]; continuation: { view: Parameters<typeof validateWorkerLaunch>[2] };
+      };
+      const launch = projectionWithRow(rows.slice(0, baseline!.seq), `intent:${successor}`, "intent", request.intent);
+      const charge = validateWorkerLaunch(request.intent, launch, request.continuation.view);
+      const bytes = Buffer.byteLength(liveWire!);
+      expect(charge).toBeLessThanOrEqual(61_440);
+      expect(bytes).toBeLessThanOrEqual(61_440);
+      expect(JSON.parse(liveWire!).P.prompt.execution.continuation.history).toEqual(history!.ref);
+      if (maximal) {
+        expect(continuationBytes(history!.facts.view)).toBe(GROUPED_BOARD_VIEW_MAX);
+        expect(continuationBytes(JSON.parse(liveWire!).P.prompt.selectedTask)).toBe(SELECTED_TASK_MAX);
+      }
+      console.log(`restoration a2 ahead of a1 (${cut}): ${charge} B launch charge (${61_440 - charge} B spare); ${bytes} B baseline transport`);
+    }
     fx.setFailSave();
-    const continued = await fx.executeNative();
+    const continued = await (afterBaseline ? fx.executeRegistered(script => {
+      const config = JSON.parse(script.match(/^const config = (.+);$/m)![1]!);
+      expect(config.baselineHistory).toEqual({ storeId: retained.storeId, cursorHead: retained.head, sources: [history] });
+      return script;
+    }) : fx.executeNative());
     expect(continued.status, continued.reason).toBe("partial");
     expect(fx.history()[0].results).toContainEqual(expect.objectContaining({ taskId: "change1", attempt: 2, status: "complete" }));
     expect(fx.calls.filter(call => call.agent === "pitako.worker").map(call => call.key))
       .toEqual(["invoke-human-1.l1.t1.a1", "invoke-human-1.l1.t1.a2"]);
     expect(fx.calls.some(call => call.resume)).toBe(false);
     expect(fx.history()).toHaveLength(1);
+    if (afterBaseline) {
+      expect(replayWire, JSON.stringify({ action: retained.action, keys: fx.launches.slice(count).map(call => call.key) })).toBeDefined();
+      expect(Buffer.byteLength(replayWire!)).toBeLessThanOrEqual(61_440);
+      expect(JSON.parse(replayWire!).P.prompt.execution.continuation).toEqual(JSON.parse(liveWire!).P.prompt.execution.continuation);
+      expect(fx.gateExecutions()).toBe(gatesBefore + 1);
+      expect(continued.loopsConsumed).toBe(1);
+    }
     if (cut === "after-result-save") {
       expect(retained.action).toMatchObject({ kind: "launched", key: `${successor}.task-synthesis` });
       const added = fx.launches.slice(count);
@@ -3691,7 +3755,8 @@ describe("checkpoint-first interrupted selected-task continuation", () => {
     expect(fx.calls.some(call => call.resume)).toBe(false);
   });
 
-  test("a previously pending restoration successor is admitted when its exact result settles", async () => {
+  test.each(["worker-activity", "native-dispatch"] as const)(
+    "a restoration successor at %s is admitted when its exact result settles", async halt => {
     const fx = fixture(undefined, { realCheckout: true, readOnly: true }); fx.setLimit(1);
     let successor: Result | undefined;
     fx.setRespond((request, normal) => {
@@ -3699,25 +3764,29 @@ describe("checkpoint-first interrupted selected-task continuation", () => {
       if (request.key.endsWith(".t1.a2")) {
         restoreRecordedAttempt(fx, request.key, "invoke-human-1.l1.t1.a1");
         successor = normal();
+        if (halt === "native-dispatch") throw Error("Dispatch response was lost after launch");
         return { ...successor, ok: false, state: "running", structuredOutput: undefined, results: [] };
       }
       return normal();
     });
-    expect((await fx.executeNative()).status).toBe("blocked");
+    const first = await fx.executeNative();
+    expect(first.status, first.reason).toBe(halt === "worker-activity" ? "blocked" : "partial");
     const key = "invoke-human-1.l1.t1.a2";
     const { runId } = successor!;
-    expect(fx.current()).toMatchObject({ action: { kind: "launched", role: "worker", key, runId },
-      halt: { stage: "worker-activity" }, budget: { consumedLoops: 1, maxCycles: 1 } });
+    expect(fx.current()).toMatchObject({
+      action: { kind: "launched", role: "worker", key, runId: halt === "worker-activity" ? runId : null },
+      halt: { stage: halt }, budget: { consumedLoops: 1, maxCycles: 1 },
+    });
     const request = fx.calls.find(call => call.key === key)!;
     // Status alone is not a worker original. Publish the settled bytes under
     // the same admitted identity, as the native child does on completion.
     childResponse(key, request, { root: fx.root, workerRunId: runId }, undefined, 1, successor!.structuredOutput);
-    fx.setStatus(ref => ref === runId ? { ...copy(successor!), state: "complete" }
+    fx.setStatus(ref => ref === runId || ref === key ? { ...copy(successor!), state: "complete" }
       : copy(fx.native.get(ref) ?? { ok: true, results: [] }));
     const continued = await fx.executeNative();
     expect(continued.status, continued.reason).toBe("partial");
     expect(fx.history()[0].results).toContainEqual(expect.objectContaining({ taskId: "change1", attempt: 2, status: "complete" }));
-    expect(fx.calls.filter(call => call.key.endsWith(".t1.a2"))).toHaveLength(1);
+    expect(fx.launches.filter(call => call.key === key)).toHaveLength(1);
     expect(fx.calls.some(call => call.resume)).toBe(false);
     expect(fx.history()).toHaveLength(1);
   });

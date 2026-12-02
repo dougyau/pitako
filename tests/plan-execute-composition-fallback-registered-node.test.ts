@@ -110,9 +110,8 @@ describe("plan/execute packaged composition", () => {
           host: async (key: string, request: any) => {
             let stdout;
             if (key === "fixture-closing") stdout = JSON.stringify({ ...input.metadata, checkout: candidate() });
-            // Keep the real shell/Node transport in one case; recovery variants
-            // reuse the inspector loaded in this file-owned Node process.
-            else if (input.mode === "restored" && key === "inspect-initial") stdout = io.execFileSync("sh", ["-c", request.command], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+            // The admission cases cover shell transport. Here round-trip the
+            // granted command, using the inspector already loaded in this process.
             else {
               const argv = [...request.command.matchAll(/'((?:[^']|'\\'')*)'/g)].map(match => match[1].replaceAll("'\\''", "'"));
               const entry = new URL("./inspect.mjs", input.loopLoader);
@@ -910,8 +909,8 @@ describe("plan/execute packaged composition", () => {
       const spec = assignmentSpec(root);
       const content = mode === "fresh" ? spec.content + '"'.repeat(MAX_SPEC_BYTES - Buffer.byteLength(spec.content)) : spec.content;
       writeFileSync(spec.source, content); writeFileSync(path.join(root, "owned"), "existing WIP");
-      // Two close/repair pairs demonstrate exhaustion; fresh and reentry
-      // cover the longer host-free path through a successful final close.
+      // Two close/repair pairs exhaust the short budget; fresh and reentry
+      // use the same prefix and then reach a successful final close.
       const maxCycles = mode === "exhausted" ? 4 : 10;
       writeFileSync(path.join(global, "settings.json"), JSON.stringify({ pitako: { execute: { maxCycles } } }));
       const hooks = new Map<string, any>();
@@ -966,7 +965,8 @@ describe("plan/execute packaged composition", () => {
               }
               let result;
               if(request.agent==="pitako.worker")io.captureCheckpoint(readExecuteIntentContext(input.root, storage.get("pitako-execute")).intent, ["owned"]);
-              result=await respond(key,request,input.metadata,checkout,input.mode==="exhausted"?11:8);
+              const completeLoop = ["fresh", "reentry"].includes(input.mode) ? 5 : 11;
+              result=await respond(key,request,input.metadata,checkout,completeLoop);
               if(request.agent==="pitako.checkout-observer") {
                 const observed=JSON.parse(result.output);
                 closings.set(loop,{number:loop,closing:{candidate:observed.checkout,ref:result}});
@@ -992,16 +992,15 @@ describe("plan/execute packaged composition", () => {
         evidence: new URL("../extensions/spec-plans.ts", import.meta.url).href }, harness.toString(), ([exit, output, errors]) => {
         expect(exit, errors).toBe(0);
         const observed = JSON.parse(output), saved = observed.saved;
-        // Final gaps alternate with repair tasks; the first final candidate after loop 8 is loop 9.
+        // Final gaps alternate with repair tasks; the final candidate after two pairs is loop 5.
         const success = ["fresh", "reentry"].includes(mode), early = ["legacy", "interrupted-admission"].includes(mode);
         expect(observed.first).toMatchObject({ status: success ? "complete" : mode === "stop" ? "cancelled" : ["exhausted", "capacity"].includes(mode) ? "partial" : "blocked",
-          loopsConsumed: early ? 0 : success ? 9 : mode === "exhausted" ? maxCycles : 7 });
+          loopsConsumed: early ? 0 : success ? 5 : mode === "exhausted" ? maxCycles : 7 });
         expect(observed.hosts).toEqual(mode === "legacy" ? [] : mode === "reentry"
           ? ["inspect-initial", "inspect-initial"] : ["inspect-initial"]);
         const closing = observed.closings;
         // Only final loops dispatch a closing observer; repair loops seal their task instead.
-        expect(closing.map((loop: any) => loop.number)).toEqual(early ? [] : success ? [1, 3, 5, 7, 9]
-          : mode === "exhausted" ? [1, 3] : [1, 3, 5]);
+        expect(closing.map((loop: any) => loop.number)).toEqual(early ? [] : mode === "exhausted" ? [1, 3] : [1, 3, 5]);
         if (!early) {
           expect(saved.association.maxCycles).toBe(maxCycles); expect(saved.association.digest).toBe(digest(content));
           expect(new Set(closing.map((loop: any) => loop.closing.ref.asyncDir)).size).toBe(closing.length);
@@ -1013,7 +1012,7 @@ describe("plan/execute packaged composition", () => {
         }
         if (mode === "reentry") {
           expect(observed.second.status).toBe("complete");
-          expect(observed.calls.filter((key: string) => key.endsWith(".checkout"))).toHaveLength(5);
+          expect(observed.calls.filter((key: string) => key.endsWith(".checkout"))).toHaveLength(3);
         }
         if (mode === "capacity") expect(observed.first.reason).toContain("capacity exhausted");
         if (mode === "legacy") expect(observed.calls).toEqual([]);
@@ -1171,8 +1170,10 @@ test.each(["complete", "receipt-save-cut", "result-save-cut", "seal-save-cut", "
             else process.env.PI_CODING_AGENT_DIR = prior;
           }
         };
-        const second = input.mode === "complete" ? null : await reenter();
-        const third = input.mode === "pending" ? null : await reenter();
+        const second = await reenter();
+        // The cursor-save cut resumes with a terminal outcome; check one more
+        // relaunch there rather than repeat terminal replay for every cut.
+        const third = input.mode === "cursor-save-cut" ? await reenter() : null;
         const invocation = storage.get("pitako-execute");
         const {readExecuteAdmission} = await import(pathToFileURL(input.packageRoot + "/extensions/execute-progress.ts"));
         const records = invocation ? readExecuteAdmission(input.root, invocation).records : [];
@@ -1200,7 +1201,8 @@ test.each(["complete", "receipt-save-cut", "result-save-cut", "seal-save-cut", "
         expect(observed.backlog.tasks[0].status).toBe("pending");
         expect(gates).toHaveLength(0);
       } else {
-        expect((observed.second ?? observed.first).status, JSON.stringify(observed)).toBe("partial");
+        if (mode === "complete") expect(observed.first.status).toBe("partial");
+        expect(observed.second.status, JSON.stringify(observed)).toBe("partial");
         expect(gates).toHaveLength(1);
         expect(observed.invocation.loop.cursor).toBe(1);
         expect(observed.backlog.tasks[0]).toMatchObject({id:"repair",status:"done"});
@@ -1209,21 +1211,22 @@ test.each(["complete", "receipt-save-cut", "result-save-cut", "seal-save-cut", "
         expect(observed.secondWorkerRunId).toBeString();
         expect(completed[0].body.result).toMatchObject({ taskId: "repair", status: "complete", attempt: 2,
           ref: { runId: observed.secondWorkerRunId, key: "invoke-human-1.l1.t1.a2" } });
-        expect(observed.third.status).toBe("partial");
+        if (mode === "cursor-save-cut") expect(observed.third.status).toBe("partial");
       }
       expect(observed.calls.filter((call: any) => call.key.endsWith(".director"))).toHaveLength(1);
       expect(observed.calls.some((call: any) => call.key.endsWith("director-synthesis") || call.key.endsWith(".compliance"))).toBe(false);
     });
   });
 
-// Rejects a prompt-only resume claim or a replacement root that loses the saved
-// invocation. The public native resume dispatcher and mission state remain real;
-// only host checks and model-facing child responses are controlled.
-test("registered Node public root resume consumes durable results and closes the same invocation", async () => {
+// Use the original script digest and the actual saved mission cursor. Native
+// resume/relaunch and the registered resource stay real; child responses are controlled.
+test.each(["pending gate", "repair baseline", "standalone successor baseline", "restoration baseline ahead of a1"])(
+  "registered Node public root continuation from %s", async seam => {
   const root = repository(), spec = assignmentSpec(root);
+  const maxCycles = seam === "standalone successor baseline" ? 2 : 1;
   writeFileSync(path.join(root, ".git/info/exclude"), "private-agent/\nnative/\nsessions/\nartifacts/\n");
   mkdirSync(path.join(root, ".pi"), { recursive: true });
-  writeFileSync(path.join(root, ".pi/settings.json"), '{"pitako":{"execute":{"maxCycles":1}}}');
+  writeFileSync(path.join(root, ".pi/settings.json"), JSON.stringify({ pitako: { execute: { maxCycles } } }));
   const child = Bun.spawn(["node", "--disable-warning=ExperimentalWarning", "-e", `
     const fs = require("node:fs"), path = require("node:path"), {pathToFileURL} = require("node:url");
     const {registerHooks, stripTypeScriptTypes} = require("node:module");
@@ -1246,14 +1249,25 @@ test("registered Node public root resume consumes durable results and closes the
       const {missionRecordPath, updateMission} = await import(pathToFileURL(base + "missions/store.js"));
       const {writeWorkflowLaunchRecord} = await import(pathToFileURL(base + "workflows/workflow-launch-record.js"));
       const {appendWorkflowChildJournal, workflowChildFingerprint, workflowScriptDigest} = await import(pathToFileURL(base + "workflows/workflow-reuse.js"));
+      const {readWorkflowResumeClaim} = await import(pathToFileURL(base + "workflows/workflow-resume-claim.js"));
       const {DIRS} = await import(pathToFileURL(base + "shared/types.js"));
       const {resolveWorkflowResource} = await import(pathToFileURL(base + "workflows/workflow-resources.js"));
       await import(pathToFileURL(input.packageRoot + "/skills/execute/loader.mjs"));
       const {default: planExecute} = await import(pathToFileURL(input.packageRoot + "/extensions/plan-execute.ts"));
+      const {readExecuteAdmission} = await import(pathToFileURL(input.packageRoot + "/extensions/execute-progress.ts"));
+      const {baselineHistory, executeStore, resolveRestoreIntents, resolveSealerIntents} = await import(pathToFileURL(input.packageRoot + "/skills/execute/ledger.mjs"));
+      const {readRequestPage} = await import(pathToFileURL(input.packageRoot + "/skills/execute/observe.mjs"));
+      const {canonicalDigest} = await import(pathToFileURL(input.packageRoot + "/extensions/canonical.mjs"));
+      const {equal,deepEqual,ok} = require("node:assert/strict");
+      const pendingGate = input.seam === "pending gate", repair = input.seam === "repair baseline";
+      const successor = input.seam === "standalone successor baseline", restoration = !pendingGate && !repair && !successor;
+      const a1 = "invoke-human-1.l1.t1.a1";
+      const nextWorker = successor ? "invoke-human-1.l2.t1.a1" : "invoke-human-1.l1.t1.a2";
       const sessionId = require("node:crypto").randomUUID(), sourceId = require("node:crypto").randomUUID();
       const mission = prepareMissionLaunch({params:{mission:{title:"Controlled root resume"}}, projectRoot:input.root, ownerSessionId:sessionId});
       const missionPath = missionRecordPath(mission.location, mission.missionId);
       const statePath = missionStatePath(mission.location, mission.missionId);
+      const saved = () => JSON.parse(fs.readFileSync(statePath,"utf8"))["pitako-execute"];
       const args = {root:input.root, id:"assignment", invocation:"human-1", missionId:mission.missionId, missionPath};
       const hooks = new Map(), ctx = {cwd:input.root, sessionManager:{getSessionId:()=>sessionId, getSessionFile:()=>null}, hasUI:false};
       planExecute({on:(name, hook)=>hooks.set(name, hook), events:{emit:(_name, request)=>{request.result={ok:true,registration:{dispose(){}}};}}});
@@ -1268,7 +1282,7 @@ test("registered Node public root resume consumes durable results and closes the
           ...producer,status:"complete",completedAt:new Date().toISOString()}]}),
         selected:{source:path.join(input.root,".pitako/plans/assignment.md"), digest:input.digest, chunks:1}};
       const response = eval('(' + input.response + ')');
-      const {applyCheckpoint, captureCheckpoint} = await import(pathToFileURL(input.packageRoot + "/extensions/execute-checkpoint.ts"));
+      const {applyCheckpoint, captureCheckpoint, restoreCheckpoint, sealCheckpointRequest} = await import(pathToFileURL(input.packageRoot + "/extensions/execute-checkpoint.ts"));
       const {checkoutEvidence} = await import(pathToFileURL(input.packageRoot + "/extensions/spec-plans.ts"));
       const {readExecuteIntentContext} = await import(pathToFileURL(input.packageRoot + "/extensions/execute-intent.ts"));
       Object.assign(metadata, { loopIO: input.packageRoot + "/skills/execute/loop-io.mjs" });
@@ -1279,6 +1293,15 @@ test("registered Node public root resume consumes durable results and closes the
         return {get head(){return read().head;}, get fingerprint(){return read().fingerprint;}};
       };
       const originals = new Map(), deltaKey = "invoke-human-1.l1.t1.a1.delta";
+      const gates = [], workers = [];
+      metadata.gateReceipt = (request, receipt) => { gates.push(request.key); return receipt; };
+      if (restoration) metadata.nativeOutcome = key => key === a1 ? {interrupted:true} : undefined;
+      if (successor) {
+        metadata.readRequestPage = readRequestPage;
+        // The public resume seam owns the root runtime; the sealer CLI has separate coverage.
+        metadata.sealCheckpointRequest = request => sealCheckpointRequest(resolveSealerIntents(request));
+      }
+      let restoreReceipt, reviewOriginal, baselineCommitted = false;
       let deltaFingerprint;
       const boundary = {
         resolveResume:async ref=>{if (!originals.has(ref)) throw Error("Unknown controlled child " + ref); return ref;},
@@ -1286,29 +1309,71 @@ test("registered Node public root resume consumes durable results and closes the
           calls.push(key);
           if (key === deltaKey) deltaFingerprint = workflowChildFingerprint(request);
           let result;
+          if (successor && key === "invoke-human-1.l2.selectionIO") {
+            const {store} = executeStore(input.root,args.invocation);
+            // A paginated foreground request stream defers capture, but none of the requests targets the task.
+            // Keep each committed request; reuse the connection for fixture setup.
+            await store.withSession(() => {
+              for (let i = 0; i < 160; i++) {
+                const requestId = i + "-" + "x".repeat(240);
+                const body = {v:1,invocation:args.invocation,kind:"cancel",origin:"main",requestId,taskId:"unselected",at:1};
+                store.commit("todo:" + args.invocation,undefined,requestId,canonicalDigest(body),()=>({kind:"request",body}));
+              }
+            });
+          }
           if (request.agent === "pitako.worker") {
-            const {intent} = readExecuteIntentContext(input.root, state.get("pitako-execute"));
+            workers.push({key, task:request.task});
+            const {intent,records} = readExecuteIntentContext(input.root, saved());
+            if (restoration && key === nextWorker) {
+              const heading = "CHECKPOINT FALLBACK (same pending task, not a metadata repair):";
+              const restore = JSON.parse(request.task.split(heading + "\\n")[1].split("\\n")[0]);
+              const sources = Array.isArray(restore.checkpoint) ? restore.checkpoint :
+                resolveRestoreIntents(restore.checkpoint, records, intent);
+              restoreReceipt = restoreCheckpoint(sources, restore.authority);
+              equal(fs.readFileSync(path.join(input.root,"owned"),"utf8"), "pre-existing WIP");
+            }
             captureCheckpoint(intent, ["owned"]);
-            applyCheckpoint(intent, [{path:"owned",image:{bytes:Buffer.from("Verified authorized behavior").toString("base64"),mode:420}}]);
+            const work = restoration && key === a1 ? "partial interrupted work" : "Verified authorized behavior";
+            applyCheckpoint(intent, [{path:"owned",image:{bytes:Buffer.from(work).toString("base64"),mode:420}}]);
             result = await response(key, request, metadata, checkout(), 1,
               {work:"Verified authorized behavior",status:"complete",remaining:[],knowledge:{findings:[],handoff:""}});
+            if (restoration && key === a1)
+              result = {...result,ok:false,state:"interrupted",structuredOutput:undefined,results:[]};
+          } else if (repair && key === a1 + ".task-synthesis") {
+            const finding = {summary:"Required error path remains broken",evidence:"owned:1",introducedByDelta:true,affectsTask:true};
+            result = await response(key, request, metadata, checkout(), 1, {
+              completeness:{verdict:"Repair required",score:8,findings:[finding]},
+              correctness:{verdict:"Correct otherwise",score:10,findings:[]},
+              scope:{verdict:"In scope",score:10,findings:[]}, conflict:false,
+              remaining:["Repair the source-evidenced error path"],diagnosis:"Preserve synthesis diagnosis"
+            });
+            reviewOriginal = result.results[0].savedOutputPath;
           } else {
             result = await response(key, request, metadata, checkout());
             if (request.agent === "pitako.execution-director") {
               const exists = fs.existsSync(path.join(input.root,".pitako/backlog/assignment.json"));
-              const task = {id:"unit",title:"unit",goal:"Verify authorized behavior",expectedResult:"Focused verification passes",
+              const id = exists ? "successor" : "unit";
+              const task = {id,title:id,goal:"Verify authorized behavior",expectedResult:"Focused verification passes",
                 status:"pending",origin:{kind:"spec",ref:metadata.selected.source},specRefs:[metadata.selected.source],
                 dependsOn:[],gates:[{id:"unit-check",command:"true",cwd:input.root,timeoutMs:30000}],metric:null,
                 parent:null,remaining:"",progress:{nonImproving:0,last5:[]},history:[]};
-              result.structuredOutput = {select:exists?null:"unit",changes:exists?[]:[{kind:"add",task,reason:"Spec requires verification"}],
+              const select = !exists || successor;
+              result.structuredOutput = {select:select?id:null,changes:select?[{kind:"add",task,reason:"Spec requires verification"}]:[],
                 reason:"Select remaining work",...(!exists?{acceptance:[{id:"full",command:"true",cwd:input.root}]}:{})};
             }
           }
+          if (key === nextWorker + ".baseline" && result.ok) baselineCommitted = true;
           for (const entry of result.results ?? []) entry.usage ??= {input:0,output:0,cacheRead:0,cacheWrite:0,cost:0,turns:0};
           originals.set(key,result); originals.set(result.runId,result);
           return result;
         },
-        status:async ref=>{const result = originals.get(ref); if (!result) throw Error("Unexpected retained query " + ref); return structuredClone(result);},
+        status:async ref=>{const result = originals.get(ref);
+          if (!result) {
+            if (pendingGate) throw Error("Unexpected retained query " + ref);
+            return undefined;
+          }
+          return structuredClone(result);
+        },
         host:async (key, request)=>{
           // Exercise the same inspector in the registered Node runtime; admission tests own shell transport.
           const argv = [...request.command.matchAll(/'([^']*)'/g)].map(match=>match[1]);
@@ -1325,55 +1390,162 @@ test("registered Node public root resume consumes durable results and closes the
         },
       };
       const state = createMissionWorkflowState(mission.location, mission.missionId);
+      if (restoration) fs.writeFileSync(path.join(input.root,"owned"),"pre-existing WIP");
       let cut = false;
       const seeded = await runWorkflowScript({script, ...boundary, state:{get:key=>state.get(key),set:(key,value)=>{
-        if (cut || value.action?.key?.endsWith(".task-reviewer")) {cut=true;throw Error("Controlled root interruption after durable gate");}
+        if (cut || (pendingGate ? value.action?.key?.endsWith(".task-reviewer") : restoration && baselineCommitted)) {
+          cut=true;throw Error("Controlled root interruption");
+        }
         state.set(key,value);
+        if (!pendingGate && !restoration && value.action?.key === nextWorker &&
+            value.action.op === "baseline" && value.action.runId === null) {
+          cut=true;throw Error("Controlled interruption after saving standalone baseline");
+        }
       }}});
-      if (!cut) throw Error("Did not reach durable cut: " + JSON.stringify(seeded.value));
-      const before = JSON.parse(fs.readFileSync(statePath,"utf8"))["pitako-execute"];
+      if (!cut) throw Error("Did not reach durable cut: " + JSON.stringify({reason:seeded.value?.reason,calls}));
+      const before = saved();
       const params = {workflow:"pitako.execute",args,cwd:input.root,async:true,missionId:mission.missionId};
       const sourceDir = path.join(DIRS.async,sourceId);
       fs.mkdirSync(sourceDir,{recursive:true});
       fs.writeFileSync(path.join(sourceDir,"status.json"),JSON.stringify({runId:sourceId,sessionId,mode:"workflow",state:"stopped",cwd:input.root,
         workflow:{scriptDigest:workflowScriptDigest(script),stopCause:"owner-exited"}}));
-      appendWorkflowChildJournal(sourceDir, {type:"settle",key:deltaKey,fingerprint:deltaFingerprint,result:originals.get(deltaKey)});
+      if (pendingGate) appendWorkflowChildJournal(sourceDir, {type:"settle",key:deltaKey,fingerprint:deltaFingerprint,result:originals.get(deltaKey)});
       writeWorkflowLaunchRecord(DIRS.async,sourceId,{version:2,source:"resource",params,scriptDigest:workflowScriptDigest(script),sessionId});
       let settle;
       const settled = new Promise(resolve=>settle=resolve);
-      globalThis.controlledBoundary = native => ({...boundary,
+      globalThis.controlledBoundary = native => {
+        if (!pendingGate) {
+          metadata.workflowRunId = native.workflowRunId;
+          return boundary;
+        }
+        return {...boundary,
         status: async ref => {
           const result = await boundary.status(ref);
           return ref === deltaKey ? {...result,output:"Management preview; no complete delta receipt"} : result;
         },
         // Leave the original delta lookup to native reuse: no replacement agent is registered.
         launch: (key,...args) => (key === deltaKey ? native : boundary).launch(key,...args),
-      });
+        };
+      };
       // Observe settlement without replacing the executor's native state adapter.
       const nativeState = {asyncJobs:new Map(),foregroundRuns:new Map(),foregroundControls:new Map(),currentSessionId:sessionId};
       const pi = {sendMessage:()=>{},events:{emit:()=>{}}};
       const executor = createSubagentExecutor({pi,state:nativeState,config:{defaultSessionDir:path.join(input.root,"sessions")},asyncByDefault:true,
         tempArtifactsDir:path.join(input.root,"artifacts"),getSubagentSessionRoot:()=>path.join(input.root,"sessions"),expandTilde:p=>p,
         discoverAgents:()=>({agents:[]}),refreshResultDelivery:()=>{
-          const claim = JSON.parse(fs.readFileSync(path.join(sourceDir,"resumed-by.1.json"),"utf8"));
-          const file = path.join(DIRS.async,claim.newRunId,"status.json");
-          if (fs.existsSync(file) && ["complete","failed","stopped"].includes(JSON.parse(fs.readFileSync(file,"utf8")).state)) settle();
+          for (const runId of fs.readdirSync(DIRS.async).filter(id=>id !== sourceId)) {
+            const file = path.join(DIRS.async,runId,"status.json");
+            if (fs.existsSync(file) && ["complete","failed","stopped"].includes(JSON.parse(fs.readFileSync(file,"utf8")).state)) settle(runId);
+          }
         }});
+      if (!pendingGate) {
+        const {store,scope} = executeStore(input.root,args.invocation);
+        const tip = store.readRecords(scope);
+        const history = baselineHistory(tip.records.find(row=>row.opKey === "operation:" + nextWorker + ".baseline"));
+        ok(history, JSON.stringify({seeded:seeded.value,before,calls}));
+        equal(before.loop.attempt.number, repair ? 2 : 1);
+        equal(before.action.key, restoration ? a1 : nextWorker);
+        equal(before.action.op, restoration ? "selection" : "baseline");
+        if (!restoration) equal(before.action.runId,null);
+        equal(history.ref.seq > before.head.seq, restoration);
+        if (successor) {
+          const selection = tip.records.find(row=>row.kind === "receipt" && row.body.key === "invoke-human-1.l2.selectionIO");
+          const steps = selection.body.result.steps;
+          ok(steps.find(step=>step.operation === "requests").result.next > 0);
+          equal(steps.find(step=>step.operation === "baseline").result.captured,false);
+        }
+        const resolvedAgain = resolveWorkflowResource("pitako.execute", args, sessionId);
+        ok(resolvedAgain.ok);
+        const config = JSON.parse(resolvedAgain.resource.script.match(/^const config = (.+);$/m)[1]);
+        deepEqual(config.baselineHistory.cursorHead,before.head);
+        deepEqual(config.baselineHistory.sources.find(source=>source.key === nextWorker), history);
+        const callsBefore = calls.slice(), gatesBefore = gates.slice();
+        const nativeBefore = fs.readdirSync(DIRS.async).sort();
+        const refused = await executor.executePublic("public-resume",{action:"resume",id:sourceId},new AbortController().signal,undefined,ctx);
+        equal(refused.isError,true);
+        ok(JSON.stringify(refused.content).includes("workflow resource 'pitako.execute' changed since the run started"),JSON.stringify(refused));
+        equal(readWorkflowResumeClaim(sourceDir),undefined);
+        deepEqual(fs.readdirSync(DIRS.async).sort(),nativeBefore);
+        deepEqual(calls,callsBefore);
+        deepEqual(store.readRecords(scope),tip);
+        deepEqual(saved(),before);
+
+        if (repair) {
+          // An unavailable host-bound source is a Pitako integrity failure,
+          // not another native digest refusal or permission to launch a worker.
+          config.baselineHistory.sources = config.baselineHistory.sources.filter(source=>source.key !== nextWorker);
+          const missing = await runWorkflowScript({...boundary,state,
+            script:resolvedAgain.resource.script.replace(/^const config = .+;$/m,()=> "const config = " + JSON.stringify(config) + ";")});
+          equal(missing.value.status,"blocked",missing.value.reason);
+          equal(missing.value.code,"execute-continuation-integrity",missing.value.reason);
+          deepEqual(store.readRecords(scope),tip);
+          deepEqual(saved(),before);
+          deepEqual(gates,gatesBefore);
+          deepEqual(workers.map(worker=>worker.key),[a1]);
+        }
+        const blocked = hooks.get("tool_call")({toolName:"subagent",
+          input:{workflow:params.workflow,args,cwd:params.cwd,options:{missionId:params.missionId}}},ctx);
+        equal(blocked,undefined);
+        const relaunched = await executor.executePublic("public-relaunch",params,new AbortController().signal,undefined,ctx);
+        ok(!relaunched.isError,JSON.stringify(relaunched));
+        const runId = await settled;
+        equal(runId,relaunched.details.asyncId);
+        const finished = JSON.parse(fs.readFileSync(path.join(DIRS.async,runId,"status.json"),"utf8"));
+        equal(finished.state,"complete",finished.error);
+        const final = saved();
+        const {records} = readExecuteAdmission(input.root,final);
+        deepEqual(records.slice(0,tip.records.length),tip.records);
+        hooks.get("session_shutdown")({},ctx);
+        console.log(JSON.stringify({before,final,finished,gates,gatesBefore,
+          workers,calls,reviewOriginal,restoreReceipt,
+          restored:records.filter(row=>row.kind === "ledger").flatMap(row=>row.body.entries ?? [])
+            .find(entry=>entry.body.result?.ref?.key === nextWorker)?.body.result?.restore?.receipt,
+          backlog:JSON.parse(fs.readFileSync(path.join(input.root,".pitako/backlog/assignment.json"),"utf8"))}));
+        return;
+      }
       const resumed = await executor.executePublic("public-resume",{action:"resume",id:sourceId},new AbortController().signal,undefined,ctx);
       if (resumed.isError) throw Error(JSON.stringify(resumed));
       await settled;
       const claim = JSON.parse(fs.readFileSync(path.join(sourceDir,"resumed-by.1.json"),"utf8"));
-      const successor = JSON.parse(fs.readFileSync(path.join(DIRS.async,claim.newRunId,"status.json"),"utf8"));
+      const resumedRun = JSON.parse(fs.readFileSync(path.join(DIRS.async,claim.newRunId,"status.json"),"utf8"));
       const final = JSON.parse(fs.readFileSync(statePath,"utf8"))["pitako-execute"];
       const again = await executor.executePublic("public-resume-again",{action:"resume",id:sourceId},new AbortController().signal,undefined,ctx);
       hooks.get("session_shutdown")({},ctx);
-      console.log(JSON.stringify({before,final,calls,resumed,again,sourceId,successor,claim,backlog:JSON.parse(fs.readFileSync(path.join(input.root,".pitako/backlog/assignment.json"),"utf8")),seeded:seeded.value}));
+      console.log(JSON.stringify({before,final,calls,resumed,again,sourceId,successor:resumedRun,claim,backlog:JSON.parse(fs.readFileSync(path.join(input.root,".pitako/backlog/assignment.json"),"utf8")),seeded:seeded.value}));
     })().catch(error=>{console.error(error);process.exitCode=1;});
   `], { cwd: root, env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root,"private-agent"), PI_SUBAGENTS_TEMP_ROOT:path.join(root,"native") }, stdin:"pipe",stdout:"pipe",stderr:"pipe" });
   const lifecycle = checkpointLifecycle(child, ([exit, output, errors]) => {
     expect(exit,errors).toBe(0);
     expect(errors).not.toContain("unawaited runs.run launch(es)");
     const observed = JSON.parse(output);
+    if (seam !== "pending gate") {
+      const a1 = "invoke-human-1.l1.t1.a1";
+      const worker = maxCycles === 2 ? "invoke-human-1.l2.t1.a1" : "invoke-human-1.l1.t1.a2";
+      expect(observed.finished.workflow.resumeOrigin).toBeUndefined();
+      expect(observed.finished.workflow.value).toMatchObject({ invocation: "human-1", loopsConsumed: maxCycles, status: "partial" });
+      expect(observed.final.action, observed.finished.workflow.value.reason).toEqual({ kind: "terminal" });
+      expect(observed.before.budget.consumedLoops).toBe(maxCycles);
+      expect(observed.final.budget).toMatchObject({ maxCycles, consumedLoops: maxCycles });
+      expect(observed.workers.map((call: { key: string }) => call.key)).toEqual([a1, worker]);
+      expect(observed.gates).toEqual([...observed.gatesBefore, `${worker}.gate`]);
+      expect(observed.gatesBefore).toEqual(seam === "restoration baseline ahead of a1" ? [] : [`${a1}.gate`]);
+      expect(observed.backlog.tasks.every((task: { status: string }) => task.status === "done")).toBe(true);
+      if (seam === "repair baseline") {
+        const prompt = observed.workers[1].task;
+        for (const evidence of ["Required error path remains broken", "Repair the source-evidenced error path",
+          "Preserve synthesis diagnosis", observed.reviewOriginal]) expect(prompt).toContain(evidence);
+        expect(observed.calls.filter((key: string) => /\.a1\.task-(reviewer|synthesis)$/.test(key))).toEqual([
+          `${a1}.task-reviewer`, `${a1}.task-synthesis`]);
+      }
+      if (seam === "restoration baseline ahead of a1") {
+        const { checkpointRef, digest, partialRef, position, candidate } = observed.restoreReceipt;
+        expect(checkpointRef).toContain(`/${a1}/manifest.json`);
+        expect(observed.restored).toEqual({ checkpointRef, digest, partialRef, position, candidate,
+          restoredRef: checkpointRef.replace(/manifest\.json$/, "restored.json") });
+        expect(existsSync(observed.restored.restoredRef)).toBe(true);
+      }
+      return;
+    }
     expect(observed.before.action).toMatchObject({kind:"pending",op:"gate",opKey:"invoke-human-1.l1.t1.a1.gate"});
     expect(observed.final.action).toEqual({kind:"terminal"});
     expect(readFileSync(path.join(root, "owned"), "utf8")).toBe("Verified authorized behavior");
@@ -1399,7 +1571,7 @@ test("registered Node public root resume consumes durable results and closes the
     expect(JSON.stringify(observed.again.content)).toContain(observed.claim.newRunId);
   });
   try {
-    child.stdin.write(JSON.stringify({packageRoot:path.resolve("."),root,response:childResponse.toString(),digest:digest(spec.content)}));
+    child.stdin.write(JSON.stringify({packageRoot:path.resolve("."),root,response:childResponse.toString(),digest:digest(spec.content),seam}));
     child.stdin.end();
     await lifecycle.result;
   } finally {

@@ -62,10 +62,18 @@ export const restoreClosingArchiveBody = closingArchiveRestorer(canonicalDigest,
 
 // A standalone baseline already commits these exact bytes before the next
 // worker. Keep that history out of subsequent gate and close projections.
-export function baselineHistoryFacts(packet?: { results?: unknown[]; intentions?: unknown[]; taskState?: unknown; view?: unknown } | null) {
-  if (!Array.isArray(packet?.results) || packet.results.length < 2 ||
-      !Array.isArray(packet.intentions) || !packet.intentions.length || packet.taskState == null || packet.view == null) return undefined;
-  return { results: packet.results, intentions: packet.intentions, taskState: packet.taskState, view: packet.view };
+export function baselineHistoryFacts(packet?: { results: unknown[]; intentions: unknown[]; taskState: unknown;
+  view: unknown; taskFrame: unknown } | null) {
+  if (!Array.isArray(packet?.results) || !Array.isArray(packet.intentions)) return undefined;
+  const { results, intentions, taskState, view, taskFrame } = packet;
+  return { results, intentions, taskState, view, taskFrame };
+}
+
+// A paused repair exhausts its slot; a stalled gate also ends continuation.
+export function closeSuccessorRefusal(frame?: { reviewRepair?: { attempt?: number; exhausted?: boolean } },
+  gate?: { stalled?: boolean }) {
+  if (frame?.reviewRepair?.attempt || frame?.reviewRepair?.exhausted) return "review-repair-exhausted";
+  return gate?.stalled ? "stalled" : null;
 }
 
 export function summarizeRequestPage(page: { requests: unknown[]; next: number | null }, cursor: number,
@@ -149,8 +157,45 @@ export function workerKnowledgeReference(original: { key: string; runId: string;
     digest: digest(knowledge), handoff: knowledge.handoff };
 }
 
-// Keep unequal normalized fields inline, without repeating equal facts from W.
 type ContinuationCopy = (source: unknown, path: (string | number)[], target: unknown) => unknown;
+
+// Only earlier native path fields in this plan ref may serve as copy sources.
+export function copyPlanReferencePaths(ref: Record<string, unknown> | undefined, copy: ContinuationCopy) {
+  if (!ref) return ref;
+  const paths: { path: (string | number)[]; value: string }[] = [];
+  const remember = (value: unknown, ...path: (string | number)[]) => {
+    if (typeof value === "string") paths.push({ path: ["planRef", ...path], value });
+  };
+  const visit = (source: unknown, ...field: (string | number)[]) => {
+    const pointer = (source as { same?: unknown[] } | undefined)?.same;
+    const target = paths.find(({ path, value }) => source === value ||
+      Array.isArray(pointer) && pointer.length === path.length && path.every((part, i) => part === pointer[i]));
+    const value = copy(source, target?.path ?? ["planRef", ...field], target?.value);
+    remember(typeof value === "string" ? value : source, ...field);
+    return value;
+  };
+  remember(ref.asyncDir, "asyncDir");
+  remember(ref.outputArtifactPath, "outputArtifactPath");
+  if (Array.isArray(ref.results)) ref.results.forEach((result, i) => {
+    remember(result?.savedOutputPath, "results", i, "savedOutputPath");
+    remember(result?.structuredOutputPath, "results", i, "structuredOutputPath");
+  });
+  const outputReference = visit(ref.outputReference, "outputReference");
+  const mapping = ref.outputPathMapping as Record<string, unknown> | undefined;
+  const requestedPath = visit(mapping?.requestedPath, "outputPathMapping", "requestedPath");
+  const savedPath = visit(mapping?.savedPath, "outputPathMapping", "savedPath");
+  const artifactPaths = Array.isArray(ref.artifactPaths)
+    ? ref.artifactPaths.map((value, i) => visit(value, "artifactPaths", i)) : undefined;
+  if (outputReference === ref.outputReference && requestedPath === mapping?.requestedPath &&
+      savedPath === mapping?.savedPath && !artifactPaths?.some((value, i) => value !== (ref.artifactPaths as unknown[])[i]))
+    return ref;
+  return { ...ref, ...(outputReference !== undefined ? { outputReference } : {}),
+    ...(mapping && (requestedPath !== mapping.requestedPath || savedPath !== mapping.savedPath)
+      ? { outputPathMapping: { ...mapping, requestedPath, savedPath } } : {}),
+    ...(artifactPaths ? { artifactPaths } : {}) };
+}
+
+// Keep unequal normalized fields inline, without repeating equal facts from W.
 export function copyWorkerKnowledge(source: unknown, original: unknown, copy: ContinuationCopy): unknown {
   // This reference resolves against a committed original, not the wire worker.
   if (source && typeof source === "object" && Object.hasOwn(source, "original")) return source;
@@ -319,6 +364,7 @@ ${gateTaskProgressSource.toString()}
 ${closingArchiveFields.toString()}
 const restoreClosingArchiveBody = (${closingArchiveRestorer})(canonicalDigest, StoreError);
 ${baselineHistoryFacts.toString()}
+${closeSuccessorRefusal.toString()}
 ${summarizeRequestPage.toString()}
 ${retainedText.toString()}
 ${carriedTaskReview.toString()}
@@ -327,6 +373,7 @@ const admitTaskReviewProjection = (${taskReviewAdmission.toString()})(assertTask
 ${normalizedWorkerKnowledge.toString()}
 ${workerKnowledgeReference.toString()}
 ${copyWorkerKnowledge.toString()}
+${copyPlanReferencePaths.toString()}
 ${copyWorkerKnowledgePosts.toString()}
 const readContinuation = (${continuationReader.toString()})(StoreError, EXECUTE_STATE_VERSION, EXECUTE_CONTINUATION_INCOMPATIBLE);`;
 }

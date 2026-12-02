@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { pathToFileURL } from "node:url";
 import { canonicalDigest, canonicalJSON, sha256 as digest } from "../../extensions/canonical.mjs";
 const { PitakoStore, StoreError } = await import("../../extensions/pitako-store.ts");
-const { baselineHistoryFacts, closingArchiveFields, copyWorkerKnowledge, copyWorkerKnowledgePosts, normalizedWorkerKnowledge, readContinuation, summarizeRequestPage, workerKnowledgeReference } =
+const { baselineHistoryFacts, closingArchiveFields, copyPlanReferencePaths, copyWorkerKnowledge, copyWorkerKnowledgePosts, normalizedWorkerKnowledge, readContinuation, summarizeRequestPage, workerKnowledgeReference } =
   await import("../../extensions/execute-state.ts");
 const { BOARD_PREVIEW_ITEMS_MAX, EXECUTE_PREVIEW_MAX, EXECUTE_PREVIEW_TARGET_EXTRA, EXECUTE_PREVIEW_TARGET_MIN, EXECUTE_TRANSPORT_MAX,
   FINAL_ACCEPTANCE_MAX, FOLDED_GATE_TAIL_MAX, LOOP_SUMMARIES_MAX, LOOP_SUMMARY_TEXT_MAX, REQUEST_PREVIEW_ITEMS_MAX,
@@ -618,7 +618,7 @@ function foldExecuteProjection(rows, sources) {
       const history = continuation && baselineHistory(baselineRow);
       let baseline = continuation;
       if (history) {
-        const { results, intentions, taskState, view, ...current } = continuation;
+        const { results, intentions, taskState, view, taskFrame, ...current } = continuation;
         baseline = { ...current, history: history.ref };
       }
       // A close can supply the just-closed attempt or the baseline it captured.
@@ -627,7 +627,7 @@ function foldExecuteProjection(rows, sources) {
       const priorKey = checkpoint.key.replace(/\.a([2-9]|[1-9]\d+)$/, (_, attempt) => `.a${Number(attempt) - 1}`);
       const foldedContinuation = closeReceipt && (closeReceipt.body.key === `${checkpoint.key}.close` ||
         !continuation && next?.captured && priorKey !== checkpoint.key && closeReceipt.body.key === `${priorKey}.close`)
-        ? foldCloseContinuation(closeReceipt, sources, prompt.selectedTask?.gates, history, workerOriginal?.reference.key) : null;
+        ? foldCloseContinuation(closeReceipt, sources, prompt.selectedTask?.gates, workerOriginal?.reference.key) : null;
       prompt.execution = { plan: selection.plan, backlogPath, checkpoint: workerCheckpoint ?? selectionIntent, worker: workerOriginal,
         ...(control.operation.operation === "selection" && selection.recoveries ? { recoveries: selection.recoveries } : {}),
         ...(taskReviewRecovery?.gate.seq === control.operation.input.seq ? { taskReviewRecovery } : {}),
@@ -649,10 +649,16 @@ function foldExecuteProjection(rows, sources) {
             ? ["input", "output", "cacheRead", "cacheWrite"].reduce((total, field) => total + reported[field], 0) : null });
       }
       execution.usage = usage;
+      if (execution.continuation)
+        execution.continuation = { ...execution.continuation,
+          usage: sameOutputCopy(execution.continuation.usage, ["execution", "usage"], usage),
+          lastConfirmed: execution.continuation.lastConfirmed == null ? execution.continuation.lastConfirmed :
+            sameOutputCopy(execution.continuation.lastConfirmed, ["control", "lastConfirmed"], control.lastConfirmed) };
       if (execution.foldedContinuation) {
         // A captured next baseline changes the active checkpoint and clears its
         // worker. Keep a closed original inline when the active copy differs.
         execution.foldedContinuation = { ...foldedContinuation,
+          usage: sameOutputCopy(foldedContinuation.usage, ["execution", "usage"], usage),
           worker: sameOutputCopy(foldedContinuation.worker, ["execution", "worker"], execution.worker),
           checkpoint: sameOutputCopy(foldedContinuation.checkpoint, ["execution", "checkpoint"], checkpoint),
           lastConfirmed: sameOutputCopy(foldedContinuation.lastConfirmed, ["control", "lastConfirmed"], control.lastConfirmed),
@@ -737,18 +743,29 @@ export function referenceClosePredecessor(P, successorKey) {
   } } } };
 }
 
-// A captured repair has two checkpoints with the same authority. Keep the
-// committed bodies for CLI readers and share their exact authority on the wire.
-export function shareCloseCheckpointAuthority(P) {
+// Keep committed checkpoint bodies intact; share exact authority on the wire.
+export function shareCheckpointAuthority(P) {
   const execution = P?.prompt?.execution;
+  if (!execution?.checkpoint) return P;
   const folded = execution?.foldedContinuation;
-  if (!folded || !execution.checkpoint || folded.attempt.key === execution.checkpoint.key) return P;
+  const captured = folded && folded.attempt.key !== execution.checkpoint.key;
+  if (!captured && P.control?.operation?.operation !== "baseline") return P;
   const share = checkpoint => checkpoint?.association ? { ...checkpoint,
     association: sameOutputCopy(checkpoint.association, ["admission", "association"], P.prompt.admission?.association),
     planRef: sameOutputCopy(checkpoint.planRef, ["execution", "plan", "ref"], execution.plan?.ref),
   } : checkpoint;
-  return { ...P, prompt: { ...P.prompt, execution: { ...execution, checkpoint: share(execution.checkpoint),
-    foldedContinuation: { ...folded, attempt: { ...folded.attempt, checkpoint: share(folded.attempt.checkpoint) } },
+  const checkpoint = share(execution.checkpoint);
+  const predecessor = captured ? share(folded.attempt.checkpoint) : undefined;
+  const ref = execution.plan?.ref;
+  const shared = [checkpoint, predecessor].some(source => source?.planRef?.same);
+  const compact = shared ? copyPlanReferencePaths(ref, (source, path, target) => {
+    if (typeof source !== "string" || source !== target) return source;
+    const pointer = sameOutputCopy(source, path, target);
+    return continuationBytes(pointer) < continuationBytes(source) ? pointer : source;
+  }) : ref;
+  return { ...P, prompt: { ...P.prompt, execution: { ...execution, checkpoint,
+    ...(compact !== ref ? { plan: { ...execution.plan, ref: compact } } : {}),
+    ...(captured ? { foldedContinuation: { ...folded, attempt: { ...folded.attempt, checkpoint: predecessor } } } : {}),
   } } };
 }
 
@@ -772,7 +789,7 @@ export function closeInputHistory(row, sources) {
     facts: { taskState: continuation.taskState, results: continuation.results } };
 }
 
-function foldCloseContinuation(row, sources, definitions, history, activeWorkerKey) {
+function foldCloseContinuation(row, sources, definitions, activeWorkerKey) {
   const packet = readContinuation(row.body.continuation);
   if (!Array.isArray(packet.ledgerRefs))
     throw new StoreError("store-corrupt", "Missing close continuation ledger references");
@@ -789,9 +806,12 @@ function foldCloseContinuation(row, sources, definitions, history, activeWorkerK
       !original.reference.runId || original.reference.runId !== continuation.attempt.launch?.runId)
     throw new StoreError("store-corrupt", "Close continuation source integrity mismatch");
   const { key: workerKey, taskId } = continuation.attempt;
-  if (history?.key !== workerKey) history = undefined;
   const prior = sources.slice(0, packet.input.seq - 1);
-  const captured = !prior.some(source => source.opKey === `operation:${workerKey}.baseline`);
+  const baseline = prior.findLast(source => source.opKey === `operation:${workerKey}.baseline`);
+  const history = baselineHistory(baseline);
+  if (history && history.key !== workerKey)
+    throw new StoreError("execute-continuation-integrity", "Close continuation baseline identity mismatch");
+  const captured = !baseline;
   verifyContinuationKnowledge(continuation, prior);
   const ref = { seq: row.seq, digest: row.digest };
   // Keep the closed decision through its own close replay. Once the captured
@@ -841,7 +861,10 @@ function foldCloseContinuation(row, sources, definitions, history, activeWorkerK
               const original = { key: last.ref.key, runId: last.ref.runId, sha256: last.ref.digest };
               const reference = workerKnowledgeReference(original, knowledge, canonicalDigest);
               resolveKnowledge(worker, reference, prior);
-              return [worker, reference];
+              // The pending unit already commits this handoff in baseline history.
+              const handoff = sameOutputCopy(reference.handoff,
+                ["baselineHistory", index, "workerKnowledge", worker, "handoff"], pending?.workerKnowledge?.[worker]?.handoff);
+              return [worker, continuationBytes(handoff) < continuationBytes(reference.handoff) ? { ...reference, handoff } : reference];
             }))];
           }
           const original = pending?.[key];
@@ -857,10 +880,12 @@ function foldCloseContinuation(row, sources, definitions, history, activeWorkerK
     throw new StoreError("execute-continuation-integrity", "Missing committed close request page");
   // A grouped baseline has no standalone history. Its close input already
   // owns the exact prior task state and non-sealed results used by replay.
+  const taskFrame = frame(continuation.taskFrame);
   return { ref, intent: packet.attempt, checkpoint: intent,
-    ...continuation, taskFrame: frame(continuation.taskFrame),
+    ...continuation, taskFrame,
     ...(history ? { history: history.ref, results: sameOutputCopy(continuation.results, ["baselineHistory", "results"], history.facts.results),
-      taskState: sameOutputCopy(continuation.taskState, ["baselineHistory", "taskState"], history.facts.taskState) } :
+      taskState: sameOutputCopy(continuation.taskState, ["baselineHistory", "taskState"], history.facts.taskState),
+      taskFrame: sameOutputCopy(taskFrame, ["baselineHistory", "taskFrame"], history.facts.taskFrame) } :
       captured && continuation.taskState?.last ? { taskState: sameOutputCopy(continuation.taskState, ["closeInput", "taskState"], continuation.taskState),
         results: sameOutputCopy(continuation.results, ["closeInput", "results"], continuation.results),
         closeInput: packet.input } : {}),
@@ -912,15 +937,15 @@ export function projectionWithRow(rows, opKey, kind, body, offset) {
 }
 
 export function validateWorkerLaunch(intent, P, view) {
-  const projection = shareCloseCheckpointAuthority(copyWorkerKnowledgePosts({ P }, sameOutputCopy).P);
+  const projection = shareCheckpointAuthority(copyWorkerKnowledgePosts({ P }, sameOutputCopy).P);
   if (P.control.operation?.operation === "selection") {
     // The gate/close fold drops selection's planning context; the compact
     // preview summaries still count toward the follow-on receipt.
     const { loopSummaries, ...prompt } = projection.prompt;
-    assertWorkerLaunchBudget(intent.attempt, { ...projection, prompt }, view);
+    return assertWorkerLaunchBudget(intent.attempt, { ...projection, prompt }, view);
   } else {
     const gateWorkerCredit = continuationBytes(projection) - continuationBytes(referenceClosePredecessor(projection, intent.key));
-    assertWorkerLaunchBudget(intent.attempt, projection, view, gateWorkerCredit);
+    return assertWorkerLaunchBudget(intent.attempt, projection, view, gateWorkerCredit);
   }
 }
 
@@ -954,7 +979,7 @@ function validateExecuteAppend(rows, project, identity, validate) {
   const shared = sharedCloseGate(P, closeGate);
   let reserve = shared ? sharedCloseReserve(closeGate.view, shared) : undefined;
   let projection = op === "gate" ? copyWorkerKnowledgePosts({ P, view: body.result?.view }, sameOutputCopy).P : P;
-  if (["gate", "close"].includes(op)) projection = shareCloseCheckpointAuthority(projection);
+  if (["baseline", "gate", "close"].includes(op)) projection = shareCheckpointAuthority(projection);
   const execution = projection.prompt.execution;
   const folded = execution?.foldedContinuation;
   if (op === "close" && kind === "operation" && folded &&

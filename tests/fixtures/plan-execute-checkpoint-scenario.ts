@@ -476,6 +476,11 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
         const original = progress();
         const originalArchives = structuredClone(archives);
         const callsAtYield = [...calls];
+        async function reenter() {
+          // A named relaunch binds verified evidence at the saved cursor.
+          const { executionResource } = await import(new URL("./plan-execute.ts", input.progressModule).href);
+          return run({ ...options, script: executionResource().resolve(input.args).script } as any);
+        }
         let unitReplay: any;
         if (unitMode && input.mode.includes("reentry")) {
           if (input.mode.endsWith("reentry-mismatched-previous")) {
@@ -490,15 +495,12 @@ export function checkpointScenarioFixture({ repository, disposers, workflowSettl
             cursor.loop.attempt.intent = { seq: saved.head.seq, digest: saved.head.hash };
             io.writeFileSync(input.statePath, JSON.stringify(Object.fromEntries(storage)));
           }
-          recoveryReplay = true; unitReplay = await run(options as any);
+          recoveryReplay = true; unitReplay = await reenter();
         }
         let noInputReplay: any;
         const finish = async () => {
         if (input.mode.includes("status-")) {
           recoveryReplay = true;
-          const { executionResource } = await import(new URL("./plan-execute.ts", input.progressModule).href);
-          // Native reentry resolves the resource against the saved cursor and its committed evidence.
-          const reenter = () => run({ ...options, script: executionResource().resolve(input.args).script } as any);
           const replayed = await reenter();
           noInputReplay = { result: replayed.value, calls: [...calls], cursor: storage.get("pitako-execute").loop.cursor };
           if (input.mode === "pause-status-continue") noInputReplay.again = (await reenter()).value;
