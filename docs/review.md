@@ -89,3 +89,56 @@ retention limits and distinctions from optional observability.
 
 The former `review_start/read/control` tools, Team report reader, and managed
 judgments are retired. There is no compatibility route.
+
+## Review phases
+
+The director selects the risk angle. Each model slot checks both angles without
+other reviewers' findings. The originals verifier checks the independent
+reports before the director resumes for synthesis.
+
+```mermaid
+flowchart TD
+    A["Admit complete target and model slots"] --> B["Director selects the risk angle"]
+    B --> C["Fixed angle, model slot r1"]
+    B --> D["Fixed angle, model slot r2"]
+    B --> E["Risk angle, model slot r1"]
+    B --> F["Risk angle, model slot r2"]
+    C --> G["Verify all independent originals"]
+    D --> G
+    E --> G
+    F --> G
+    G -->|Originals accessible| H["Director resumes for synthesis and dispositions"]
+    G -->|Unavailable, contradictory, or verifier failure| I["Stop before synthesis"]
+    H -->|Standalone| J["Recheck evidence and commit final store record"]
+    H -->|Integrated execute| K["Validate materiality screening"]
+    K --> L["Return screening to execute"]
+    J --> M["Save terminal cursor and return outcome"]
+```
+
+The standalone store writer records terminal outcomes when it can verify the
+retained evidence, including supported blocked or failed outcomes. A native
+barrier or integrity failure can prevent publication. In integrated review,
+execute owns admission and storage. It uses `clear`, `material-gaps`, or
+`blocked` screening to decide whether its own final phase can proceed.
+`completed` in standalone review supplies a memo, not a verdict on readiness.
+
+## Limits
+
+| Limit | Value | What it protects | What happens at the limit or on overflow |
+| --- | --- | --- | --- |
+| Independent reviews | 2 angles across 2 model slots, for 4 reports | Independent examination of the complete target | The director must choose exactly one risk angle distinct from the fixed angle. The script does not start extra rounds. |
+| Standalone cursor | At most 6 model settlement refs and 1 verifier ref; 16,384 UTF-8 B including the pretty-printed wrapper | One bounded cursor without report bodies | Invalid or oversized state cannot advance the workflow. |
+| Verifier and final store requests | 1 MiB per request | Whole deterministic inputs | An oversized request is not dispatched. |
+| Verifier and standalone store receipts | 61,440 UTF-8 B | Complete access, final, and recovery receipts | An oversized verifier or final receipt is rejected. Recovery can compact only successful bodies that exact native reuse can supply. If the receipt still does not fit, `review-recovery-overflow` halts before new producers or a SQLite write. |
+| Failed unpublished original | 61,440 UTF-8 B for the complete inline JSON value | Retention of identifiable failed evidence without a truncated substitute | An oversized body is not retained inline. The diagnostic records the limit. |
+
+## Validations
+
+| What the workflow checks | When | Result on failure |
+| --- | --- | --- |
+| Supported target kind, complete brief and target fields, single-line `workDescription`, and exact model selections | Admission and matching nonterminal reentry | Invalid input or a model mismatch prevents new review work. A failing model has no fallback. |
+| Distinct risk angle, allowed skills, sufficient originals, and coverage and scope for findings | Before independent dispatch and before synthesis | Invalid controls or inadequate reports do not admit the next phase. A scoped defect needs a requirement source. |
+| Actual saved-output witnesses and canonical digest for every independent report | Before synthesis | Missing or contradictory originals block synthesis. The verifier's own failure is not an access attestation. |
+| A nonempty memo and one disposition for every finding ID | At synthesis | Missing, duplicate, or unknown IDs and unsupported inclusions do not admit a completed review. |
+| One materiality assessment per disposition, a consequence, and a requirement for material findings | At integrated execute synthesis | Screening cannot count discarded, related-improvement, or out-of-scope findings as material. A contradictory verdict cannot advance execute. |
+| Exact native settlements, original bytes, access receipt proof, and the store fence | At standalone recovery and final store publication | Missing or contradictory evidence fails closed. An identical commit replays its result after a lost cursor save. A superseded writer does not publish. |

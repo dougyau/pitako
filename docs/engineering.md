@@ -210,6 +210,9 @@ Neither interface prunes history or migrates old formats.
 
 ## Workflow ownership
 
+See [Execute workflows](execute.md) for the loop, attempt, and final-phase
+flows, limits, and invocation outcomes.
+
 Architecture and standalone review initiate their existing file-backed
 pi-subagents workflows. Scripts own dispatch. Directors and participants only
 reason about the same supplied problem or target.
@@ -637,6 +640,8 @@ source, keeps repair and restore evidence and consumed slots, and does not
 repeat committed gates or admitted worker work. This is not migration across
 installs and does not bypass Stop, pertinent activity, native launch policy or
 `execute-continuation-integrity` for missing or changed sources.
+
+### Grouped capture of a third attempt
 
 A normal continuation with a terminal request page and no cancellation captures
 its eligible successor in the grouped close. An incomplete task-review repair
