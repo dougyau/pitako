@@ -394,7 +394,7 @@ test("close refuses an active writer before draining", async () => {
 });
 
 for (const operation of ["selection", "close"] as const) for (const phase of ["afterEffect", "afterStep"])
-  for (const name of operation === "selection" ? ["baseline"] : ["nextRequests", "nextBaseline"]) {
+  for (const name of operation === "selection" ? ["apply", "baseline"] : ["nextRequests", "nextBaseline"]) {
   test(`${operation} resumes ${phase} folded baseline step ${name} without changing attribution`, async () => {
     const f = await groupedFixture("close", "continue", false);
     const intent = { ...f.intent, key: "worker.a2", attempt: 2 };
@@ -406,12 +406,24 @@ for (const operation of ["selection", "close"] as const) for (const phase of ["a
     } : { ...f.request, nextBaseline: { sealed: intent, observed: intent }, gate: { ...f.request.gate, workerStatus: "continue" } };
     const interrupted = await launch(f, request, { phase, key: `${operation}.${name}` });
     expect(interrupted.exit, interrupted.stdout + interrupted.stderr).toBe(1);
+    let newPostId: number | undefined;
+    if (operation === "selection" && name === "apply") {
+      const board = await openBoard(f.dbPath);
+      try {
+        const workspace = repositoryIdentity(f.root), topicId = board.findTopicOwnedByPlan(workspace, topicOwner(f.root, "example"))!;
+        newPostId = board.post(workspace, { topicId, type: "FINDING", content: "Posted during the apply cut" }).id;
+      } finally { board.close(); }
+    }
     const file = path.join(checkpointDirectory(intent), "baseline.json");
     const before = existsSync(file) ? readFileSync(file, "utf8") : null;
     const resumed = await launch(f, { ...request, key: `${operation}.r1` });
     expect(resumed.exit, resumed.stdout + resumed.stderr).toBe(0);
     const result = receipt(resumed.stdout);
     expect(result.steps.at(-1).result).toMatchObject({ captured: true });
+    if (newPostId !== undefined) {
+      const view = result.steps.find((step: any) => step.operation === "apply").result.view;
+      expect(view.posts.some((post: { id: number }) => post.id === newPostId)).toBe(phase === "afterEffect");
+    }
     const bytes = readFileSync(file, "utf8");
     if (before !== null) expect(bytes).toBe(before);
     const baseline = JSON.parse(JSON.parse(bytes).data);
@@ -426,15 +438,20 @@ for (const operation of ["selection", "close"] as const) for (const phase of ["a
   });
 }
 
-test.each(["sealed", "observed", "unit", "mismatch", "open", "blocked", "cancelled", "attempt-limit"])(
+test.each(["sealed", "observed", "unit", "mismatch", "open", "blocked", "cancelled", "attempt-limit", "review-repair-exhausted", "stalled"])(
   "next baseline selects only the workflow-prepared progress for %s evidence", async outcome => {
-    const attempt = outcome === "attempt-limit" ? A_max : 1;
+    const attempt = outcome === "attempt-limit" ? A_max : outcome === "review-repair-exhausted" || outcome === "stalled" ? 2 : 1;
     const f = await groupedFixture("close", outcome === "unit" ? "complete" : outcome === "blocked" ? "blocked" : "continue", false, attempt);
     const next = { ...f.intent, key: `worker.a${attempt + 1}`, attempt: attempt + 1,
       progress: { consumedLoops: 1, admitted: { one: ["continue"] }, previous: null } };
     const previous = { taskId: "previous", attempt: 1, resultRef: { key: "previous" },
       checkpointRef: path.join(f.root, ".pi/subagents/checkpoints/previous/unit.json"), digest: "b".repeat(64) };
     f.request.nextBaseline = { sealed: next, observed: { ...next, progress: { ...next.progress, previous } } };
+    if (outcome === "review-repair-exhausted") f.request.taskFrame = { reviewRepair: { attempt } };
+    if (outcome === "stalled") {
+      f.request.gate.task.gates[0].command += "; false";
+      f.request.gate.task.progress.nonImproving = 2;
+    }
     if (outcome === "observed") rmSync(path.join(checkpointDirectory(f.intent), "manifest.json"));
     if (outcome === "mismatch") writeFileSync(path.join(f.root, "product"), "unjournaled");
     if (outcome === "open") beginHookEffect(f.intent, "edit", ["product"]);

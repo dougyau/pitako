@@ -252,6 +252,7 @@ export function assertContinuationFits(operation: string, projection: unknown, r
   const total = continuationBytes(projection) + reserve;
   if (total > EXECUTE_TRANSPORT_MAX)
     throwContinuationBudget(operation, `Projection and reserved output use ${total} UTF-8 bytes; limit is ${EXECUTE_TRANSPORT_MAX}.`);
+  return total;
 }
 
 export function assertAttemptBudget(attempt: number) {
@@ -307,7 +308,7 @@ export function assertWorkerLaunchBudget(attempt: number, projection: WorkerLaun
     boardPostIds: (launchView ?? baseline?.view)?.posts?.map(post => post.id) ?? [],
   });
   // A successor's gate replaces the predecessor decision with its close reference.
-  assertContinuationFits("baseline", projection, W_MAX + USAGE_ENTRY +
+  return assertContinuationFits("baseline", projection, W_MAX + USAGE_ENTRY +
     Math.max(gate - gateWorkerCredit, successorCloseReserve(folded, baseline)));
 }
 

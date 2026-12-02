@@ -280,6 +280,10 @@ export async function currentHumanPostIds(input: { root: string; specId: string;
   return withBoard(input.root, input.specId, input.dbPath, (board, workspace, topicId) =>
     boardView(board, workspace, topicId).posts.filter(post => post.type === "HUMAN").map(post => post.id));
 }
+export async function selectedBoardView(input: { root: string; specId: string; dbPath?: string }, taskId: string) {
+  return withBoard(input.root, input.specId, input.dbPath, (board, workspace, topicId) =>
+    boardView(board, workspace, topicId, { taskId }));
+}
 function validateAcceptanceExceptions(acceptance: Backlog["acceptance"], currentHumanIds: number[] | null = []) {
   try {
     assert(acceptance.some(command => command.exception === undefined), "Acceptance requires at least one blocking command");
@@ -291,7 +295,7 @@ function validateAcceptanceExceptions(acceptance: Backlog["acceptance"], current
   } catch (error) { throw Object.assign(error as Error, { selectionRejected: true }); }
 }
 export async function prepare(input: { root: string; specId: string; previousConfirmedUnit: string | null; expectedDigest?: string | null;
-  dbPath?: string; taskId?: string; invocation?: string; loop?: number }) {
+  dbPath?: string; taskId?: string; invocation?: string; loop?: number }, selectedView?: BoardView) {
   let state = readBacklog(input.root, input.specId);
   assert(input.expectedDigest === undefined || state.digest === input.expectedDigest, `backlog-conflict: ${state.path}`);
   const excluded = state.backlog ? cancelledScope(state.backlog, "advance") : [];
@@ -305,9 +309,9 @@ export async function prepare(input: { root: string; specId: string; previousCon
     }
   }
   const lastConfirmedUnit = state.backlog?.tasks.some(t => t.id === input.previousConfirmedUnit && t.status === "done") ? input.previousConfirmedUnit : null;
-  return withBoard(input.root, input.specId, input.dbPath, (board, workspace, topicId) => ({ ...state,
-    cancelledScope: excluded,
-    view: boardView(board, workspace, topicId, { taskId: input.taskId, doneTaskIds: state.backlog?.tasks.filter(t => t.status === "done").map(t => t.id) }), lastConfirmedUnit }));
+  const view = selectedView ?? await withBoard(input.root, input.specId, input.dbPath, (board, workspace, topicId) =>
+    boardView(board, workspace, topicId, { taskId: input.taskId, doneTaskIds: state.backlog?.tasks.filter(t => t.status === "done").map(t => t.id) }));
+  return { ...state, cancelledScope: excluded, view, lastConfirmedUnit };
 }
 function selectTask(backlog: Backlog, selected: string | null, currentHumanIds?: number[] | null) {
   assertFinalAcceptanceSelectionBudget(backlog.acceptance);

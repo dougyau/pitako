@@ -134,20 +134,36 @@ function encodeContinuation(packet, worker) {
 }
 let liveBaselineHistory, retainedBaselineHistory;
 let liveCloseInputs = [];
+function verifyCursorBaselineHistory(cursor, attemptKey, baselineInput, cursorBaseline = retainedBaselineHistory?.cursorBaseline) {
+  const sources = retainedBaselineHistory?.sources;
+  const source = sources?.find(source => source.key === attemptKey);
+  const valid = cursorBaseline === null ? !source && !baselineInput :
+    cursorBaseline && same(source?.ref, cursorBaseline) && cursorBaseline.seq <= cursor.head.seq &&
+    (!baselineInput || same(baselineInput, { seq: cursorBaseline.seq, digest: cursorBaseline.digest })) &&
+    source.facts && canonicalDigest(source.facts) === cursorBaseline.contentDigest;
+  if (!valid) throw new StoreError("execute-continuation-integrity", "Missing or changed execute baseline history.");
+}
+function verifyCursorPredecessorBaseline(cursor) {
+  const { cursorPredecessorBaseline, closedWorker } = retainedBaselineHistory ?? {};
+  if (cursorPredecessorBaseline)
+    verifyCursorBaselineHistory(cursor, closedWorker?.reference.key, undefined, cursorPredecessorBaseline);
+}
 function verifiedBaselineHistory(packet, receipt, isBaseline) {
-  if (!packet) return;
-  const key = packet.attempt?.key;
+  const key = packet?.attempt?.key;
   const live = liveBaselineHistory?.key === key ? liveBaselineHistory : undefined;
   const retained = retainedBaselineHistory?.sources.find(source => source.key === key);
   const required = live ?? retained;
-  if (!(isBaseline && required) && !Object.hasOwn(packet, "history")) return;
-  const ref = packet.history;
-  const operation = receipt.P.control?.operation;
+  const operation = receipt?.P?.control?.operation;
+  const standalone = isBaseline && operation?.operation === "baseline";
+  if (!required && !standalone && !Object.hasOwn(packet ?? {}, "history")) return;
+  const ref = packet?.history;
   const baseline = operation?.operation === "baseline" && operation.key === `${key}.baseline`;
   const fail = () => new StoreError("execute-continuation-integrity", "Missing or changed execute baseline history.");
   if (!required || !ref || Object.keys(ref).sort().join(",") !== "contentDigest,digest,seq" ||
       !Number.isSafeInteger(ref.seq) || ref.seq < 1 || !/^[a-f0-9]{64}$/.test(ref.digest) ||
       receipt.head && ref.seq > receipt.head.seq ||
+      !isBaseline && !(ref.seq < packet.ref?.seq) ||
+      standalone && !baseline ||
       baseline && !same(operation.input, { seq: ref.seq, digest: ref.digest }) ||
       required.ref && !same(required.ref, ref) || !required.ref && !baseline ||
       isBaseline && Object.keys(required.facts).some(field => Object.hasOwn(packet, field)) ||
@@ -186,6 +202,15 @@ function decodeLoopIOOutput(receipt, closeInputs = retainedBaselineHistory?.clos
       throw Object.assign(new Error(`Execute continuation pointer integrity mismatch: ${path.join(".")}.`),
         { code: "execute-continuation-integrity" });
     return clone(target);
+  };
+  const restoredPlanRef = copyPlanReferencePaths(wire?.plan?.ref, expand);
+  const checkpointAuthority = checkpoint => {
+    if (!checkpoint || typeof checkpoint !== "object") return checkpoint;
+    const { association, planRef } = checkpoint;
+    const restoredAssociation = expand(association, ["admission", "association"], receipt.P.prompt.admission?.association);
+    const restoredPlan = expand(planRef, ["execution", "plan", "ref"], restoredPlanRef);
+    return association === restoredAssociation && planRef === restoredPlan ? checkpoint :
+      { ...checkpoint, association: restoredAssociation, planRef: restoredPlan };
   };
   const gateTask = receipt?.gateTask;
   if (gateTask) {
@@ -254,11 +279,18 @@ function decodeLoopIOOutput(receipt, closeInputs = retainedBaselineHistory?.clos
     receipt = { ...receipt, projection: { ...receipt.projection, steps: receipt.projection.steps.map(entry =>
       entry.operation === "gate" ? { ...entry, result: { ...gate, receipt: gateReceipt } } : entry) } };
   }
-  if (!wire) return receipt ? copyWorkerKnowledgePosts(receipt, expand) : receipt;
+  if (!wire) {
+    verifiedBaselineHistory(undefined, receipt, true);
+    return receipt ? copyWorkerKnowledgePosts(receipt, expand) : receipt;
+  }
   // Host timeout evidence can be checked again against its original wire digest.
+  const checkpoint = checkpointAuthority(wire.checkpoint);
   const P = baselinePacket != null || closePacket != null || wire.worker?.valueRef ||
-    wire.taskReviewRecovery?.deltaRef ? clone(receipt.P) : receipt.P;
+    wire.taskReviewRecovery?.deltaRef || checkpoint !== wire.checkpoint || restoredPlanRef !== wire.plan?.ref
+    ? clone(receipt.P) : receipt.P;
   const execution = P.prompt.execution;
+  if (restoredPlanRef !== wire.plan?.ref) execution.plan.ref = restoredPlanRef;
+  if (checkpoint !== wire.checkpoint) execution.checkpoint = checkpoint;
   if (receipt.reviewContext) {
     const { delta, ...source } = receipt.reviewContext;
     const { deltaRef, requestObservation } = source;
@@ -308,15 +340,10 @@ function decodeLoopIOOutput(receipt, closeInputs = retainedBaselineHistory?.clos
       source.ref ??= clone(ref);
       delete folded.closeInput;
     }
-    const checkpointAuthority = checkpoint => checkpoint?.association ? { ...checkpoint,
-      association: expand(checkpoint.association, ["admission", "association"], P.prompt.admission?.association),
-      planRef: expand(checkpoint.planRef, ["execution", "plan", "ref"], execution.plan?.ref),
-    } : checkpoint;
-    execution.checkpoint = checkpointAuthority(execution.checkpoint);
     if (folded.attempt?.checkpoint !== undefined)
       folded.attempt.checkpoint = checkpointAuthority(expand(folded.attempt.checkpoint, ["execution", "checkpoint"], execution.checkpoint));
     if (folded.gate?.receipt) folded.gate.receipt = restoreGateIds(folded.gate.receipt);
-    for (const field of ["worker", "checkpoint"])
+    for (const field of ["worker", "checkpoint", "usage"])
       if (folded[field] !== undefined)
         folded[field] = expand(folded[field], ["execution", field], execution[field]);
     if (folded.lastConfirmed !== undefined)
@@ -335,22 +362,24 @@ function decodeLoopIOOutput(receipt, closeInputs = retainedBaselineHistory?.clos
     if (folded.seal !== undefined)
       folded.seal = expand(folded.seal, ["projection", "steps", "seal", "result", "receipt"], step("seal")?.receipt);
   }
-  for (const packet of [execution?.continuation, execution?.foldedContinuation]) {
-    if (!packet) continue;
-    visitContinuationCopies(packet, packet.worker ?? execution.worker, expand);
-  }
+  const baseline = execution.continuation;
+  if (baseline?.usage !== undefined)
+    baseline.usage = expand(baseline.usage, ["execution", "usage"], execution.usage);
+  if (baseline?.lastConfirmed !== undefined)
+    baseline.lastConfirmed = expand(baseline.lastConfirmed, ["control", "lastConfirmed"], P.control?.lastConfirmed);
+  const facts = verifiedBaselineHistory(baseline, receipt, true);
+  if (baseline && !facts) visitContinuationCopies(baseline, execution.worker, expand);
+  if (folded) visitContinuationCopies(folded, folded.worker ?? execution.worker, expand);
   // Resolve Board copies before adding off-wire facts, which were not eligible
   // targets when the CLI encoded the view.
   const decoded = copyWorkerKnowledgePosts({ ...receipt, P }, expand);
-  const baseline = decoded.P.prompt.execution.continuation;
-  const facts = verifiedBaselineHistory(baseline, receipt, true);
   if (facts) {
     Object.assign(baseline, clone(facts));
     visitContinuationCopies(baseline, execution.worker, expand);
   }
   if (folded) {
     const history = verifiedBaselineHistory(folded, receipt, false);
-    for (const field of ["results", "taskState"])
+    for (const field of ["results", "taskState", "taskFrame"])
       if (folded[field] !== undefined)
         folded[field] = expand(folded[field], ["baselineHistory", field], history?.[field]);
     for (const body of folded.drained ?? []) {
@@ -360,9 +389,15 @@ function decodeLoopIOOutput(receipt, closeInputs = retainedBaselineHistory?.clos
         return intention.operation === "ledger" && record?.kind === "unit" && record.loop === folded.attempt?.checkpoint?.loop &&
           record.body.taskId === body.result.taskId && record.body.attempt === body.result.attempt;
       });
+      const pending = intentions[index]?.input.record.body.frame;
+      for (const [worker, knowledge] of Object.entries(body.frame?.workerKnowledge ?? {})) {
+        if (knowledge?.original)
+          knowledge.handoff = expand(knowledge.handoff, ["baselineHistory", index, "workerKnowledge", worker, "handoff"],
+            pending?.workerKnowledge?.[worker]?.handoff);
+      }
       for (const field of ["reviewProjections", "workerKnowledge"])
         if (body.frame?.[field] !== undefined)
-          body.frame[field] = expand(body.frame[field], ["baselineHistory", index, field], intentions[index]?.input.record.body.frame?.[field]);
+          body.frame[field] = expand(body.frame[field], ["baselineHistory", index, field], pending?.[field]);
     }
   }
   return decoded;
@@ -3025,7 +3060,10 @@ function verifyAttempt(descriptor, task, value, reuse) {
           storeId: invocation.storeId, epoch: invocation.epoch ?? 0, head: invocation.head,
           intent: descriptor.intent, gateFloorMs: pending.gateFloorMs,
           associationDigest: canonicalDigest(invocation.association), admissionBinding: invocation.admissionBinding },
-          { key: descriptor.key, runId: descriptor.launch.runId }, storeProjection.P.control.operation.input, "gate")
+          { key: descriptor.key, runId: descriptor.launch.runId }, storeProjection.P.control.operation.input, "gate",
+          descriptor.number === 1 && storeProjection.P.control.operation.operation === "baseline"
+            ? (liveBaselineHistory?.key === descriptor.key ? liveBaselineHistory :
+              retainedBaselineHistory?.sources.find(source => source.key === descriptor.key))?.ref : undefined)
         : {
         operation: "gate", root: config.root, specId: config.id, invocation: config.invocation,
         loop: loop.number, attempt: descriptor.number, key: gateKey, task: gateTask,
@@ -3235,11 +3273,12 @@ function closeAttemptInput(descriptor, task, value) {
       usage: clone(loop.usage),
       metricSeries: clone(loop.metricSeries ?? task.progress), lastConfirmed: clone(invocation.lastConfirmed ?? null) }, workerOriginal) };
 }
-function storedWorkerCloseInput(position, worker, input, operation = "close") {
+function storedWorkerCloseInput(position, worker, input, operation = "close", history) {
   return { operation, root: position.root, invocation: position.invocation,
     key: `${worker.key}.${operation}`, storeId: position.storeId,
     scope: `exec:${position.invocation}.e${position.epoch}`, expectedHead: clone(position.head),
     refs: { input, intent: position.intent, worker: { key: worker.key, runId: worker.runId },
+      ...(history ? { history } : {}),
       gateFloorMs: position.gateFloorMs,
       request: { associationDigest: position.associationDigest, admissionBinding: position.admissionBinding,
         missionId: config.missionId, missionPath: config.missionPath, sourceRefs: config.sourceRefs ?? [],
@@ -3355,6 +3394,7 @@ function closeAttempt(descriptor, task, value) {
     const replayedCapture = committedCloseSuccessor(transport, descriptor, value.status);
     const variant = (descriptor.number < A_max || replayedCapture) &&
       kind === "pause" && value.status !== "blocked" && ["sealed", "observed"].includes(outcome) &&
+      (replayedCapture || !closeSuccessorRefusal(input.taskFrame, gate.receipt)) &&
       (observed ? observed.next === null && !observed.requested :
         requests.next === null && !requests.requests.some(request => request.taskId === task.id)) ? outcome : null;
     if (baseline.variant !== variant || baseline.sealOutcome !== outcome || baseline.captured !== (variant !== null))
@@ -4621,13 +4661,16 @@ function replayGateTimeout(cursor) {
       config.timeouts?.gateFloorMs ?? cursor.timeouts.gateFloorMs;
     if (floor <= halt.launchedMs || generation >= 3) return { retainedGateHalt: halt };
     return observeGateRenewal(cursor, halt, () => {
+      const history = retainedBaselineHistory?.cursorBaseline;
+      if (cursor.loop.attempt.number > 1 || history !== undefined) verifyCursorBaselineHistory(cursor, worker.key);
+      verifyCursorPredecessorBaseline(cursor);
       const nextKey = `${worker.key}.g${generation + 1}.gate`;
       const launchedMs = gateOperationTimeout({
         gates: cursor.action.gateTimeouts.map(timeoutMs => ({ timeoutMs: Math.max(timeoutMs, floor) })),
         metric: cursor.action.gateMetricMs !== 0,
       });
       const input = storedWorkerCloseInput({ ...cursor, intent: cursor.loop.attempt.intent,
-        gateFloorMs: floor }, worker, cursor.action.input, "gate");
+        gateFloorMs: floor }, worker, cursor.action.input, "gate", cursor.loop.attempt.number === 1 ? history : undefined);
       input.key = nextKey;
       input.refs.timeoutOriginal = { key: producer.key, runId: producer.runId,
         path: original.path, digest: original.digest };
@@ -6003,6 +6046,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
     /\.task-(reviewer|synthesis)$/.test(cursor.action.key) && cursor.loop?.phase === "implementation" &&
     !cursor.halt && !cursor.hostHalt;
   const base = reviewRecovery ? cursor.action.key.replace(/\.task-(reviewer|synthesis)$/, "") : null;
+  const cursorBaseline = retainedBaselineHistory?.cursorBaseline;
   const reviewedNative = new Map();
   let reviewAdmission, unadmittedReview;
   const inspectReviewAdmission = () => reviewAdmission ??= host(config.inspections[0]).then(observation => {
@@ -6169,9 +6213,11 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
   const input = reviewRecovery ? { operation: "gate", root: cursor.root, invocation: cursor.invocation,
     key: reviewRefs.length ? `${reviewRefs.at(-1).key}.review-recovery` : `${base}.review-context-recovery`,
     storeId: cursor.storeId, scope: `exec:${cursor.invocation}.e${cursor.epoch}`,
-    expectedHead: cursor.head, refs: { input: action.input, reviewRecovery: reviewRefs } }
+    expectedHead: cursor.head, refs: { input: action.input,
+      history: retainedBaselineHistory?.cursorPredecessorBaseline ?? cursorBaseline ?? null, reviewRecovery: reviewRefs } }
     : workerLaunch ? storedWorkerCloseInput({ ...cursor, intent: cursor.loop.attempt.intent,
-    gateFloorMs: cursor.timeouts.gateFloorMs }, worker, action.input, operation)
+    gateFloorMs: cursor.timeouts.gateFloorMs }, worker, action.input, operation,
+    pendingGate && cursor.loop.attempt.number === 1 ? cursorBaseline : undefined)
     : { operation, root: cursor.root, invocation: cursor.invocation,
     ...(!directorLaunch && !undispatchedWorker ? { key: committedTransition ? transitionKey : action.opKey } : {}),
     storeId: cursor.storeId, scope: `exec:${cursor.invocation}.e${cursor.epoch}`,
@@ -6183,6 +6229,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         worker: { key: worker.key, runId: worker.runId } } : {}) } };
   const replayKey = committedTransition ? transitionKey : directorLaunch ? `${action.key}.advance-replay` : action.opKey;
   const recoveringWorker = workerLaunch && action.kind === "launched";
+  const standaloneA1Recovery = recoveringWorker && action.op === "baseline" && cursor.loop.attempt.number === 1;
   if (recoveringWorker) input.key = `${worker.key}.recover`;
   const committedCloseReplay = pendingClose && !pendingCloseReplay &&
     (observedGrouped?.committed || cursor.loop.attempt.number > 1 || closedReceipt);
@@ -6244,6 +6291,19 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       throw new Error("Execute worker replay producer mismatch.");
   }) : Promise.resolve()).then(observeReviewSealer).then(() => observePendingGate()).then(gate => {
     if (gate?.committed) input.refs.committed = true;
+    // A replay child can write before its receipt is decoded.
+    verifyCursorPredecessorBaseline(cursor);
+    if (recoveringWorker && (cursor.loop.attempt.number > 1 || standaloneA1Recovery)) {
+      verifyCursorBaselineHistory(cursor, worker.key, standaloneA1Recovery ? action.input : undefined);
+    } else if (reviewRecovery || pendingGate && (cursor.loop.attempt.number > 1 || cursorBaseline !== undefined)) {
+      if (cursorBaseline === undefined && config.preliminaryStoreFailure &&
+          config.preliminaryStoreFailure.code !== "execute-continuation-integrity") {
+        // The child still owns store recovery, but cannot write without a bound standalone source.
+        if (!reviewRecovery && !input.refs.committed) input.refs.history = null;
+      } else {
+        verifyCursorBaselineHistory(cursor, base ?? action.opKey.replace(/(?:\.g[23])?\.gate$/, ""));
+      }
+    }
     return replayLoopIO(gate?.childKey ?? childKey, input, workerLaunch ? action.gateTimeoutMs : undefined,
       unadmittedReview ? 0 : gate ? 2 - gate.retry : undefined);
   })).then(({ receipt, result, childKey: replayedKey }) => {
@@ -6318,12 +6378,16 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         receipt.storeId !== cursor.storeId || !(directorPosition || nextLoopPosition || workerPosition && preparedNumber === cursor.loop.number) ||
         cursor.halt || cursor.hostHalt)
       throw new Error("Execute replay lacks its bound admission and unimpeded director position.");
-    const requests = replayedBaseline ? continuation?.requests :
+    const hasBaselineRequests = replayedBaseline || standaloneA1Recovery;
+    const requests = hasBaselineRequests ? continuation?.requests :
       pendingGate ? { requests: [], next: null } : groupedStep(receipt, workerLaunch || closedReceipt || replayedClose ? "nextRequests" : "requests");
     const requestCount = Array.isArray(requests?.requests) ? requests.requests.length : requests?.count;
     if (!Number.isSafeInteger(requestCount) || requestCount < 0)
       throw new StoreError("execute-continuation-integrity", "Invalid execute replay request count.");
-    if ((requestCount || requests.next !== null) && !receipt.P.prompt.transition && !selectionReplay)
+    // A standalone baseline snapshots requests after reconciliation, unlike an advance's raw page.
+    const reconciledBaselineRequests = hasBaselineRequests && !Array.isArray(requests.requests) &&
+      requests.cursor === 0 && requests.next === null;
+    if ((requestCount || requests.next !== null) && !reconciledBaselineRequests && !receipt.P.prompt.transition && !selectionReplay)
       throw new Error("Execute advance replay requires reconciliation of its committed request page.");
     const { view, ...prepareReceipt } = prepared;
     storeProjection = { head: receipt.head, P: receipt.P };
@@ -6748,7 +6812,8 @@ try {
             ["stopped", "interrupted"].includes(error.nativeBarrier) ||
               error.nativeBarrier && /\.task-(reviewer|synthesis)$/.test(error.nativeReference?.key ?? "") ? "cancelled" : "blocked",
           String(error.message ?? error));
-        return error.code === EXECUTE_CONTINUATION_INCOMPATIBLE ? { ...disposition, code: error.code } : disposition;
+        return [EXECUTE_CONTINUATION_INCOMPATIBLE, "execute-continuation-integrity"].includes(error.code)
+          ? { ...disposition, code: error.code } : disposition;
       }
     }
   }
@@ -7959,7 +8024,7 @@ no unresolved material gaps and this SAME candidate. Otherwise gaps or blocked. 
 } catch (error) {
   let reason = String(error?.message ?? error);
   if (isContinuationBudgetCode(error?.code)) return await stopForContinuationBudget(error);
-  if (error?.code === EXECUTE_CONTINUATION_INCOMPATIBLE)
+  if ([EXECUTE_CONTINUATION_INCOMPATIBLE, "execute-continuation-integrity"].includes(error?.code))
     return { ...finish("blocked", reason, true), code: error.code };
   if (invocation?.head && error?.recovery) {
     const cursor = executeCursor();

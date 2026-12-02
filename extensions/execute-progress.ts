@@ -78,14 +78,20 @@ export function boundExecuteBaselineHistory(cwd: string, context: Parameters<typ
   validateExecuteCursor(EXECUTE_CURSOR_KEY, value);
   const { loop, action } = value;
   const reviewInput = taskReviewGateInput(value);
-  // Plain a1 gate replay reads the context in the gate replay receipt, so
-  // adding a committed delta cannot change the native resource's script digest.
-  const pendingGateReplay = action.kind === "pending" && !value.halt && (action.op === "gate" && (loop?.attempt?.number ?? 0) > 1 ||
+  const laterAttempt = (loop?.attempt?.number ?? 0) > 1;
+  // Plain a1 gate replay needs only the standalone pin, not a review delta.
+  const pendingGateReplay = action.kind === "pending" && !value.halt && (action.op === "gate" && laterAttempt ||
     action.op === "close" && loop?.attempt?.stage === "launched" && loop.outcome === null &&
       value.budget.rejectedKeys.includes(canonicalDigest(action.opKey)));
+  // Worker replay can clear a saved activity or dispatch halt after observing the exact settlement.
+  const workerRecoveryOrGateRenewal = laterAttempt && (
+    action.kind === "launched" && action.role === "worker" &&
+      (!value.halt || value.halt.stage === "recovery" ||
+        value.halt.stage === "worker-activity" && action.runId !== null ||
+        value.halt.stage === "native-dispatch" && action.runId === null) ||
+    action.kind === "pending" && action.op === "gate" && value.halt?.stage === "timeout");
   if (value.invocation !== context.invocation || value.root !== cwd || loop?.phase !== "implementation" ||
-      !loop.attempt || loop.attempt.number < 2 && !reviewInput && !pendingGateReplay ||
-      action.kind === "terminal" || value.hostHalt) return undefined;
+      !loop.attempt || action.kind === "terminal" || value.hostHalt) return undefined;
   const { cursor, records, admission } = readExecuteAdmission(cwd, value);
   if (admission.association.missionId !== context.missionId || admission.association.missionPath !== context.missionPath)
     throw new StoreError("execute-continuation-integrity", "Retained baseline history mission differs.");
@@ -97,8 +103,18 @@ export function boundExecuteBaselineHistory(cwd: string, context: Parameters<typ
   const attempt = loop.attempt.number;
   // A committed restoration baseline can be one attempt ahead of the saved
   // cursor. The replay still independently verifies and admits that successor.
-  const keys = new Set([attempt, attempt + 1].map(number => `operation:${base}.a${number}.baseline`));
+  const keys = new Set([attempt - 1, attempt, attempt + 1].filter(number => number > 0)
+    .map(number => `operation:${base}.a${number}.baseline`));
   const sources = tip.filter(row => keys.has(row.opKey)).flatMap(row => baselineHistory(row) ?? []);
+  const savedBaseline = () => baselineHistory(records.find(row => row.opKey === `operation:${base}.a${attempt}.baseline`))?.ref;
+  // Newly bound a1 positions need only standalone sources, not close or task-review evidence.
+  if (!laterAttempt && !reviewInput && !pendingGateReplay) {
+    const cursorBaseline = (action.kind === "launched" && action.role === "worker" && action.op === "baseline" ||
+      action.kind === "pending" && action.op === "gate")
+      ? savedBaseline() : undefined;
+    return sources.length ? { storeId: cursor.storeId, cursorHead: cursor.head, sources,
+      ...(cursorBaseline ? { cursorBaseline } : {}) } : undefined;
+  }
   const closeKeys = new Set([attempt - 1, attempt].map(number => `${base}.a${number}`)
     .filter(key => !tip.some(row => row.opKey === `operation:${key}.baseline`)).map(key => `${key}.close`));
   const closeInputs = tip.filter(row => row.kind === "receipt" && closeKeys.has((row.body as { key: string }).key))
@@ -108,14 +124,22 @@ export function boundExecuteBaselineHistory(cwd: string, context: Parameters<typ
   const predecessor = !records.some(row => row.opKey === `operation:${base}.a${attempt}.baseline`) &&
     records.find(row => row.kind === "receipt" && (row.body as { key: string }).key === `${base}.a${attempt - 1}.close`);
   const closedWorker = predecessor && closedWorkerHistory(predecessor, records);
+  const cursorPredecessorBaseline = closedWorker && sources.find(source =>
+    source.key === closedWorker.reference.key && source.ref.seq < closedWorker.ref.seq)?.ref;
   const reviewWorker = reviewInput ? taskReviewWorkerHistory(reviewInput, records) : undefined;
+  // Pin writing replays to the saved prefix rather than the tip.
+  const cursorBaseline = reviewWorker || pendingGateReplay || workerRecoveryOrGateRenewal
+    ? savedBaseline() ?? null
+    : undefined;
   // The review context can commit just before a failed cursor save.
   const reviewRow = (reviewInput || pendingGateReplay) &&
     tip.find(row => row.opKey === `task-review-context:${base}.a${attempt}`);
   const reviewContext = reviewRow ? taskReviewContextHistory(reviewRow) : undefined;
-  return sources.length || closeInputs.length || closedWorker || reviewWorker || reviewContext
+  return sources.length || closeInputs.length || closedWorker || cursorBaseline !== undefined || reviewContext
     ? { storeId: cursor.storeId, cursorHead: cursor.head, sources, ...(closedWorker ? { closedWorker } : {}),
-      ...(reviewWorker ? { reviewWorker } : {}), ...(reviewContext ? { reviewContext } : {}),
+      ...(cursorPredecessorBaseline ? { cursorPredecessorBaseline } : {}),
+      ...(reviewWorker ? { reviewWorker } : {}), ...(cursorBaseline !== undefined ? { cursorBaseline } : {}),
+      ...(reviewContext ? { reviewContext } : {}),
       ...(closeInputs.length ? { closeInputs } : {}) } : undefined;
 }
 

@@ -179,12 +179,13 @@ test("a retained #148 final acceptance budget halt replays unchanged", async () 
 
 test.each(["admission-rejected", "before-dispatch", "inspector-rejected"])("first validation rejection retries after integrated-review gaps (%s)", async mode => {
   const inspector = mode === "inspector-rejected";
-  const { host: uninterrupted } = await run(false);
-  const { host, cursor } = await run(true);
-  const { maxCycles, consumedLoops } = uninterrupted.current().budget;
-  expect(host.current().budget).toMatchObject({ maxCycles, consumedLoops, rejectedKeys: [] });
+  const { host: uninterrupted, nextDirector: control } = await run(false);
+  const { host, cursor, nextDirector: replay } = await run(true);
+  const { maxCycles, consumedLoops } = control.budget;
+  expect(replay.budget).toMatchObject({ maxCycles, consumedLoops, rejectedKeys: [] });
+  expect(host.current().budget).toEqual(replay.budget);
   expect(maxCycles).toBe(cursor.budget.maxCycles);
-  expect(host.current().budget.lastProgress).toBe(cursor.budget.lastProgress);
+  expect(replay.budget.lastProgress).toBe(cursor.budget.lastProgress);
 
   const retryKey = "invoke-human-1.l2.director.d1";
   if (mode === "before-dispatch") {
@@ -222,7 +223,14 @@ test.each(["admission-rejected", "before-dispatch", "inspector-rejected"])("firs
     const rejectedKey = inspector ? inspectorKey : retryKey;
     const backlog = path.join(host.root, ".pitako/backlog/spec.json");
     let before: string | undefined;
+    let nextDirector: ReturnType<typeof host.current> | undefined;
     host.setRespond((request, normal) => {
+      if (request.key === "invoke-human-1.l3.director") {
+        nextDirector = copy(host.current());
+        // The comparison ends at the next director's input. Only the resumed
+        // run needs to perform the final closing phase and prove completion.
+        if (!interrupt) host.setFailSave(() => true);
+      }
       if (request.key === "invoke-human-1.l2.selection") before = readFileSync(backlog, "utf8");
       if (request.key === retryKey) {
         expect(readFileSync(backlog, "utf8")).toBe(before!);
@@ -250,8 +258,9 @@ test.each(["admission-rejected", "before-dispatch", "inspector-rejected"])("firs
     if (!interrupt) {
       // The control compares workflow output; only the cut needs native admission.
       const outcome = await host.execute();
-      expect(outcome.status, outcome.reason).toBe("complete");
-      return { host, cursor: host.current() };
+      expect(outcome.status, outcome.reason).toBe("partial");
+      if (!nextDirector) throw new Error("Control never reached the next director");
+      return { host, cursor: host.current(), nextDirector };
     }
     if (mode === "before-dispatch") host.setSaveObserver((value: any) => {
       if (value.action.kind !== "launched" || value.action.key !== retryKey || value.action.runId !== null) return;
@@ -295,7 +304,8 @@ test.each(["admission-rejected", "before-dispatch", "inspector-rejected"])("firs
     expect(host.calls.filter(call => call.key === "invoke-human-1.l2.demand-observation")).toHaveLength(1);
     expect(host.calls.filter(call => call.agent === "pitako.execution-director" && call.key.startsWith("invoke-human-1.l2.")).map(call => call.key))
       .toEqual(["invoke-human-1.l2.director", retryKey]);
-    return { host, cursor };
+    if (!nextDirector) throw new Error("Replay never reached the next director");
+    return { host, cursor, nextDirector };
   }
 });
 

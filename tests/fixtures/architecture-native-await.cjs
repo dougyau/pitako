@@ -80,8 +80,9 @@ async function main() {
               if (original.store) {
                 const {scope, seq} = original.store;
                 const store = new PitakoStore(process.argv[3]);
-                store.verifyRecord(original.store, original.digest);
-                const row = store.readRecords(scope, {seq, hash: original.digest}).records.at(-1);
+                const { identity, records } = store.readRecords(scope, {seq, hash: original.digest});
+                assert.equal(identity.storeId, original.store.storeId);
+                const row = records.at(-1);
                 assert(row.body.originals[original.id], "Archived original is addressed by exact row and item ID");
                 continue;
               }

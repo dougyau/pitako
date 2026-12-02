@@ -731,6 +731,7 @@ test.each(["before-first-selection", "before-selection", "before-drain-save", "b
 async function settledDirectorSelection(mode: "uninterrupted" | "cut" | "missing" | "mismatch",
     scenario: "first-task" | "later-final" | "renewed-demand" = "first-task",
     demandCut: "saved-run" | "before-dispatch" | "status-denied" = "saved-run") {
+    // The three-loop replay drive exercises settlement, not repeated last-close WAL checkpoints.
     const host = fixture({ keepWalOpen: scenario === "renewed-demand" });
     const loop = scenario === "first-task" ? 1 : scenario === "later-final" ? 2 : 3;
     host.setLimit(loop);

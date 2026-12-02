@@ -370,9 +370,20 @@ running script itself. Keep the same missionId, missionPath, invocation, complet
 snapshot/source associations, admitted definitions/order, limit and consumed
 slots. A native successor process is not another execution invocation. Let its
 root reconcile saved state and pending operations; do not supervise tasks from
-the foreground or relaunch the registered resource as a replacement root except
-for the explicit `budget-exhausted` result above or an eligible `timeout` halt
-under the coordinator contract above.
+the foreground or replace the root except for the explicit `budget-exhausted`
+result, an eligible `timeout` halt, or the same-version digest refusal below.
+
+If native resume refuses with `digest` (“workflow resource 'pitako.execute'
+changed since the run started”) **within the same installed version**, a saved
+cursor can cause the resource to bind newly committed baseline history and
+resolve to a different script. The refusal starts no successor and releases its
+resume claim. Relaunch the named `pitako.execute` resource as a fresh top-level
+run in the same cwd, with the same missionId in options and the **identical
+args** (including missionId, missionPath and invocation). Omit `reuseFrom`; it
+also requires the old script digest. This is a new native run, not a new execute
+invocation: the root verifies the saved cursor and baseline source, preserves
+repair and restore evidence and consumed slots, and does not rerun committed
+gates or admitted worker work.
 
 If management reports the root already resumed, follow the EXACT successor run
 reference actually returned or retained by that public operation. Observe that
@@ -392,9 +403,11 @@ models or immutable originals to force eligibility.
 
 Human-needed halts require a new invocation. Except for the explicit
 `budget-exhausted` top-level relaunch or an eligible `timeout` halt under the
-coordinator contract above, a retained native launch
-must still be resumed through a supported public operation; no helper supervisor,
-polling daemon or replacement root is introduced.
+coordinator contract above, the only named replacement route is the same-version
+`digest` refusal just described. It does not apply across an install, override
+Stop, active writers or native policy, or recover missing or changed retained
+sources (`execute-continuation-integrity`). Use a supported public operation;
+no helper supervisor or polling daemon is introduced.
 
 ## Root-owned execution
 
@@ -987,7 +1000,7 @@ resources, effects, permissions and budget. An out-of-scope action is not
 performed; retain evidence and name its responsible actor, concrete impediment
 and specific expansion needed. Functional gaps use ordinary loops, not
 metadata reconciliation. No arbitrary host grants, permission/settings changes,
-replacement root or foreground polling are authorized.
+ad hoc replacement root or foreground polling are authorized.
 
 Persist intent, launch association and result separately. Do not call an unresolved
 writer key as if guaranteed read-only reconnect: failed native reattachment can

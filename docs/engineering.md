@@ -627,6 +627,48 @@ not reconstruct it from an agent output or infer closure from missing inventory.
 A stopped invocation never consumes another slot on relaunch. Current native
 barriers, scope and essential persistence remain authoritative.
 
+In the same installed version, binding committed baseline history to the saved
+cursor can change the resolved `pitako.execute` script. Native resume then
+refuses with `digest` (“workflow resource 'pitako.execute' changed since the run
+started”), releases its claim and starts no successor. Use an ordinary fresh
+named `pitako.execute` launch with the same worktree, mission, invocation and
+identical args, without `reuseFrom`. Pitako verifies the retained cursor and
+source, keeps repair and restore evidence and consumed slots, and does not
+repeat committed gates or admitted worker work. This is not migration across
+installs and does not bypass Stop, pertinent activity, native launch policy or
+`execute-continuation-integrity` for missing or changed sources.
+
+A normal continuation with a terminal request page and no cancellation captures
+its eligible successor in the grouped close. An incomplete task-review repair
+does not offer a third attempt. The launch charge includes reserves; transport
+bytes count only the serialized receipt.
+
+| Third-attempt route | Launch charge | Transport |
+| --- | ---: | ---: |
+| Grouped capture after a failed a2, work-heavy ASCII fixture (live measurement) | 60,489 B (951 B spare) | 34,305 B |
+| Grouped capture after a failed a2, realistic maximum (live and after cut) | 64,253 B (2,813 B over) | Not published |
+
+The realistic maximum is a known limit of Acceptance #9 pending the follow-up
+spec (HUMAN #697). The fixture uses a 5,632 B task, a maximal Board view, real
+grouped gate markers and a director publication with three native artifact paths.
+The verified prefix stops at the a2 close's completed request observation:
+`execute-continuation-budget:baseline` rejects before publishing a successor
+receipt, appending successor rows, launching a3 or running its gates. The same
+boundary holds after resuming from the saved grouped a2 baseline.
+
+The 64,253 B charge in `erb-20261201j` loop 4 was 34,672 B of serialized
+projection plus 29,581 B of reserves:
+
+- Projection: 2,498 B control, 1,971 B preview, 30,170 B prompt, plus framing.
+  The prompt carries the 5,632 B selected task and 23,268 B of execution data,
+  including the 2,209 B plan and the 19,964 B folded continuation.
+- Largest folded members: 7,944 B closed worker, 3,564 B gate, 3,435 B drained
+  ledger evidence (including a 2,354 B frame and 1,046 B result), and 2,378 B
+  attempt.
+- Reserves: 23,552 B worker, 96 B usage, and 5,933 B for the larger of
+  gate replay (10,922 B less 4,989 B verified predecessor credit) and close
+  (1,627 B).
+
 ## Verification boundary
 
 Tests cover Pitako-owned composition, profile policy, instruction resources,
