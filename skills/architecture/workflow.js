@@ -38,7 +38,7 @@ if (previous) {
         ? {round: previous.rounds, saved: previous.cursor.steering ?? []} : undefined;
       bootstrap = await ledgerRequest(previousConsultation, previous.ledger, "observe", undefined,
         {slots: observeSlotRefs(previous), steering,
-          ...(args.replacement === undefined && args.evidence === undefined && args.factualRetry === undefined
+          ...(args.replacement === undefined && args.evidence === undefined && args.factualRetry === undefined && args.validationRetry === undefined
             ? {adoptHuman: args.humanAnswers === undefined || canonicalDigest(args.humanAnswers)} : {})}, previous.currentDecision.digest);
     } catch (error) {
       if (!error.ledgerTerminal) throw error;
@@ -56,11 +56,12 @@ if (previous) {
       const context = Object.fromEntries(Object.entries(bootstrap.context).map(([key, ref]) => [key, {seq: ref.store.seq, digest: ref.digest}]));
       previous = {...previous, rounds: round, validRounds, directorRunId,
         currentDecision: {revision: bootstrap.decision.revision, digest: canonicalDigest(bootstrap.decision)},
-        evidence: basis.slots.filter(slot => /^(?:r\d+-|doubts-r)/.test(slot.key)).map(slot => slot.key),
+        evidence: bootstrap.native.filter(({dispatch}) => dispatch.boundary === "confirmed" &&
+          ["architecture-perspective", "architecture-factual"].includes(dispatch.phase)).map(({dispatch}) => dispatch.key),
         cursor: {version: cursorVersion, phase: basis.phase, dispatches: basis.slots,
           prepareAttempt: Math.max(previous.cursor.prepareAttempt ?? 1, basis.slots.find(slot => slot.key === "director-prepare")?.attempt ?? 1),
           control: {version: 1, planning: previous.cursor.control.planning, start: 0, stage: "evaluate", next, round,
-            validatedRound: true, context},
+            validatedRound: true, context, ...(bootstrap.retry ? {factualRetry: true} : {})},
           ...(previous.rounds === round && previous.cursor.steering ? {steering: previous.cursor.steering} : {})}};
       validateArchitectureCursor(previous);
       adoptedHuman = true;
@@ -118,10 +119,10 @@ function retryCovers(intent) {
     args.factualRetry?.originalIds?.includes(intent.originalId) ||
     previous.cursor.retries?.some(retry => retry.originalIds.includes(intent.originalId)));
 }
-if (previous?.cursor.dispatches.some(item => item.invalid))
-  throw new Error("Invalid architecture doubts confirmation. Recovery: start a new consultation (at most 8 factual doubts, 8 deliberation doubts and 64 human frontier IDs).");
-if (previous?.cursor.dispatches.some(item => item.boundary !== "confirmed" && !retryCovers(item)))
+if (previous?.cursor.dispatches.some(item => !["confirmed", "rejected"].includes(item.boundary) && !retryCovers(item)))
   throw new Error("Unconfirmed architecture dispatch boundary; inherited work settlement or required evidence is unknown (possibly an essential save failure). No reentry dispatch is safe.");
+const rejectedCorrection = previous?.cursor.dispatches.slice(previous.cursor.control.start)
+  .find(item => item.boundary === "rejected" && predecessorKey(item.key));
 
 if (!text(args.workDescription) || /[\r\n]/.test(args.workDescription))
   throw new Error("Provide a concrete single-line workDescription without deriving it from the decision brief.");
@@ -167,19 +168,24 @@ if (previous && (!text(previous.cursor.phase) ||
       !text(item.phase) || !text(item.producer) || !text(item.key) ||
       !Number.isSafeInteger(item.attempt) || item.attempt < 1 ||
       item.originalId !== `${item.consultation}.v${item.revision}.${item.key}.a${item.attempt}` ||
-      !["intended", "incomplete", "confirmed"].includes(item.boundary) ||
-      (item.boundary === "confirmed" && (!text(item.runId) || utf8Bytes(JSON.stringify(item.runId)) > 96)) ||
-      (item.boundary === "confirmed" && !(previous.originals ?? []).some(original =>
+      !["intended", "incomplete", "confirmed", "rejected"].includes(item.boundary) ||
+      (["confirmed", "rejected"].includes(item.boundary) && (!text(item.runId) ||
+        (item.boundary === "rejected" && item.terminal === "failed" ? utf8Bytes(item.runId) : utf8Bytes(JSON.stringify(item.runId))) > 96)) ||
+      (["confirmed", "rejected"].includes(item.boundary) && !(previous.originals ?? []).some(original =>
         original.id === item.originalId && original.runId === item.runId &&
-        original.terminal === item.terminal && original.delivery === "complete" &&
-        (original.publication === "published" || original.failedDelivery === true)))) ||
+        original.terminal === item.terminal &&
+        (item.boundary === "confirmed" ? original.delivery === "complete" &&
+          (original.publication === "published" || original.failedDelivery === true) : rejectedOriginal(original)))) ||
+      (item.originalId !== closedRound?.dispatch.originalId && predecessorKey(item.key) && !previous.cursor.dispatches.some(base =>
+        base.key === predecessorKey(item.key) && base.revision === item.revision && base.boundary === "rejected" &&
+        correctionKey(base.key, base.attempt) === item.key))) ||
     new Set(previous.cursor.dispatches.map(item => item.originalId)).size !== previous.cursor.dispatches.length ||
     (previous.cursor.barriers !== undefined && (!Array.isArray(previous.cursor.barriers) ||
       previous.cursor.barriers.some(item => !text(item?.key) || !text(item?.diagnostic))))))
   throw new Error("Invalid architecture continuation cursor association or confirmed evidence.");
 const paused = previous?.cursor.control?.stage === "awaiting-human";
-if (paused && (args.evidence !== undefined || args.factualRetry !== undefined))
-  throw new Error("Evidence and factualRetry are not accepted while awaiting-human.");
+if (paused && (args.evidence !== undefined || args.factualRetry !== undefined || args.validationRetry !== undefined))
+  throw new Error("Evidence, factualRetry and validationRetry are not accepted while awaiting-human.");
 if (args.humanAnswers !== undefined && !adoptedHuman) {
   const input = args.humanAnswers, pending = previous?.cursor.control?.pending;
   if (!planning || !paused || replacementInput !== undefined || args.newDecision === true ||
@@ -255,6 +261,16 @@ const control = cursor.control;
 if (control.version !== 1 || control.planning !== planning || !Number.isInteger(control.start) || control.start < 0 ||
     control.start > cursor.dispatches.length || !["prepare", "perspectives", "doubts", "frontier", "awaiting-human", "evaluate"].includes(control.stage))
   throw new Error("Invalid architecture phase control.");
+const validationRetry = args.validationRetry;
+if (validationRetry !== undefined &&
+    (!rejectedCorrection || rejectedCorrection.revision !== currentDecision.revision ||
+      replacementInput !== undefined || newDecision || args.evidence !== undefined ||
+      args.factualRetry !== undefined || args.humanAnswers !== undefined ||
+      validationRetry?.consultation !== args.consultation || validationRetry.revision !== currentDecision.revision ||
+      !text(validationRetry.authorization?.content) || !text(validationRetry.authorization?.provenance) ||
+      !Array.isArray(validationRetry.originalIds) || validationRetry.originalIds.length !== 1 ||
+      validationRetry.originalIds[0] !== rejectedCorrection.originalId))
+  throw new Error("Invalid validation retry: identify the current rejected correction and explicit human authorization with provenance.");
 if (args.factualRetry !== undefined) {
   const retry = args.factualRetry;
   if (!previous || !planning || control.stage !== "frontier" || replacementInput !== undefined || newDecision ||
@@ -282,6 +298,15 @@ let writes = Promise.resolve();
 const ledgerScope = `arch:${args.consultation}`;
 const contracts = new Map();
 const delivered = new Map();
+const rejectedLineages = new Map();
+const directorLineages = new Map();
+if (bootstrap?.pinnedDirectorLineage)
+  directorLineages.set(bootstrap.pinnedDirectorLineage.runId, bootstrap.pinnedDirectorLineage.lineageDigest);
+for (const {entry, lineageDigest} of bootstrap?.native ?? []) {
+  if (!lineageDigest) continue;
+  if (entry.status === "rejected") rejectedLineages.set(entry.id, lineageDigest);
+  else directorLineages.set(entry.runId, lineageDigest);
+}
 const unsavedDiagnostics = [];
 
 
@@ -321,7 +346,7 @@ function cursorSteering(cursor) {
 function steeringObservation(previous) {
   const { cursor, rounds, originals, ledger } = previous;
   if (rounds < 2 || cursor.control?.round !== rounds || !Array.isArray(cursor.dispatches)) return;
-  const peers = cursor.dispatches.filter(item => item.round === rounds && item.phase === "architecture-perspective");
+  const peers = cursor.dispatches.filter(item => item.round === rounds && item.phase === "architecture-perspective" && !predecessorKey(item.key));
   if (!peers.length) return;
   const refs = peers.flatMap(peer => {
     const original = originals.find(item => item.id === peer.originalId);
@@ -386,6 +411,18 @@ function finalOutcome() {
     excerpt: observed.excerpt, rounds, validRounds,
     steering: closedRound?.dispatch.originalId === original.id ? closedRound.steering : [], continuation: continuation() }));
 }
+function validationBlocked(slot, violations = slot.violations) {
+  const rejection = originals.find(item => item.id === slot.originalId)?.rejection;
+  return {status: "blocked",
+    error: `Invalid architecture ${slot.phase.replace(/^architecture-/, "")}: ${correction.renderViolations(violations)}; rejected original ${slot.originalId}.` +
+      (rejection ? ` Native validation diagnostic: ${rejection.excerpt}` : ""),
+    rounds, validRounds, steering, continuation: continuation()};
+}
+function correctionCapacity(slot, key, remainingBaseSlots) {
+  if (compactConsultation(retainedConsultation(), closedRound).cursor.dispatches.length + remainingBaseSlots >=
+      architectureCursorSchema().properties.cursor.properties.dispatches.maxItems)
+    return validationBlocked(slot, [{rule: "correction-capacity", ids: [key]}]);
+}
 // The persistent format is intentionally separate from the reducer's working view.
 function architectureCursorSchema() {
   const object = (properties, optional = []) => ({type: "object", additionalProperties: false,
@@ -398,6 +435,8 @@ function architectureCursorSchema() {
   const key = str(36, "^[A-Za-z0-9_-]+$"), original = str(140, "^[A-Za-z0-9_.-]+$"), int = number(1, Number.MAX_SAFE_INTEGER);
   const round = number(0, 10), runId = str(94, "^[^\\u0000-\\u001f]+$");
   runId.maxJSONBytes = 96;
+  // Q41 bounds the raw native run identity, which may take more bytes as JSON.
+  const slotRunId = {...runId, maxLength: 96, maxJSONBytes: 194};
   const uuid = str(36, "^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$");
   const root = {...str(1022, "^/"), maxJSONBytes: 1024};
   const context = object({seq: int, digest: hash});
@@ -410,13 +449,15 @@ function architectureCursorSchema() {
       version: {const: cursorVersion}, phase: {enum: ["admitted", "architecture-prepare", "architecture-perspective",
         "architecture-doubts", "architecture-factual", "architecture-evaluate", "concluded"]},
       prepareAttempt: int,
-      dispatches: array(16, object({key, attempt: int, runId: maybe(runId),
-        terminal: {enum: [null, "succeeded", "failed", "unconfirmed"]}, digest: maybe(hash)})),
+      dispatches: array(16, object({key, attempt: int, runId: maybe(slotRunId),
+        terminal: {enum: [null, "succeeded", "failed", "unconfirmed"]}, digest: maybe(hash),
+        validationLimits: number(0, 3)}, ["validationLimits"])),
       control: object({version: {const: 1}, planning: {type: "boolean"}, start: number(0, 16),
         stage: {enum: ["prepare", "perspectives", "doubts", "frontier", "awaiting-human", "evaluate"]},
         next: maybe(original), round: maybe(round), validatedRound: {type: "boolean"}, factualRetry: {type: "boolean"},
         pending: hash,
-        context: object({humanAnswers: context, callerEvidence: context, factualRetry: context}, ["humanAnswers", "callerEvidence", "factualRetry"]),
+        context: object({humanAnswers: context, callerEvidence: context, factualRetry: context, validationRetry: context},
+          ["humanAnswers", "callerEvidence", "factualRetry", "validationRetry"]),
         retryAttempts: array(8, object({key, attempt: int})),
       }, ["validatedRound", "factualRetry", "pending", "context", "retryAttempts"]),
       steering: array(3, object({key, originalId: original,
@@ -436,6 +477,7 @@ function architectureStateBound() {
     if (s.const !== undefined) return s.const;
     if (s.pattern?.includes("{8}")) return "00000000-0000-0000-0000-000000000000";
     if (s.pattern === "^/") return "/" + "x".repeat(s.maxLength - 1);
+    if (s.maxJSONBytes === 2 * s.maxLength + 2) return "\\".repeat(s.maxLength);
     return "a".repeat(s.maxLength);
   }
   const skeleton = maximum(architectureCursorSchema());
@@ -453,6 +495,13 @@ function validateArchitectureCursor(value) {
         : item.runId === null && (item.terminal !== "unconfirmed" || item.digest !== null)) ||
       architectureStateBytes(value) > 16384)
     throw new Error("Invalid architecture continuation cursor or architecture cursor exceeds 16384 bytes.");
+}
+function rejectedOriginal(original) {
+  return original?.status === "rejected" && /^[a-f0-9]{64}$/.test(original.digest ?? "") &&
+    (original.terminal === "succeeded" && original.delivery === "complete" && original.publication === "published" ||
+      original.terminal === "failed" && original.rejection &&
+      original.delivery === "not-delivered" && original.publication === "unpublished" &&
+      canonicalDigest(structuredCopy(original.rejection)) === original.digest);
 }
 function compactConsultation(value, closedRound) {
   const {currentDecision, cursor: source, originals, members, evidence, ...identity} = value;
@@ -473,6 +522,7 @@ function compactConsultation(value, closedRound) {
       dispatches: dispatches.slice(archiveFirst ? 1 : 0).map(item => ({
         key: item.key, attempt: item.attempt, runId: item.runId ?? null, terminal: item.terminal ?? null,
         digest: originals.find(original => original.id === item.originalId)?.digest ?? null,
+        ...(item.validationLimits === undefined ? {} : {validationLimits: item.validationLimits}),
       })),
       control: {...control,
         ...(pending ? {pending: canonicalDigest(pending.ids)} : {}),
@@ -485,7 +535,7 @@ function compactConsultation(value, closedRound) {
   };
 }
 function expandConsultation(value, observed) {
-  const {closedRound, native = [], context, carried = [], retry} = observed;
+  const {closedRound, native = [], context, carried = [], retry, correctionPredecessors = []} = observed;
   const {consultation, currentDecision: {revision}, rounds, cursor: saved} = value;
   // Rehydrate nested JSON in this realm before canonical comparison of context refs.
   const control = structuredCopy(saved.control);
@@ -497,13 +547,23 @@ function expandConsultation(value, observed) {
     dispatches.push(structuredCopy(director));
     if (control.stage === "prepare") control.start++;
   }
-  for (const {association, runId, terminal} of observeSlotRefs(value)) {
+  for (const {association, runId, terminal, validationLimits} of observeSlotRefs(value)) {
     const id = `${consultation}.v${revision}.${association.key}.a${association.attempt}`;
+    if (predecessorKey(association.key) && association.attempt > 1) {
+      const predecessor = correctionPredecessors.find(({original}) => original.id ===
+        `${consultation}.v${revision}.${association.key}.a${association.attempt - 1}`);
+      if (predecessor?.kind === "validationRetry" && context?.validationRetry && rejectedOriginal(predecessor.original))
+        originals.push(predecessor.original);
+      else if (!(predecessor?.kind === "factualRetry" && context?.factualRetry &&
+          association.phase === "architecture-factual" && predecessor.original.status === "failed"))
+        throw new Error("Architecture ledger integrity failure: missing admitted validation retry predecessor.");
+    }
     const witness = native.find(item => item.entry.id === id);
     if (!witness) {
       if (runId !== null || terminal !== null && terminal !== "unconfirmed")
         throw new Error("Architecture ledger integrity failure: missing verified native settlement.");
-      dispatches.push({...association, originalId: id, boundary: terminal === null ? "intended" : "incomplete"});
+      dispatches.push({...association, ...(validationLimits === undefined ? {} : {validationLimits}),
+        originalId: id, boundary: terminal === null ? "intended" : "incomplete"});
       continue;
     }
     const {entry, dispatch, barrier} = witness;
@@ -513,10 +573,10 @@ function expandConsultation(value, observed) {
     dispatches.push(dispatch);
     if (barrier) barriers.push(barrier);
   }
-  const doubts = dispatches.findLast(item => item.phase === "architecture-doubts")?.controlOutput?.doubts ?? [];
+  const doubts = dispatches.findLast(item => item.phase === "architecture-doubts" && item.boundary === "confirmed")?.controlOutput?.doubts ?? [];
   const facts = doubts.filter(item => ["scout", "researcher", "evidence-auditor"].includes(item.kind));
-  if (dispatches.some(item => item.phase === "architecture-factual" && item.boundary === "confirmed" &&
-      item.producer !== facts[Number(item.key.at(-1))]?.kind))
+  if (dispatches.some(item => item.phase === "architecture-factual" && ["confirmed", "rejected"].includes(item.boundary) &&
+      item.producer !== facts[slotIndex(item.key)]?.kind))
     throw new Error("Architecture ledger integrity failure: native factual settlement has the wrong producer.");
   if (control.pending !== undefined) {
     const ids = doubts.filter(humanQuestion).map(item => item.id);
@@ -538,14 +598,15 @@ function expandConsultation(value, observed) {
   const evidence = value.evidence.map(key => {
     const item = dispatches.findLast(slot => slot.key === key);
     if (!item) throw new Error("Invalid architecture evidence cursor.");
-    const doubt = item.phase === "architecture-factual" ? facts[Number(key.at(-1))]?.id : undefined;
+    const doubt = item.phase === "architecture-factual" ? facts[slotIndex(key)]?.id : undefined;
     return {key, round: item.round, originalId: item.originalId, ...(doubt ? {doubtId: doubt} : {})};
   });
   const packet = dispatches.find(item => item.originalId === control.next)?.controlOutput;
   const priorMembers = closedRound?.members ?? [];
-  const members = evidence.some(item => /^r\d+-/.test(item.key)) && packet?.perspectives.length
+  const members = evidence.some(item => /^r\d+-/.test(predecessorKey(item.key) ?? item.key)) && packet?.perspectives.length
     ? packet.perspectives.map(({id, label}) => ({
-      id, label, runId: dispatches.find(slot => slot.key === `r${rounds}-${id}`)?.runId ?? priorMembers.find(member => member.id === id)?.runId,
+      id, label, runId: dispatches.find(slot => slot.key === correctionKey(`r${rounds}-${id}`) && slot.boundary === "confirmed")?.runId ??
+        dispatches.find(slot => slot.key === `r${rounds}-${id}`)?.runId ?? priorMembers.find(member => member.id === id)?.runId,
     })).filter(member => member.runId) : structuredCopy(priorMembers);
   // The discussion packet is deliberately retired before doubts/evaluation.
   // Rehydrating its richer native value must not change a pending round append.
@@ -574,7 +635,8 @@ function nextValue() {
   return cursor.dispatches.find(item => item.originalId === control.next)?.controlOutput ?? null;
 }
 function perspectiveEssentials() {
-  return originals.filter(item => !superseded(item) && (item.round === undefined || item.round === rounds - 1 || item.id === control.next));
+  return originals.filter(item => item.status !== "rejected" && !superseded(item) &&
+    (item.round === undefined || item.round === rounds - 1 || item.id === control.next));
 }
 function superseded(item) {
   return item.delivery === "not-delivered" && cursor.retries?.some(retry => retry.originalIds.includes(item.id));
@@ -584,12 +646,17 @@ function originalKey(original) {
 }
 function essentials() {
   // Director packets are current instructions. Original perspective/provider narratives remain
-  // essential even when the director rejects their recommendation; they are not finding tables.
-  return originals.filter(item => !superseded(item) && originalKey(item) !== "director-prepare" &&
-    !/^director-after-r(?:[1-9]|10)$/.test(originalKey(item) ?? ""));
+  // essential even when the director disagrees; validation-rejected inputs aren't evidence.
+  return originals.filter(item => {
+    const key = originalKey(item);
+    const base = predecessorKey(key) ?? key;
+    return item.status !== "rejected" && !superseded(item) && base !== "director-prepare" &&
+      !/^director-after-r(?:[1-9]|10)$/.test(base ?? "");
+  });
 }
 function originalRequest(key, producer, input, required = essentials()) {
-  required = [...required, ...Object.entries(control.context ?? {}).map(([key, ref]) => ({ id: `context-${key}`, key, ...ref, delivery: "complete", publication: "published" }))];
+  required = [...required, ...Object.entries(control.context ?? {}).filter(([key]) => !required.some(item => item.id === `context-${key}`))
+    .map(([key, ref]) => ({ id: `context-${key}`, key, ...ref, delivery: "complete", publication: "published" }))];
   const attempt = 1 + Math.max(0, ...(originals.filter(item => item.key === key).map(item => item.attempt)),
     key === "director-prepare" ? cursor.prepareAttempt ?? 0 : 0, control.retryAttempts?.[key] ?? 0);
   if (!Number.isSafeInteger(attempt)) throw new Error("Architecture attempt counter exhausted.");
@@ -604,8 +671,13 @@ function originalRequest(key, producer, input, required = essentials()) {
     properties: { ...input.outputSchema.properties,
       ...(factual ? { humanContext: { type: "string", minLength: 1 } } : {}),
     } };
-  contracts.set(key, { id, association, required, schema: outputSchema, agent: input.agent ??
-    (factual ? `pitako.${producer}` : "pitako.architect") });
+  // Pin the director's comparison limits at intent, and only opt new slots into correction.
+  const validationLimits = ["architecture-prepare", "architecture-evaluate"].includes(input.phase)
+    ? Number(rounds >= maxRounds || control.factualRetry === true) + 2 * Number(validRounds === 0) : 0;
+  contracts.set(key, { id, association, input, required, validationLimits, schema: outputSchema, agent: input.agent ??
+    (factual ? `pitako.${producer}` : "pitako.architect"),
+    ...(input.resume && key.startsWith("director-") && !predecessorKey(key)
+      ? {resumeFrom: {runId: input.resume, lineageDigest: directorLineages.get(input.resume)}} : {}) });
   return { ...input, output: `architecture/${args.consultation}/v${currentDecision.revision}/${key}-a${attempt}.json`,
     outputMode: "file-only", outputSchema,
     task: input.task + `
@@ -748,6 +820,8 @@ function intend(requests) {
   const confirmed = requests.map(request => confirmedResult(request.key));
   if (confirmed.every(Boolean)) return Promise.resolve();
   if (confirmed.some(Boolean)) throw new Error("Partially confirmed batch cannot be relaunched.");
+  if (requests.some(request => activeSlot(request.key)?.boundary === "rejected"))
+    throw new Error("A validation-rejected architecture slot cannot be relaunched.");
   if (persistenceError) throw persistenceError;
   if (observedBarriers.length) throw new Error("Native control barrier: " + JSON.stringify(observedBarriers));
   return verifyAccess(requests).then(() => recordIntentions(requests));
@@ -757,7 +831,7 @@ function recordIntentions(requests) {
     const contract = contracts.get(request.key);
     cursor.phase = contract.association.phase;
     if (request.key === "director-prepare") cursor.prepareAttempt = contract.association.attempt;
-    cursor.dispatches.push({ ...contract.association, originalId: contract.id, boundary: "intended" });
+    cursor.dispatches.push({ ...contract.association, validationLimits: contract.validationLimits, originalId: contract.id, boundary: "intended" });
   }
   return save();
 }
@@ -768,8 +842,11 @@ function controlValue(result) {
   const facts = value.doubts.filter(item => ["scout", "researcher", "evidence-auditor"].includes(item.kind));
   return { doubts: value.doubts.map(item => ({...item, dependsOn: typeof item.dependsOn === "number" ? facts.filter((_, i) => item.dependsOn & (1 << i)).map(fact => fact.id) : item.dependsOn})) };
 }
+function activeSlot(key) {
+  return cursor.dispatches.slice(control.start).findLast(item => item.key === key && item.revision === currentDecision.revision);
+}
 function confirmedResult(key) {
-  const intent = cursor.dispatches.slice(control.start).findLast(item => item.key === key && item.revision === currentDecision.revision);
+  const intent = activeSlot(key);
   if (!intent || intent.boundary !== "confirmed" || control.retryOriginalIds?.includes(intent.originalId)) return null;
   const original = originals.find(item => item.id === intent.originalId);
   if (!intent.controlOutput || !original) throw new Error("Confirmed result has no phase control projection.");
@@ -777,10 +854,74 @@ function confirmedResult(key) {
   delivered.set(result, original);
   return result;
 }
+function confirmedPhase(key) {
+  return confirmedResult(correctionKey(key, activeSlot(key)?.attempt)) ?? confirmedResult(key);
+}
+function needsLaunch(key) {
+  return !confirmedPhase(key) && activeSlot(key)?.boundary !== "rejected";
+}
+function correctionReserve(phase) {
+  // Rejected slots stay live until closeRound. Leave room for unresolved
+  // base lanes: up to four perspectives, doubts, eight facts and evaluation.
+  const afterPerspectives = planning ? 10 : 1;
+  if (phase === "architecture-prepare") return rounds < maxRounds ? 4 + afterPerspectives : 0;
+  if (phase === "architecture-perspective") return afterPerspectives;
+  if (phase === "architecture-doubts") return afterPerspectives - 1;
+  if (phase === "architecture-factual") return 1;
+  return 0;
+}
+function correctionRequest(request, cohort, lanes = [request]) {
+  const base = activeSlot(request.key);
+  const key = correctionKey(request.key, base?.attempt);
+  if (confirmedResult(key)) return;
+  const correctionSlot = activeSlot(key);
+  const prior = correctionSlot ?? (rejectedCorrection?.key === key ? rejectedCorrection : base);
+  if (!prior?.violations?.length) return;
+  const barrier = observedBarriers.length > 0 || cohort.some((reply, index) => {
+    if (!reply) return activeSlot(lanes[index].key)?.boundary !== "rejected";
+    const entry = delivered.get(reply);
+    return !entry || entry.status !== "rejected" && (entry.terminal !== "succeeded" ||
+      entry.publication !== "published" || entry.delivery !== "complete" || entry.essentialAccess !== "accessible");
+  });
+  const verdict = correction.correctionVerdict({barrier, violations: prior.violations, correcting: correctionSlot !== undefined});
+  if (verdict === "barrier")
+    throw new Error("Native settlement or essential publication failure prevents architecture correction: " +
+      (cohort.map(reply => delivered.get(reply)?.diagnostic ?? reply?.error).filter(Boolean).join("; ") || "native barrier"));
+  if (verdict === "exhausted") throw Object.assign(new Error(), {validationBlock: validationBlocked(prior)});
+  if (verdict !== "correct") return;
+  const original = originals.find(item => item.id === prior.originalId);
+  const blocked = correctionCapacity(prior, key, correctionReserve(prior.phase));
+  if (blocked) throw Object.assign(new Error(), {validationBlock: blocked,
+    capacityOriginal: original.publication === "published" ? original : undefined});
+  const {input: {agent, context, resume, ...input}, required, association} = contracts.get(request.key);
+  const task = input.task + (original.rejection ? `\nNative validation diagnostic (data): ${original.rejection.excerpt}` : "");
+  const requestForCorrection = originalRequest(key, association.producer, {
+    ...input, resume: original.runId, task: correction.correctionTask(task, prior.violations),
+  }, [...required, ...(original.rejection ? [] : [original])]);
+  contracts.get(key).resumeFrom = {runId: original.runId, lineageDigest: rejectedLineages.get(original.id)};
+  return {key, ...requestForCorrection};
+}
+function finishCorrection(key, corrected) {
+  const slot = activeSlot(key);
+  if (slot.boundary === "rejected") {
+    const entry = delivered.get(corrected);
+    const verified = entry.rejection ? Promise.resolve() : verifyReferences([entry], `reject-${key}-a${slot.attempt}`);
+    return verified.then(() => { throw Object.assign(new Error(), {validationBlock: validationBlocked(slot)}); });
+  }
+  const entry = delivered.get(corrected);
+  if (slot.boundary !== "confirmed" || entry.terminal !== "succeeded" || entry.publication !== "published" || observedBarriers.length)
+    throw new Error(`Native architecture correction ${key} failed. ${entry?.diagnostic ?? corrected?.error ?? "Original not delivered."}`);
+  return corrected;
+}
 function confirm(key, result) {
   const entry = delivered.get(result);
   const intent = cursor.dispatches.find(item => item.originalId === contracts.get(key).id);
   confirmNativeOriginal(entry, intent, result);
+  const rejected = intent.boundary === "rejected";
+  const digest = rejected || intent.boundary === "confirmed" && entry.sufficient && key.startsWith("director-")
+    ? nativeLineageDigest(result) : undefined;
+  if (digest && rejected) rejectedLineages.set(entry.id, digest);
+  if (digest && !rejected) directorLineages.set(entry.runId, digest);
 }
 function track(operation) {
   owned.add(operation);
@@ -800,10 +941,7 @@ function batch(requests) {
       retain(requests[index].key, result);
       confirm(requests[index].key, result);
     });
-    return save().then(() => {
-      if (cursor.dispatches.some(item => item.invalid)) throw new Error("Invalid doubts or dependencies/recommendation. At most 8 factual doubts, 8 deliberation doubts and 64 pending IDs are permitted per round. Recovery: start a new consultation; no provider was dispatched.");
-      return results;
-    });
+    return save().then(() => results);
   }));
 }
 function collect(key, input) {
@@ -832,7 +970,8 @@ function report(result, id, allowBlockedFact = false) {
     entry.terminal === "succeeded" && entry.delivery === "complete" && entry.publication === "published" &&
     entry.essentialAccess === "accessible" && text(entry.digest) && controlValue(result)?.status === "blocked";
   if (!unresolvedFact && (!entry?.sufficient || controlValue(result)?.status !== "ready"))
-    throw new Error(`No adequate report from ${id}. No replacement or retry was launched. ${delivered.get(result)?.diagnostic ?? result?.error ?? "Original not delivered."}`);
+    throw new Error(`No adequate report from ${id}. ${predecessorKey(entry?.key) ? "No further retry" : "No replacement or retry"} was launched. ${entry?.diagnostic ?? result?.error ?? "Original not delivered."}` +
+      (entry?.validationDiagnostic ? ` Invalid architecture report: ${entry.validationDiagnostic}` : ""));
   // Only adequacy is consumed here; the narrative remains in its authoritative original.
 }
 function humanQuestion(item) { return ["human", "experiment"].includes(item.kind); }
@@ -842,17 +981,10 @@ function decision(result) {
   if (!delivered.get(result)?.sufficient || !text(directorRunId) ||
       !["discuss", "finish", "blocked"].includes(value?.action) ||
       !Array.isArray(value.perspectives))
-    throw new Error(`Director did not return a usable structured decision. ${delivered.get(result)?.diagnostic ?? result?.error ?? "Original not delivered."}`);
-  if (value.action !== "discuss" && !value.hasMemo)
-    throw new Error("Director returned no synthesis or blocking question.");
+    throw new Error(`Director did not return a usable structured decision. ${delivered.get(result)?.diagnostic ?? result?.error ?? "Original not delivered."}` +
+      (delivered.get(result)?.validationDiagnostic ? ` Invalid architecture decision: ${delivered.get(result).validationDiagnostic}` : ""));
   if (value.action === "finish" && validRounds === 0)
     throw new Error("No valid multi-perspective round has been conducted.");
-  if (value.action === "discuss" && (value.perspectives.length < 2 ||
-      value.perspectives.length > 4 || !value.hasPacket ||
-      value.perspectives.some(member => !text(member?.id) || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(member.id) ||
-        !text(member.label)) ||
-      new Set(value.perspectives.map(member => member.id)).size !== value.perspectives.length))
-    throw new Error("Director must choose two to four distinct dynamic perspectives.");
   return value;
 }
 function director(task, key, phase, purpose) {
@@ -895,10 +1027,19 @@ if (observedBarriers.length) return {
   rounds: lastConfirmed?.rounds ?? 0, validRounds: lastConfirmed?.validRounds ?? 0,
   steering, continuation: continuation(),
 };
+if (rejectedCorrection && validationRetry === undefined) return validationBlocked(rejectedCorrection);
+for (const original of validationRetry ? [] : cursor.dispatches.slice(control.start)) {
+  if (original.boundary === "rejected" && !predecessorKey(original.key) && !activeSlot(correctionKey(original.key, original.attempt))) {
+    const key = correctionKey(original.key, original.attempt);
+    const blocked = correctionCapacity(original, key, correctionReserve(original.phase));
+    if (blocked) return blocked;
+  }
+}
 function needsHuman() {
-  const doubts = controlValue(confirmedResult(`director-doubts-r${rounds}`))?.doubts;
+  const key = `director-doubts-r${rounds}`;
+  const doubtsResult = confirmedPhase(key);
+  const doubts = controlValue(doubtsResult)?.doubts;
   const pending = control.pending;
-  const doubtsResult = confirmedResult(`director-doubts-r${rounds}`);
   if (!planning || !pending || pending.round !== rounds || control.round !== rounds ||
       pending.revision !== currentDecision.revision || !Array.isArray(pending.ids) || !pending.ids.length ||
       pending.ids.length > 64 || new Set(pending.ids).size !== pending.ids.length || !Array.isArray(doubts) ||
@@ -907,7 +1048,7 @@ function needsHuman() {
     throw new Error("Invalid pending human frontier.");
   const factual = doubts.filter(item => ["scout", "researcher", "evidence-auditor"].includes(item.kind));
   const facts = factual.map((item, index) => {
-    const key = `doubts-r${rounds}-${index}`, result = confirmedResult(key);
+    const key = `doubts-r${rounds}-${index}`, result = confirmedPhase(key);
     report(result, key, true);
     return { id: item.id, key, originalId: delivered.get(result).id,
       status: controlValue(result).status, original: originalRef(delivered.get(result)) };
@@ -990,7 +1131,8 @@ function publishLedger(kind, round, body) {
   return track((observe && !body?.memo && bootstrap?.head === ledger.head && !newDecision
     ? Promise.resolve(bootstrap) : ledgerRequest(args.consultation, ledger, kind, round, body)).then(observed => {
     if (!observe) bootstrap = undefined;
-    if (observe && observed.pendingKind === "context" && args.humanAnswers === undefined && args.evidence === undefined && args.factualRetry === undefined && replacementInput === undefined)
+    if (observe && observed.pendingKind === "context" && args.humanAnswers === undefined && args.evidence === undefined &&
+        args.factualRetry === undefined && validationRetry === undefined && replacementInput === undefined)
       throw new Error("Unanchored caller context after an essential save failure. Replay the identical caller input with provenance to reconcile it before continuing.");
     ledger.count = observed.count;
     ledger.head = observed.head;
@@ -1087,11 +1229,15 @@ function staleCursor(observed) {
 // Persist admission/replacement before any participant can use it. A failed write cannot be retried by the catch below.
 try {
   const freshAdmission = ledger.count === 0;
+  // A new scope has no prior director slots to re-observe.
   const admission = freshAdmission
     ? await publishLedger("admission", 0, { version: architectureVersion, currentDecision, maxRounds, planning,
       ...(newDecision && previous ? { priorDecision: { consultation: previous.consultation,
-        head: { count: previous.ledger.count, head: previous.ledger.head }, digest: previous.currentDecision.digest } } : {}) })
+        head: { count: previous.ledger.count, head: previous.ledger.head }, digest: previous.currentDecision.digest },
+        ...(directorRunId ? {directorRunId} : {}) } : {}) })
     : await publishLedger("observe");
+  if (admission.pinnedDirectorLineage)
+    directorLineages.set(admission.pinnedDirectorLineage.runId, admission.pinnedDirectorLineage.lineageDigest);
   if (admission.pendingKind &&
       replacementInput !== undefined && admission.pendingKind !== "decision" &&
         !(admission.pendingKind === "round" && priorConsultation?.cursor.phase === "concluded" &&
@@ -1139,17 +1285,25 @@ try {
     cursor.retries = [];
     await save();
   }
-  if (args.humanAnswers !== undefined && !adoptedHuman || args.evidence !== undefined || args.factualRetry !== undefined) {
+  if (args.humanAnswers !== undefined && !adoptedHuman || args.evidence !== undefined || args.factualRetry !== undefined || validationRetry !== undefined) {
     const priorActive = { ...control.context };
     const basis = args.humanAnswers ? {phase: cursor.phase, stage: control.stage,
       slots: compactConsultation(retainedConsultation(), closedRound).cursor.dispatches} : undefined;
+    const retry = validationRetry ?? args.factualRetry;
     const body = { priorActive, ...(basis ? { humanAnswers: args.humanAnswers, basis, basisDigest: canonicalDigest(basis) } : {}),
       ...(args.evidence ? { callerEvidence: args.evidence } : {}),
-      ...(args.factualRetry ? { factualRetry: args.factualRetry, superseded: originals.filter(item => args.factualRetry.originalIds.includes(item.id)) } : {}) };
+      ...(retry ? { [validationRetry ? "validationRetry" : "factualRetry"]: retry,
+        superseded: originals.filter(item => retry.originalIds.includes(item.id)) } : {}) };
     const published = await publishLedger("context", rounds, body);
     control.context ??= {};
     const ref = { store: { storeId: published.identity.storeId, scope: ledgerScope, seq: published.count }, digest: published.head };
-    for (const key of ["humanAnswers", "callerEvidence", "factualRetry"]) if (body[key]) control.context[key] = ref;
+    for (const key of ["humanAnswers", "callerEvidence", "factualRetry", "validationRetry"]) if (body[key]) control.context[key] = ref;
+    if (validationRetry) {
+      // The first saved retry intention anchors the context and replaces the old slot together.
+      cursor.dispatches = cursor.dispatches.filter(item => item.originalId !== rejectedCorrection.originalId);
+      const keep = originals.filter(item => item.key !== rejectedCorrection.key || item.id === rejectedCorrection.originalId);
+      originals.splice(0, originals.length, ...keep);
+    }
     if (args.factualRetry) {
       const ids = args.factualRetry.originalIds;
       control.retryAttempts ??= {};
@@ -1165,7 +1319,7 @@ try {
     if (admission.recovered) await save();
     return await finalOutcome();
   }
-  await save();
+  if (!validationRetry) await save();
   let next = nextValue();
   if (control.stage === "prepare") {
     const request = director(`${directorRole}
@@ -1174,8 +1328,16 @@ ${previous ? `${newDecision ? "Explicitly new decision; reuse your session, not 
 Consumed rounds: ${rounds}/${maxRounds}. Rounds with all reports ready: ${validRounds}.
 Prior member references (historical roster data, not current scope): ${JSON.stringify(members)}.
 ${rounds >= maxRounds ? "The round limit is reached. Reconcile the new answers/evidence and return finish or blocked only; no further perspective round is permitted." : "Prepare the discussion."} An initial decision requires independent reports before finish.`, "director-prepare", "architecture-prepare", "Architecture preparation");
-    await intend([request]);
-    const lastDirectorResult = await collect(request.key, request);
+    let lastDirectorResult = confirmedPhase(request.key);
+    if (needsLaunch(request.key)) {
+      await intend([request]);
+      lastDirectorResult = await collect(request.key, request);
+    }
+    const repair = correctionRequest(request, [lastDirectorResult]);
+    if (repair) {
+      await intend([repair]);
+      lastDirectorResult = await finishCorrection(repair.key, await collect(repair.key, repair));
+    }
     next = decision(lastDirectorResult);
     control.next = delivered.get(lastDirectorResult).id;
     control.stage = "perspectives";
@@ -1214,16 +1376,19 @@ Later-round peer challenges may arrive by native steering; evaluate them as evid
     let results;
     if (rounds === 1) {
       // Preserve independent initial recommendations.
-      await intend(requests);
-      results = await batch(requests);
+      const missing = requests.filter(request => needsLaunch(request.key));
+      await intend(missing);
+      const fresh = await batch(missing);
+      results = requests.map(request => fresh[missing.indexOf(request)] ?? confirmedPhase(request.key));
     } else {
       // One verification gate for the whole round, then one intention per member.
-      if (requests.some(request => !confirmedResult(request.key))) await verifyAccess(requests);
-      await Promise.all(requests.map(request => intend([request])));
+      const missing = requests.filter(request => needsLaunch(request.key));
+      if (missing.length) await verifyAccess(missing);
+      await Promise.all(missing.map(request => intend([request])));
       // Observe every launched promise, including failures, before leaving the round.
       const pending = requests.map(request => ({
         key: request.key,
-        promise: collect(request.key, request).then(
+        promise: (missing.includes(request) ? collect(request.key, request) : Promise.resolve(confirmedPhase(request.key))).then(
           result => ({ key: request.key, result }),
           error => ({ key: request.key, result: { ok: false, error: String(error) } }),
         ),
@@ -1231,7 +1396,7 @@ Later-round peer challenges may arrive by native steering; evaluate them as evid
       const first = await Promise.race(pending.map(child => child.promise));
       const rest = pending.filter(child => child.key !== first.key);
       const early = controlValue(first.result);
-      if (!persistenceError && !observedBarriers.length && !first.result.controlOutput && delivered.get(first.result)?.sufficient && early?.status === "ready") {
+      if (!persistenceError && !observedBarriers.length && !first.result?.controlOutput && delivered.get(first.result)?.sufficient && early?.status === "ready") {
         const challenge = delivered.get(first.result);
         cursor.steering ??= [];
         const intentions = rest.map(child => ({ round: rounds, key: child.key, originalId: challenge.id, state: "intended" }));
@@ -1267,7 +1432,12 @@ Consider this exact essential original, revise only if the evidence warrants it:
     results.forEach((result, index) => {
       const entry = delivered.get(result);
       const challenges = (cursor.steering ?? []).filter(item => item.round === rounds && item.key === requests[index].key && item.state === "delivered");
-      if (entry?.sufficient && ((!result.controlOutput && !hasAccess(contracts.get(requests[index].key).required)) ||
+      const required = contracts.get(requests[index].key).required;
+      for (const item of challenges) {
+        const original = originals.find(original => original.id === item.originalId);
+        if (original && !required.includes(original)) required.push(original);
+      }
+      if ((entry?.sufficient || entry?.status === "rejected") && ((!result.controlOutput && !hasAccess(required)) ||
           challenges.some(item => {
             const original = originals.find(original => original.id === item.originalId);
             return !original || !hasAccess([original]);
@@ -1278,7 +1448,15 @@ Consider this exact essential original, revise only if the evidence warrants it:
         entry.diagnostic = "Essential access incomplete for a delivered peer challenge.";
       }
     });
-    const reports = results.map((result, index) => ({ originalId: delivered.get(result)?.id ?? null, key: requests[index].key, round: rounds,
+    for (const [index, request] of requests.entries()) {
+      const repair = correctionRequest(request, results, requests);
+      if (repair) {
+        await intend([repair]);
+        results[index] = await finishCorrection(repair.key, await collect(repair.key, repair));
+      }
+    }
+    const reports = results.map((result, index) => ({ originalId: delivered.get(result)?.id ?? null,
+      key: delivered.get(result)?.key ?? requests[index].key, round: rounds,
     }));
     members = roster.map((member, index) => ({
       ...member, runId: delivered.get(results[index])?.runId ?? members.find(prior => prior.id === member.id)?.runId,
@@ -1302,9 +1480,7 @@ Consider this exact essential original, revise only if the evidence warrants it:
     }
     if (planning && ["doubts", "frontier"].includes(control.stage)) {
       const doubtsKey = `director-doubts-r${rounds}`;
-      const doubtsRequest = { key: doubtsKey, ...originalRequest(doubtsKey, "director-doubts", {
-        resume: directorRunId, outputSchema: doubtsSchema,
-        ...presentation("architecture-doubts", `Round ${rounds} decision doubts`, `${rules}
+      const prompt = presentation("architecture-doubts", `Round ${rounds} decision doubts`, `${rules}
 COMPLETE DECISION: ${completeDecision}
 Identify actual material DOUBTS after this round, before any next round or synthesis.
 ROUND INDEX (recover complete contrary narratives via essential originals): ${JSON.stringify({ index: evidence, callerContext: control.context })}
@@ -1315,6 +1491,7 @@ Anything needing those effects MUST be an experiment, never a factual provider q
 Every question must name the decision it could change and have a unique id.
 Use dependsOn: [] for independent questions. Only human, experiment and deliberation questions may depend on
 factual scout/researcher/evidence-auditor ids in this list; list ONLY their actual prerequisites.
+A deliberation or human question awaiting an experiment must use dependsOn: [] and name the experiment in its text.
 Factual questions are answered first; deliberation questions are resolved in your next evaluation.
 Human questions must include recommendation with a recommended answer and be worded so yes accepts it.
 Experiment questions must include recommendation describing the proposed probe and expected observation.
@@ -1323,25 +1500,32 @@ A human question that adds scope beyond the baseline must say so, state its cost
 minimal option unless an active human decision already requested that expansion.
 Do not repeat settled arguments. Return an empty list only if no material doubt remains.
 Include humanContext: self-contained material facts, reasons, contradictions, limits and sources needed to answer the human frontier. Do not replace it with artifact paths.
-Do not dispatch or answer human decisions.`),
-      }) };
-      await intend([doubtsRequest]);
-      const doubtsResult = await collect(doubtsKey, doubtsRequest);
-      await save();
-      if (!delivered.get(doubtsResult)?.sufficient || !Array.isArray(controlValue(doubtsResult)?.doubts)) throw new Error(`No usable doubts phase. ${delivered.get(doubtsResult)?.diagnostic ?? doubtsResult?.error ?? "Original not delivered."}`);
-      directorRunId = delivered.get(doubtsResult).runId;
+Do not dispatch or answer human decisions.`);
+      const request = {key: doubtsKey, ...originalRequest(doubtsKey, "director-doubts", {
+        resume: directorRunId, outputSchema: doubtsSchema, ...prompt,
+      })};
+      let doubtsResult = confirmedPhase(doubtsKey);
+      if (needsLaunch(doubtsKey)) {
+        await intend([request]);
+        doubtsResult = await collect(doubtsKey, request);
+      }
+      const doubtsRepair = correctionRequest(request, [doubtsResult]);
+      if (doubtsRepair) {
+        await intend([doubtsRepair]);
+        doubtsResult = await finishCorrection(doubtsRepair.key, await collect(doubtsRepair.key, doubtsRepair));
+      }
+      const doubtsEntry = delivered.get(doubtsResult);
+      if (!doubtsEntry?.sufficient || !Array.isArray(controlValue(doubtsResult)?.doubts)) {
+        const validation = doubtsEntry?.validationDiagnostic ? ` Invalid architecture doubts: ${doubtsEntry.validationDiagnostic}` : "";
+        throw new Error(`No usable doubts phase. ${doubtsEntry?.diagnostic ?? doubtsResult?.error ?? "Original not delivered."}${validation}`);
+      }
+      directorRunId = doubtsEntry.runId;
       const doubts = controlValue(doubtsResult).doubts;
       const factual = item => ["scout", "researcher", "evidence-auditor"].includes(item.kind);
-      if (doubts.some(item => !["scout", "researcher", "evidence-auditor", "human", "experiment", "deliberation"].includes(item.kind) ||
-          !/^[A-Za-z0-9_-]+$/.test(item.id ?? "") ||
-          !Array.isArray(item.dependsOn) || new Set(item.dependsOn).size !== item.dependsOn.length ||
-          // Factual answers settle before human pauses and evaluation, so only their consumers may depend on them.
-          (!["human", "experiment", "deliberation"].includes(item.kind) && item.dependsOn.length) ||
-
-          item.dependsOn.some(id => !doubts.some(other => other.id === id && factual(other)))) ||
-          new Set(doubts.map(item => item.id)).size !== doubts.length) throw new Error("Invalid doubts or dependencies.");
-      control.stage = "frontier";
-      await save();
+      if (control.stage !== "frontier") {
+        control.stage = "frontier";
+        await save();
+      }
 
       const providers = doubts.filter(factual).map((item, index) => {
         const key = `doubts-r${rounds}-${index}`;
@@ -1353,13 +1537,20 @@ COMPLETE DECISION: ${completeDecision}. Existing evidence and contrary claims: $
 Return sources, versions, limitations and contradictions. The script owns dispatch.`),
         }, [...essentials(), delivered.get(doubtsResult)]) };
       });
-      const retainedAnswers = providers.map(request => confirmedResult(request.key));
-      const missing = providers.filter((request, index) => !retainedAnswers[index]);
+      const retainedAnswers = providers.map(request => confirmedPhase(request.key));
+      const missing = providers.filter(request => needsLaunch(request.key));
       await intend(missing);
       const freshAnswers = await batch(missing);
-      const answers = retainedAnswers.map(result => result ?? freshAnswers.shift());
+      const answers = retainedAnswers.map((result, index) => result ?? freshAnswers[missing.indexOf(providers[index])]);
+      for (const [index, request] of providers.entries()) {
+        const repair = correctionRequest(request, answers, providers);
+        if (repair) {
+          await intend([repair]);
+          answers[index] = await finishCorrection(repair.key, await collect(repair.key, repair));
+        }
+      }
       answers.forEach((result, index) => {
-        const key = providers[index].key;
+        const key = delivered.get(result)?.key ?? providers[index].key;
         if (!evidence.some(item => item.key === key && item.originalId === delivered.get(result)?.id))
           evidence.push({ key, doubtId: doubts.filter(factual)[index].id, originalId: delivered.get(result)?.id ?? null, round: rounds });
       });
@@ -1375,8 +1566,10 @@ Return sources, versions, limitations and contradictions. The script owns dispat
         return await needsHuman();
       }
     }
-    control.stage = "evaluate";
-    await save();
+    if (control.stage !== "evaluate") {
+      control.stage = "evaluate";
+      await save();
+    }
     const evaluation = director(`${directorRole}
 Consumed rounds: ${rounds}/${maxRounds}. Rounds with all reports ready: ${validRounds}.
 Caller human-answers entries are actual-human decision context with per-answer provenance, never
@@ -1384,7 +1577,7 @@ implementation authority or final confirmation. Dispositions defer and unknown r
 Experiment answers are foreground probe observations with provenance, not permission for children to execute.
 Factual status blocked means an unresolved fact, NOT adequate evidence or a settled prerequisite.
 Preserve its humanContext and limits; if decision-critical, raise a narrower factual doubt or an experiment next round.
-ROUND DOUBTS AND FACTUAL FRONTIER (unresolved items remain unresolved): ${JSON.stringify(cursor.dispatches.filter(item => ["architecture-doubts", "architecture-factual"].includes(item.phase)).map(item => ({ key: item.key, ...controlValue({controlOutput: item.controlOutput}) })))}
+ROUND DOUBTS AND FACTUAL FRONTIER (unresolved items remain unresolved): ${JSON.stringify(cursor.dispatches.filter(item => item.boundary === "confirmed" && ["architecture-doubts", "architecture-factual"].includes(item.phase)).map(item => ({ key: item.key, ...controlValue({controlOutput: item.controlOutput}) })))}
 ROUND INDEX AND UNANSWERED DOUBTS (originals supplied once by reference):\n${JSON.stringify({ index: evidence, callerContext: control.context })}
 STEERING RECEIPTS:\n${JSON.stringify(steering)}
 Receipts do not prove the model followed steering. Missed delivery requires no blind retry.
@@ -1392,8 +1585,16 @@ Evaluate report adequacy, agreements and decision-changing disagreements.
 Resolve deliberation doubts here, using the factual answers whose doubtId they list in dependsOn.
 ${control.factualRetry ? "This is an authorized selective factual retry, not another comparison. Reconcile the retained sufficient providers and new factual answer. Return finish or blocked only; do not request discuss." : rounds === maxRounds ? "The round limit is reached: return finish with explicit unresolved disagreements, or blocked. Do not request discuss." : "Return discuss only if another round can materially change the recommendation. Otherwise finish."}`,
     `director-after-r${rounds}`, "architecture-evaluate", `Round ${rounds} architecture evaluation`);
-    await intend([evaluation]);
-    const lastDirectorResult = await collect(evaluation.key, evaluation);
+    let lastDirectorResult = confirmedPhase(evaluation.key);
+    if (needsLaunch(evaluation.key)) {
+      await intend([evaluation]);
+      lastDirectorResult = await collect(evaluation.key, evaluation);
+    }
+    const repair = correctionRequest(evaluation, [lastDirectorResult]);
+    if (repair) {
+      await intend([repair]);
+      lastDirectorResult = await finishCorrection(repair.key, await collect(repair.key, repair));
+    }
     next = decision(lastDirectorResult);
     if (control.factualRetry && next.action === "discuss") throw new Error("A selective factual retry cannot start another comparison round.");
     control.next = delivered.get(lastDirectorResult).id;
@@ -1409,7 +1610,14 @@ ${control.factualRetry ? "This is an authorized selective factual retry, not ano
   // Await work actually started by this invocation, not merely an abort/status flag.
   // Inherited work is never claimed settled by this local set.
   await Promise.allSettled([...owned]);
-  if (error?.stale && !persistenceError && !error.stale.P.answered) {
+  if (error?.validationBlock && !persistenceError && !observedBarriers.length) {
+    try {
+      const original = error.capacityOriginal;
+      if (original) await verifyReferences([original], `reject-${original.key}-a${original.attempt}`);
+      return error.validationBlock;
+    } catch (verificationError) { error = verificationError; }
+  }
+  if (error?.stale && !persistenceError && !error.stale.P.answered && !error.stale.P.validationRetry) {
     const latest = await state.get("pitako-architecture");
     if (latest?.consultation === args.consultation && latest.ledger?.identity?.storeId === error.stale.identity.storeId &&
         latest.ledger.count >= error.stale.count) {

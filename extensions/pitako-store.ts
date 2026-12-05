@@ -156,11 +156,12 @@ function verifiedRows(db: SqlDatabase, scope: string, head?: StoreHead): StoreRe
 
 export type StoreRecordLocation = { storeId: string; scope: string; seq: number };
 
-function verifyRecordDigest(db: SqlDatabase, identity: StoreIdentity, ref: StoreRecordLocation, digest: string): void {
+function verifyRecordDigest(db: SqlDatabase, identity: StoreIdentity, ref: StoreRecordLocation, digest: string,
+  rows = (scope: string) => verifiedRows(db, scope)): void {
   if (ref.storeId !== identity.storeId) corrupt("Access record store identity differs.");
   if (!db.prepare("SELECT 1 FROM records WHERE scope=? AND seq=?").get(ref.scope, ref.seq))
     throw new StoreError("missing-record", "Access record does not exist.");
-  const row = verifiedRows(db, ref.scope)[ref.seq - 1]!;
+  const row = rows(ref.scope)[ref.seq - 1]!;
   void row.body; // Also enforce canonical form on the referenced body.
   if (row.digest !== digest) corrupt("Access record digest differs.");
 }
@@ -186,12 +187,28 @@ function excludeStore(root: string): void {
 export interface StoreBusyPolicy { timeoutMs?: number; attempts?: number }
 
 export type TodoRecordKind = "request" | "step-receipt" | "summary-deletion" | "retired-run";
+const TODO_INVOCATION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export function readTodoRecords(cwd: string, invocation: string, kind: TodoRecordKind): readonly unknown[] {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(invocation) || invocation.includes(".."))
+  if (!TODO_INVOCATION.test(invocation) || invocation.includes(".."))
     throw new Error("Invalid execute todo invocation");
   const store = new PitakoStore(cwd);
   if (!existsSync(store.file)) return [];
   return store.readRecords(`todo:${invocation}`).records.filter(row => row.kind === kind).map(row => row.body);
+}
+
+/** Foreground todo appends never move the execute root's head. */
+export function appendExecuteTodoRecords(root: string, invocation: string, kind: TodoRecordKind, records: readonly {requestId:string; kind?:string; at?:unknown; receipt?:unknown}[]) {
+  if (!records.length) return;
+  if (!path.isAbsolute(root) || typeof invocation !== "string" || !TODO_INVOCATION.test(invocation) || invocation.includes(".."))
+    throw new Error("Invalid execute todo request location");
+  const store = new PitakoStore(root, () => null);
+  for (const body of records) {
+    // Cancel and delete share execution identity, but delete also durably hides the row.
+    const key = canonicalDigest([kind, body.requestId, body.kind === "delete"]);
+    const { at, receipt, ...request } = body;
+    const result = store.commit(`todo:${invocation}`, undefined, key, canonicalDigest(request), () => ({ kind, body }));
+    if (!["appended", "replay"].includes(result.outcome)) throw new Error(`Execute todo ${result.outcome}`);
+  }
 }
 
 /** Only deterministic host writers may call activate/commit.
@@ -210,15 +227,25 @@ export class PitakoStore<P = readonly StoreRecord[]> {
   };
   /** Reuse verified bytes only within one deterministic invocation, never across callers. */
   async withSession<T>(fn: () => T | Promise<T>): Promise<T> {
-    if (this.session) throw new Error("Store session is already active.");
-    const session = this.session = { records: new Map(), pending: new Map(), projections: new Map() } as NonNullable<PitakoStore<P>["session"]>;
+    const session = this.beginSession();
     try { return await fn(); }
     finally { this.session = undefined; session.db?.close(); }
   }
 
+  withSessionSync<T>(fn: () => T): T {
+    const session = this.beginSession();
+    try { return fn(); }
+    finally { this.session = undefined; session.db?.close(); }
+  }
+
+  private beginSession(): NonNullable<PitakoStore<P>["session"]> {
+    if (this.session) throw new Error("Store session is already active.");
+    return this.session = { records: new Map(), pending: new Map(), projections: new Map() };
+  }
+
   private rows(db: SqlDatabase, scope: string, head?: StoreHead): StoreRecord[] {
     if (!this.session) return verifiedRows(db, scope, head);
-    const cached = this.session.records.get(scope) ?? verifiedRows(db, scope);
+    const cached = this.session.pending.get(scope) ?? this.session.records.get(scope) ?? verifiedRows(db, scope);
     const working = cached.slice();
     this.session.pending.set(scope, working);
     const rows = head === undefined ? working : working.slice(0, head?.seq ?? 0);
@@ -344,6 +371,30 @@ export class PitakoStore<P = readonly StoreRecord[]> {
 
   verifyRecord(ref: StoreRecordLocation, digest: string): void {
     this.operation(false, (db, identity) => verifyRecordDigest(db, identity, ref, digest));
+  }
+
+  /** Check each pin against one read transaction, verifying each referenced chain once. */
+  verifyRecords(items: readonly { store: StoreRecordLocation; digest: string }[]): (StoreErrorCode | null)[] {
+    const code = (error: unknown) => {
+      if (error instanceof StoreError) return error.code;
+      throw error;
+    };
+    try {
+      return this.operation(false, (db, identity) => {
+        const scopes = new Map<string, StoreRecord[]>();
+        const rows = (scope: string) => {
+          if (!scopes.has(scope)) scopes.set(scope, verifiedRows(db, scope));
+          return scopes.get(scope)!;
+        };
+        return items.map(({ store, digest }) => {
+          try { verifyRecordDigest(db, identity, store, digest, rows); return null; }
+          catch (error) { return code(error); }
+        });
+      });
+    } catch (error) {
+      const failure = code(error);
+      return items.map(() => failure);
+    }
   }
 
   readIdentity(): StoreIdentity | null {

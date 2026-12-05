@@ -14,12 +14,14 @@ import { reviewModels } from "./review-settings.ts";
 import { canonicalDigest, canonicalJSON } from "./canonical.mjs";
 import { packageRoot } from "./stack.ts";
 import { closingCompliance, closingArchive } from "../skills/execute/closing.mjs";
+import { correctionSource } from "../skills/correction.mjs";
 import { taskGateWireReader } from "../skills/execute/loop.ts";
 import { reviewSynthesisScript } from "../skills/review/synthesis.mjs";
 import { PITAKO_LOOP_OPERATIONS, pitakoLoopAgent } from "../skills/agent-names.mjs";
 import { reviewCursorContract, reviewCursorScript } from "../skills/review/cursor.mjs";
 import { architectureNativeSource } from "../skills/architecture/native.mjs";
-import { planConflictReason, checkpointMismatchReason, settledBarrier, inspectorConflictReason, viewOverflowReason, checkpointWitnessIssue, nativeReference } from "../skills/execute/halt-evidence.mjs";
+import { directorValidationSource, planConflictReason, checkpointMismatchReason, settledBarrier,
+  inspectorConflictReason, viewOverflowReason, checkpointWitnessIssue, nativeReference } from "../skills/execute/halt-evidence.mjs";
 
 function inspectionCommand(args: string[], platform: NodeJS.Platform): string {
   if (platform !== "win32") return [process.execPath, ...args].map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" ");
@@ -74,7 +76,12 @@ export function executionResource(platform: NodeJS.Platform = process.platform) 
   return { name: "pitako.execute", version: 1, resolve(args: Readonly<Record<string, unknown>>) {
     rejectRemovedExecuteArguments(args);
     validateTimeouts(args.timeouts);
-    if (Object.keys(args).some(key => !["id", "root", "source", "sourceRefs", "amendments", "invocation", "missionId", "missionPath", "timeouts"].includes(key))) throw new Error("Unknown execution argument.");
+    if (Object.keys(args).some(key => !["id", "root", "source", "sourceRefs", "amendments", "invocation", "missionId", "missionPath", "timeouts", "validationRetry"].includes(key))) throw new Error("Unknown execution argument.");
+    const validationRetry = args.validationRetry as { haltDigest?: unknown } | undefined;
+    if (validationRetry !== undefined && (!validationRetry ||
+        Object.keys(validationRetry).join(",") !== "haltDigest" ||
+        typeof validationRetry.haltDigest !== "string" || !/^[a-f0-9]{64}$/.test(validationRetry.haltDigest)))
+      throw new Error("Expected validationRetry {haltDigest}: the exact validation-exhausted halt SHA-256.");
     if (!isMissionId(args.missionId)) throw new Error("Expected an existing native missionId data pointer.");
     if (typeof args.missionPath !== "string" || !path.isAbsolute(args.missionPath) || args.missionPath.includes("\0"))
       throw new Error("Expected the actual absolute missionPath returned by native mission.create or mission.show.");
@@ -126,8 +133,9 @@ export function executionResource(platform: NodeJS.Platform = process.platform) 
       // Derived from the same bytes the root binds at admission; advisory only.
       originalProblem: validateSpec(preliminary.content, args.id),
       checkpointHelper: path.join(packageRoot(), "skills/execute/checkpoint.mjs"), stateVersion: EXECUTE_STATE_VERSION,
-      ...(args.timeouts !== undefined ? { timeouts: args.timeouts } : {}), };
-    return { script: `${closingCompliance.toString()}\n${closingArchive.toString()}\nconst readTaskGateWire = (${taskGateWireReader})(decodeExecuteColumn, readPackedTaskProgress);\n${planConflictReason.toString()}\n${checkpointMismatchReason.toString()}\n${settledBarrier.toString()}\n${inspectorConflictReason.toString()}\n${viewOverflowReason.toString()}\n${checkpointWitnessIssue.toString()}\n${nativeReference.toString()}\n${canonicalScript}\n${cursorValidationScript}\n${continuationScript}\n${reviewSynthesisScript}const config = ${JSON.stringify(config)};\nconst pitakoReviewLibraryMode = true;\n${reviewScript}\n${rootScript}`,
+      ...(args.timeouts !== undefined ? { timeouts: args.timeouts } : {}),
+      ...(validationRetry ? { validationRetry } : {}), };
+    return { script: `${correctionSource}${directorValidationSource}${closingCompliance.toString()}\n${closingArchive.toString()}\nconst readTaskGateWire = (${taskGateWireReader})(decodeExecuteColumn, readPackedTaskProgress);\n${planConflictReason.toString()}\n${checkpointMismatchReason.toString()}\n${settledBarrier.toString()}\n${inspectorConflictReason.toString()}\n${viewOverflowReason.toString()}\n${checkpointWitnessIssue.toString()}\n${nativeReference.toString()}\n${canonicalScript}\n${cursorValidationScript}\n${continuationScript}\n${reviewSynthesisScript}const config = ${JSON.stringify(config)};\nconst pitakoReviewLibraryMode = true;\n${reviewScript}\n${rootScript}`,
       hostCommands: inspections };
   } };
 }
@@ -148,7 +156,7 @@ const ANALYSIS_WORKFLOWS = {
 export function analysisResource(name: keyof typeof ANALYSIS_WORKFLOWS, _root = process.cwd(), agentDir = path.resolve(getAgentDir())) {
   const workflow = ANALYSIS_WORKFLOWS[name];
   const source = readFileSync(path.join(packageRoot(), "skills/workflow-canonical.js"), "utf8") + "\n" +
-    (name === "pitako.review" ? reviewSynthesisScript + reviewCursorScript : architectureNativeSource) +
+    (name === "pitako.review" ? correctionSource + reviewSynthesisScript + reviewCursorScript : architectureNativeSource) +
     readFileSync(path.join(packageRoot(), workflow.source), "utf8");
   return { name, version: 1, resolve(args: Readonly<Record<string, unknown>>) {
     const { missionId, missionPath, ...input } = args;
@@ -159,6 +167,8 @@ export function analysisResource(name: keyof typeof ANALYSIS_WORKFLOWS, _root = 
     const access = { missionPath, namespace: workflow.namespace(input) };
     let models = "";
     if (name === "pitako.review") {
+      const { validationRetry: _authorization, ...reviewInput } = input;
+      const identity = canonicalDigest(reviewInput);
       const root = reviewWorktree(validateMissionRecord(missionId, missionPath));
       const {key, validate} = reviewCursorContract();
       const file = executionStatePath({ missionId, missionPath });
@@ -169,7 +179,7 @@ export function analysisResource(name: keyof typeof ANALYSIS_WORKFLOWS, _root = 
       }
       if (retained !== undefined) {
         const cursor = validate(key, retained);
-        const newInput = cursor.identity !== canonicalDigest(input);
+        const newInput = cursor.identity !== identity;
         const scope = `review:${cursor.scopeId}`;
         // A terminal overflow has a cursor diagnostic but no committed review.
         const committed = typeof cursor.terminal === "string" ? null : cursor.terminal;
@@ -202,7 +212,7 @@ export function analysisResource(name: keyof typeof ANALYSIS_WORKFLOWS, _root = 
         }
       }
       // Native replay checks script bytes before the workflow can read its state.
-      const selected = retained?.identity === canonicalDigest(input) && retained.terminal === null
+      const selected = retained?.identity === identity && retained.terminal === null
         ? validate(key, retained).models : reviewModels(root, agentDir);
       for (const slot of ["r1", "r2", "synthesis"] as const)
         if (selected?.[slot]?.key !== `pitako.review.${slot}` || !isExecuteReviewModel(selected?.[slot]?.model))

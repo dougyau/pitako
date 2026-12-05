@@ -383,10 +383,11 @@ describe("checkpoint-first modifying recovery", () => {
       expect(host.native.get(target)).toEqual(original);
     });
 
-  test.each(["missing", "interrupted", "key-only"].flatMap(mode =>
-    ["none", "restoration-intent", "new-checkpoint", "result", "next-loop"].map(cut => ({ mode, cut })) ))(
+  test.each(["missing", "interrupted", "key-only", "nonzero"].flatMap(mode =>
+    (mode === "nonzero" ? ["none"] : ["none", "restoration-intent", "new-checkpoint", "result", "next-loop"])
+      .map(cut => ({ mode, cut }))))(
     "$mode restores before capture across $cut cut and replays idempotently", async ({ mode, cut }) => {
-      const host = fixture(undefined, { realCheckout: true }), target = "invoke-human-1.l1.t1.a1";
+      const host = fixture(undefined, { realCheckout: true, keepWalOpen: true }), target = "invoke-human-1.l1.t1.a1";
       let source: CheckpointIntent, restored: ReturnType<typeof restoreCheckpoint>;
       host.setRespond((request, normal) => {
         if (request.key === target) {
@@ -395,6 +396,10 @@ describe("checkpoint-first modifying recovery", () => {
           delete result.structuredOutput;
           if (mode === "interrupted") { result.ok = false; result.interrupted = true; result.state = "interrupted"; }
           if (mode === "key-only") delete result.runId;
+          if (mode === "nonzero") {
+            Object.assign(result, {key: target, ok: false, state: "failed", error: "Worker exited with code 2"});
+            result.results![0]!.exitCode = 2;
+          }
           return result;
         }
         if (request.key === "invoke-human-1.l1.t1.a2") {
@@ -429,7 +434,8 @@ describe("checkpoint-first modifying recovery", () => {
             if (original?.interrupted) return { ...copy(original), output: `Run: ${original.runId}\nState: interrupted\n` };
             return original ? { ...copy(original), state: "complete" } : { ok: true, results: [] };
           });
-        output = await host.executeNative();
+        // Reenter the same controller and retained state without starting another SDK sandbox.
+        output = await host.executeControlledReplay();
       }
       expect(output.status, `${output.reason}\n${JSON.stringify({ action: saved.action, loop: saved.loop,
         replay: host.launches.slice(launched).map(call => call.key) })}`).toBe("complete");
@@ -455,7 +461,7 @@ describe("checkpoint-first modifying recovery", () => {
         .toMatchObject({ status: "complete", attempt: 2,
         checkpoint: { confirmation: { kind: "unit" } } });
       const count = host.calls.length;
-      expect((await host.executeNative()).status).toBe("complete");
+      expect((await host.executeControlledReplay()).status).toBe("complete");
       expect(host.calls).toHaveLength(count);
     });
 

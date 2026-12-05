@@ -8,7 +8,7 @@ import { parseApplyPatch } from "pi-codex-tools";
 import { beginHookEffect, closeHookEffect, recordContextPeak, createCheckpoint, type CheckpointIntent } from "./execute-checkpoint.ts";
 import { executionStatePath } from "./execute-state.ts";
 import { effectiveProfile } from "./profile.ts";
-import { EXECUTE_CURSOR_KEY } from "./execute-cursor.ts";
+import { EXECUTE_CURSOR_KEY, type ExecuteCursor } from "./execute-cursor.ts";
 import { readExecuteIntent, type CheckpointBinding } from "./execute-intent.ts";
 
 const namespace = "pitako.checkpoint/1";
@@ -21,18 +21,28 @@ export default function checkpointCreate(pi: ExtensionAPI): void {
   try {
     binding = JSON.parse(process.env.PI_SUBAGENT_EXTENSION_BINDINGS ?? "{}")[namespace];
   } catch { bindingError = "Invalid native checkpoint extension binding."; }
-  function currentIntent(cwd: string, hook = false): CheckpointIntent {
+  function currentCursor(cwd: string): ExecuteCursor | undefined {
     if (bindingError) throw new Error(bindingError);
     if (!binding?.association || typeof binding.key !== "string") throw new Error("Missing native checkpoint execution context.");
     const association = binding.association;
     if (association.root !== cwd || typeof association.invocation !== "string" ||
         typeof association.missionPath !== "string") throw new Error("Checkpoint execution workspace mismatch.");
     const mission = JSON.parse(readFileSync(executionStatePath(association), "utf8"));
-    return readExecuteIntent(cwd, mission[EXECUTE_CURSOR_KEY], binding, hook);
+    return mission[EXECUTE_CURSOR_KEY];
+  }
+  function reportOnly(cursor: ExecuteCursor | undefined) {
+    const action = cursor?.action;
+    return action?.kind === "launched" && action.role === "worker" && /\.a\d+\.c1$/.test(action.key);
+  }
+  function currentIntent(cwd: string, hook = false, cursor = currentCursor(cwd)): CheckpointIntent {
+    if (reportOnly(cursor)) throw new Error("Worker correction is report-only.");
+    return readExecuteIntent(cwd, cursor, binding!, hook);
   }
   pi.on("turn_end", (_event, ctx) => {
     if (!binding && !bindingError) return;
-    const intent = currentIntent(ctx.cwd, true);
+    const cursor = currentCursor(ctx.cwd);
+    if (reportOnly(cursor)) return;
+    const intent = currentIntent(ctx.cwd, true, cursor);
     recordContextPeak(intent, ctx.getContextUsage()?.tokens);
   });
   const openPaths = new Map<string, string>();
@@ -40,10 +50,14 @@ export default function checkpointCreate(pi: ExtensionAPI): void {
   pi.on("tool_call", (event, ctx) => {
     if (!binding && !bindingError) return;
     const { toolName, toolCallId, input } = event;
-    const mutation = toolName === "lsp_rename" || (toolName === "ast_rewrite" && input.dryRun === false);
-    if (!mutation && !["edit", "write", "apply_patch"].includes(toolName)) return;
     try {
-      const intent = currentIntent(ctx.cwd, true);
+      const cursor = currentCursor(ctx.cwd);
+      // Shell, codemode and extension tools are not a read-only sandbox.
+      if (reportOnly(cursor)) return toolName === "structured_output" && !cursor?.halt && !cursor?.hostHalt ? undefined :
+        { block: true, reason: "Worker correction is report-only; call structured_output without using other tools." };
+      const mutation = toolName === "lsp_rename" || (toolName === "ast_rewrite" && input.dryRun === false);
+      if (!mutation && !["edit", "write", "apply_patch"].includes(toolName)) return;
+      const intent = currentIntent(ctx.cwd, true, cursor);
       if (mutation) throw new Error("Use edit/write/apply_patch for journaled writes.");
       const targets = toolName === "apply_patch"
         ? parseApplyPatch(String(input.patch ?? "")).flatMap(hunk =>

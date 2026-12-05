@@ -9,7 +9,10 @@ function canonicalJSON(value) {
 }
 // Pure JS: the workflow VM deliberately has no crypto, imports or host globals.
 function canonicalDigest(value) {
-  const input = unescape(encodeURIComponent(canonicalJSON(value)));
+  return workflowSha256(canonicalJSON(value));
+}
+function workflowSha256(value) {
+  const input = unescape(encodeURIComponent(value.toWellFormed()));
   const bytes = Array.from(input, char => char.charCodeAt(0));
   const bits = bytes.length * 8;
   bytes.push(128);
@@ -49,8 +52,31 @@ const PITAKO_REVIEWER_AGENTS = ["pitako.review-director", "pitako.review-angle",
   "pitako.task-synthesis", "pitako.compliance", "pitako.demand-observer"];
 const PITAKO_LOOP_OPERATIONS = ["advance", "selection", "close", "drain", "gate", "baseline", "taskDelta",
   "reviewOriginals", "verifySelection", "verifyTimeout"];
+function executeAnalysisSlot(key) {
+  const match = typeof key === "string" && /^(.*?)(\.g[23])?\.(task-reviewer|task-synthesis|compliance)(?:\.c([12]))?$/.exec(key);
+  if (!match) return null;
+  const [, base, renewal, role, correction] = match;
+  return { base, role, generation: renewal ? Number(renewal[2]) : 1,
+    correction: Number(correction ?? 0), logicalKey: `${base}${renewal ?? ""}.${role}` };
+}
+function reviewSlot(key) {
+  const match = typeof key === "string" &&
+    /^(.*(?:director-prepare|director-synthesis|independent-[A-Za-z0-9][A-Za-z0-9_-]{0,28}-r[12]))(?:\.c([12]))?$/.exec(key);
+  return match ? { logicalKey: match[1], correction: Number(match[2] ?? 0) } : null;
+}
+function reviewValidationPublisher(base, key, retry = false) {
+  return `${base}.rv-${canonicalDigest(key).slice(0, 16)}${retry ? "-retry" : ""}`;
+}
+function reviewLaunchPrefix(rootKey, loop, generation) {
+  const suffix = `.l${loop}${generation === 1 ? "" : `.g${generation}`}.review.`;
+  // Leave room for a 29-character angle, the reviewer lane and .c2.
+  const limit = 81;
+  return rootKey.length + suffix.length <= limit ? rootKey + suffix
+    : `${rootKey.slice(0, limit - suffix.length - 13)}-${canonicalDigest(rootKey).slice(0, 12)}${suffix}`;
+}
 function pitakoReviewerAgent(key) {
   if (typeof key !== "string") return undefined;
+  key = executeAnalysisSlot(key)?.logicalKey ?? reviewSlot(key)?.logicalKey ?? key;
   // Synthesis resumes the prepare session, so both carry the director's name.
   if (/director-(?:prepare|synthesis)$/.test(key)) return "pitako.review-director";
   if (/independent-[A-Za-z0-9][A-Za-z0-9_-]{0,28}-r[12]$/.test(key)) return "pitako.review-angle";

@@ -106,24 +106,28 @@ export function taskReviewProjection(original: unknown, reference: TaskReviewRef
     & { conflict?: unknown; remaining?: unknown; diagnosis?: unknown; revival?: unknown };
   const text = (item: unknown): item is string => typeof item === "string" && item.trim().length > 0;
   const questions = ["completeness", "correctness", "scope"] as const;
+  const invalid = (message: string, rule: string, ...ids: string[]) =>
+    Object.assign(new Error(message), { violations: [{ rule, ids: [reference.key, ...ids] }] });
   const scores: Partial<Record<ReviewQuestion, number>> = {}, blocking: string[] = [];
   let notes = false;
   for (const name of questions) {
     const answer = value?.[name];
     if (!answer || !Number.isInteger(answer.score) || answer.score < 0 || answer.score > 10 ||
         !text(answer.verdict) || !Array.isArray(answer.findings) || answer.findings.length > TASK_REVIEW_FINDINGS_MAX ||
-        answer.score < 10 && !answer.findings.length) throw new Error("Invalid anchored task review answer.");
+        answer.score < 10 && !answer.findings.length)
+      throw invalid("Invalid anchored task review answer.", "task-review-answer", name);
     scores[name] = answer.score;
-    for (const finding of answer.findings) {
-      if (!text(finding.summary) || !text(finding.evidence) ||
+    for (const [index, finding] of answer.findings.entries()) {
+      if (!text(finding?.summary) || !text(finding?.evidence) ||
           typeof finding.introducedByDelta !== "boolean" || typeof finding.affectsTask !== "boolean")
-        throw new Error("Invalid task review finding.");
+        throw invalid("Invalid task review finding.", "task-review-finding", `${name}.findings.${index}`);
       if (finding.introducedByDelta || finding.affectsTask || carried && finding.predatesTask !== true)
         blocking.push(retainedText(finding.summary, { units: 256, bytes: 768 }));
       else notes = true;
     }
   }
-  if (typeof value.conflict !== "boolean") throw new Error("Invalid task review conflict.");
+  if (typeof value.conflict !== "boolean")
+    throw invalid("Invalid task review conflict.", "task-review-conflict", "conflict");
   return { scores, admitted: Object.values(scores).every(score => score >= 9) && !blocking.length && !value.conflict,
     blocking, conflict: value.conflict, notes: notes ? reference : null,
     ...(Array.isArray(value.remaining) && value.remaining.every(text)
@@ -225,7 +229,7 @@ export function copyWorkerKnowledge(source: unknown, original: unknown, copy: Co
 type KnowledgePost = { id: number; type: string; content: unknown; metadata?: { idempotencyKey?: string; taskId?: string } };
 type KnowledgeView = { posts?: KnowledgePost[] };
 type WorkerKnowledge = { findings?: unknown; handoff?: unknown };
-type KnowledgeSource = { reference?: { key: string }; value?: { knowledge?: WorkerKnowledge }; knowledgeRef?: WorkerKnowledge };
+type KnowledgeSource = { reference?: { key: string; lineage?: { key: string } }; value?: { knowledge?: WorkerKnowledge }; knowledgeRef?: WorkerKnowledge };
 type KnowledgePosition = { key?: string; loop?: number; attempt?: number; taskId?: string; association?: { invocation?: string } };
 type KnowledgeFrame = { taskId?: string; intents?: Record<string, KnowledgePosition> | { through: { seq: number; digest: string } };
   workerKnowledge?: Record<string, WorkerKnowledge> };
@@ -295,7 +299,7 @@ export function copyWorkerKnowledgePosts<T>(output: T, copy: ContinuationCopy): 
   if (baseline) registerPacket(baseline, ["execution", "continuation"]);
   if (folded) registerPacket(folded, ["execution", "foldedContinuation"]);
   const original = (worker: KnowledgeSource | undefined, position: KnowledgePosition | undefined, owner: string[]) => {
-    if (!position || !worker || worker.reference?.key !== position.key) return;
+    if (!position || !worker || (worker.reference?.lineage?.key ?? worker.reference?.key) !== position.key) return;
     if (worker.knowledgeRef) register(worker.knowledgeRef, position, [...owner, "worker", "knowledgeRef"]);
     else register(worker.value?.knowledge, position, [...owner, "worker", "value", "knowledge"]);
   };

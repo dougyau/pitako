@@ -77,7 +77,9 @@ test.each(["id", "command", "cwd", "timeoutMs", "metric-command", "metric-timeou
 
 test("replay refreshes the Board view and bounds diagnostic tails without changing saved evidence", async () => {
   const input = fixture();
-  input.task.gates[0]!.command = "printf HEAD; head -c 1250000 /dev/zero | tr '\\0' x; printf TAIL; echo gate >> cache/runs";
+  // Prepare the bytes outside the gate deadline; the command still streams them to stdout.
+  writeFileSync(path.join(input.root, "cache/gate-output"), "HEAD" + "x".repeat(1250000) + "TAIL");
+  input.task.gates[0]!.command = "cat cache/gate-output && echo gate >> cache/runs";
   const first = await gate(input), original = JSON.stringify(receipt(input).body);
   const blob = new PitakoStore(input.root).readBlob(first.gates[0]!.logRef);
   expect(blob).toMatchObject({size: MAX_GATE_LOG_BYTES, originalSize: 1250008, truncated: true});

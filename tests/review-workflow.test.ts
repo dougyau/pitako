@@ -14,7 +14,9 @@ import { createHash } from "node:crypto";
 import { canonicalDigest } from "../extensions/canonical.mjs";
 import { analysisResource } from "../extensions/plan-execute.ts";
 import { reviewSynthesisScript } from "../skills/review/synthesis.mjs";
-import { reviewCursorScript } from "../skills/review/cursor.mjs";
+import { reviewCursorContract, reviewCursorScript } from "../skills/review/cursor.mjs";
+import { correctionSource } from "../skills/correction.mjs";
+import { missingStructuredOutput, structuredOutputRejection } from "./fixtures/structured-output-receipts.ts";
 import { observeReview, saveReview } from "../skills/review/store-io.mjs";
 import { PitakoStore, StoreError } from "../extensions/pitako-store.ts";
 import { openSqliteSync } from "../extensions/board/sqlite.ts";
@@ -27,7 +29,7 @@ beforeEach(() => { git = gitFakeFixture(); });
 afterEach(() => git.dispose());
 
 const source = readFileSync(new URL("../skills/workflow-canonical.js", import.meta.url), "utf8") + "\n" +
-  reviewSynthesisScript + reviewCursorScript + readFileSync(new URL("../skills/review/workflow.js", import.meta.url), "utf8");
+  correctionSource + reviewSynthesisScript + reviewCursorScript + readFileSync(new URL("../skills/review/workflow.js", import.meta.url), "utf8");
 interface Request {
   agent?: string; resume?: string; context?: string; skill?: string[];
   model?: string; async?: boolean; task: string; label: string; phase: string; output: string; outputMode: string; outputSchema: unknown;
@@ -39,9 +41,11 @@ interface Result {
   outputPathMapping?: { requestedPath: string; savedPath: string };
   artifactPaths?: string[]; results?: WorkflowScriptChildResult["results"];
   stopped?: boolean; state?: string; output?: string; metadataSaveError?: string; outputSaveError?: string;
+  continuation?: {runIds: string[]};
 }
 interface Outcome {
   status: string; phase: string; memo?: string; error?: string;
+  validationRetry?: {haltDigest: string};
   dispositions?: {
     findingId: string; decision: string; reason: string;
     classification: string; requirement: string | null;
@@ -73,11 +77,12 @@ const disposition = {
   classification: finding.classification, requirement: finding.requirement,
 };
 function child(key: string, properties?: object): Result {
+  const logical = key.replace(/\.c[12]$/, "");
   let body: object;
-  if (key === "director-prepare") body = { angles };
-  else if (key.startsWith("independent-"))
+  if (logical === "director-prepare") body = { angles };
+  else if (logical.startsWith("independent-"))
     body = { coverage: "Inspected changed API and callers; no tests executed",
-      findings: key === "independent-a-r1" ? [finding] : [] };
+      findings: logical === "independent-a-r1" ? [finding] : [] };
   else body = { memo: "No supported findings. Existing caller guard refutes the report. Tests unrun.",
     dispositions: [disposition] };
   return { ok: true, runId: `native-${key}`,
@@ -132,7 +137,7 @@ function fixture(
   status();
   const journal = () => join(asyncDir, "workflow-children.jsonl");
   function witnessed(key: string, request: Request, result: Result): Result {
-    result = {key, ...result} as Result;
+    result = {key, agent: request.agent ?? pitakoReviewerAgent(key), ...result} as Result;
     if (result.runId) {
       const fingerprint = createHash("sha256").update(workflowRunParamsFingerprint({...request})).digest("hex");
       mission.workflowChildren.push({workflowRunId, key, runId: result.runId,
@@ -299,6 +304,234 @@ function fixture(
 }
 
 describe("review scripted workflow", () => {
+  test("corrects prepare, all reviewer lanes and synthesis without publishing the rejected values as evidence", async () => {
+    const invalid = (key: string) => key === "director-prepare" ? {angles: [{...angles[0], id: "evidence-contract"}]} :
+      key === "director-synthesis" ? {dispositions: []} : {coverage: ""};
+    const host = fixture(key => child(key, key.endsWith(".c1") ? {} : invalid(key)));
+    const result = await host.execute();
+    expect(result.status, result.error).toBe("completed");
+    expect(host.calls.filter(call => call.key.endsWith(".c1")).map(call => call.key))
+      .toEqual(reviewKeys.map(key => `${key}.c1`));
+    for (const key of reviewKeys) {
+      const request = host.calls.find(call => call.key === `${key}.c1`)!.request;
+      expect(request.resume).toBe(`native-${key}`);
+      expect(request.task).toContain("The previous output failed Pitako validation");
+      expect(host.archived().originals.find((entry: any) => entry.key === key))
+        .toMatchObject({rejected: true, digest: expect.stringMatching(/^[a-f0-9]{64}$/)});
+    }
+    expect(host.persisted.get("pitako-review").slots).toHaveLength(12);
+    expect(host.verifications[0]!.request.items.every((item: {key: string}) => item.key.endsWith(".c1"))).toBe(true);
+  });
+
+  test("each authorized retry preserves identity and the 12-slot cursor, dropping the superseded settlement", async () => {
+    const host = fixture(key => child(key, key.endsWith(".c2") ? {} : {reason: ""}));
+    const contract = reviewCursorContract();
+    let result = await host.execute();
+    const identity = host.persisted.get(contract.key).identity;
+    for (const key of reviewKeys) {
+      expect(result.status, result.error).toBe("blocked");
+      expect(result.validationRetry).toBeDefined();
+      expect(host.writes).toHaveLength(0);
+      const prior = host.persisted.get(contract.key);
+      result = await host.execute({...args, validationRetry: result.validationRetry});
+      const cursor = host.persisted.get(contract.key);
+      expect(cursor.identity).toBe(identity);
+      expect(cursor.slots.map((ref: {key: string}) => ref.key)).not.toContain(`${key}.c1`);
+      expect(host.calls.find(call => call.key === `${key}.c2`)!.request.resume).toBe(`native-${key}.c1`);
+      for (const saved of [prior, cursor]) {
+        contract.validate(contract.key, saved);
+        expect(Buffer.byteLength(JSON.stringify({[contract.key]: saved}, null, 2))).toBeLessThanOrEqual(16384);
+      }
+      // Use maximum-width fields and all 12 slots, with one durably authorized
+      // retry beside the largest remaining (unbound) witnesses.
+      const widest = (key: string) => ({
+        key: key.padStart(128, "x"), runId: null, digest: "d".repeat(64), failed: true,
+        unbound: {ok: false, rejected: true, error: "x".repeat(256)},
+      });
+      const retry = {...prior.slots.find((ref: {key: string}) => ref.key === `${key}.c1`),
+        key: `${key}.c1`.padStart(128, "x"), runId: "r".repeat(128), retry: true};
+      const maximal = {...prior, prefix: "p".repeat(84), verifier: widest("verify-synthesis"),
+        models: Object.fromEntries(Object.entries(prior.models).map(([slot, value]) =>
+          [slot, {...value as object, model: `p/${"m".repeat(254)}`}])),
+        slots: [retry, ...Array.from({length: 11}, (_, i) => widest(`slot-${i}`))]};
+      contract.validate(contract.key, maximal);
+      expect(Buffer.byteLength(JSON.stringify({[contract.key]: maximal}, null, 2))).toBeLessThanOrEqual(16384);
+    }
+    expect(result.status, result.error).toBe("completed");
+    expect(host.persisted.get(contract.key).slots).toHaveLength(12);
+    expect(host.writes).toHaveLength(1);
+  });
+
+  test("authorized synthesis retry recovers oversized accepted and rejected originals without native reuse", async () => {
+    const synthesis = "director-synthesis";
+    const large = "Large rejected evidence. ".repeat(700);
+    const host = fixture(key => {
+      if (key === synthesis || key === `${synthesis}.c1`) return child(key, {memo: large, dispositions: []});
+      if (key.startsWith("independent-") && key.endsWith(".c1"))
+        return child(key, {coverage: "Evidence 🌏. ".repeat(key === "independent-a-r1.c1" ? 5000 : 1500)});
+      if (key.endsWith(".c1") || key.endsWith(".c2")) return child(key);
+      return key === "director-prepare"
+        ? child(key, {angles: [{...angles[0], id: "evidence-contract", focus: large}]})
+        : child(key, {coverage: large, findings: [{...finding, requirement: null}]});
+    });
+    const resolve = (haltDigest?: string) =>
+      analysisResource("pitako.review", host.root, host.root).resolve({
+        ...args, ...(haltDigest ? {validationRetry: {haltDigest}} : {}),
+        missionId: "mission", missionPath: host.missionFile,
+      }).script;
+    const run = (script: string) => runWorkflowScript({
+      script, state: host.state, onEmit: values => host.emit(values.at(-1)),
+      launch: async (key, request) => {
+        const result = await host.dispatch(key, request as unknown as Request);
+        if (key.startsWith("store-review.observe."))
+          expect(Buffer.byteLength(result.output!) + 1).toBeLessThanOrEqual(61440);
+        return {key, output: "", ...result} as any;
+      },
+      status: async () => { throw new Error("Unexpected status query"); },
+    }).then(result => result.value as Outcome);
+    const base = resolve();
+    const blocked = await run(base);
+    expect(blocked.status, blocked.error).toBe("blocked");
+    expect(blocked.validationRetry?.haltDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(host.calls.map(call => call.key)).toEqual([
+      reviewKeys[0], `${reviewKeys[0]}.c1`, ...reviewKeys.slice(1, -1),
+      ...reviewKeys.slice(1, -1).map(key => `${key}.c1`), synthesis, `${synthesis}.c1`,
+    ]);
+    expect(host.writes).toHaveLength(0);
+    const before = host.persisted.get("pitako-review");
+    const {witness} = reviewCursorContract();
+    const settlements = [...host.recovered].map(([key, result]) => {
+      const exact = witness(result);
+      return {key, digest: canonicalDigest(exact), result: exact};
+    });
+    expect(settlements).toHaveLength(13);
+    const fullReceipt = {scopeId: before.scopeId, settlements, pending: []};
+    expect(Buffer.byteLength(JSON.stringify(fullReceipt)) + 1).toBeGreaterThan(61440);
+    const accepted = settlements.filter(item => item.key.startsWith("independent-") && item.key.endsWith(".c1"));
+    expect(Buffer.byteLength(JSON.stringify(accepted))).toBeGreaterThan(61440);
+
+    host.reconcile(true); // Exhaustion returned normally; the new script cannot reuse this root.
+    const retry = resolve(blocked.validationRetry!.haltDigest);
+    expect(retry).not.toBe(base);
+    const completed = await run(retry);
+    expect(completed.status, completed.error).toBe("completed");
+    expect(host.observations[0]).toBe("store-review.observe.r1");
+    expect(host.reusedChildren).toEqual([]);
+    expect(host.calls).toHaveLength(13);
+    const correction = host.calls.at(-1)!;
+    expect(correction.key).toBe(`${synthesis}.c2`);
+    expect(correction.request.resume).toBe(`native-${synthesis}.c1`);
+    expect(correction.request.task).toContain('[["review-disposition","a-r1-1"]]');
+    expect(packet(correction.request).map(({key, digest}) => ({key, digest}))).toEqual(
+      accepted.map(({key}) => ({key, digest: canonicalDigest(host.recovered.get(key)!.structuredOutput)})));
+    expect(host.persisted.get("pitako-review")).toMatchObject({identity: before.identity, scopeId: before.scopeId});
+    expect(host.writes.map(call => call.outcome)).toEqual(["appended"]);
+    const rejected = host.archived().originals.filter((entry: any) => entry.rejected);
+    expect(rejected.map((entry: any) => entry.key)).toEqual(reviewKeys);
+    for (const {key, digest, results} of rejected) {
+      const original = JSON.parse(readFileSync(results[0].savedOutputPath, "utf8"));
+      expect(digest).toBe(canonicalDigest(original));
+      expect(digest).toBe(canonicalDigest(host.recovered.get(key)!.structuredOutput));
+    }
+  });
+
+  test.each([false, true])("standalone structured rejection corrects only an unimpeded model (%s)", async stopped => {
+    const key = "director-prepare";
+    const host = fixture((current, request) => {
+      if (current !== key) return child(current);
+      const rejected = structuredOutputRejection(key, "pitako.review-director", missingStructuredOutput);
+      return {...rejected, stopped, results: rejected.results.map(entry => ({...entry, index: 0, task: request.task,
+        usage: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0}}))};
+    });
+    const result = await host.execute();
+    if (stopped) {
+      expect(result.status).not.toBe("completed");
+      expect(host.calls.map(call => call.key)).toEqual([key]);
+    } else {
+      expect(result.status, result.error).toBe("completed");
+      const correction = host.calls.find(call => call.key === `${key}.c1`);
+      expect(correction?.request.resume).toBe(`native-${key}`);
+      expect(correction?.request.task).toContain(missingStructuredOutput);
+      expect(host.archived().originals.find((entry: any) => entry.key === key).receipt).toEqual({
+        key, runId: `native-${key}`, agent: "pitako.review-director", rule: "structured-output", excerpt: missingStructuredOutput,
+        sha256: createHash("sha256").update(missingStructuredOutput).digest("hex"),
+      });
+    }
+  });
+
+  test("replays a large structured rejection and its settled correction without overflowing", async () => {
+    const key = "director-prepare";
+    const error = `Structured output validation failed: ${"🧪".repeat(16_000)}`;
+    const host = fixture((current, request) => {
+      if (current !== key) return child(current);
+      const rejected = structuredOutputRejection(key, "pitako.review-director", error);
+      return {...rejected, results: rejected.results.map(entry => ({...entry, index: 0, task: request.task,
+        usage: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0}}))};
+    }, undefined, {runtimeCutAt: 3});
+    expect((await host.execute()).error).toContain("Runtime replaced before the cursor save");
+    expect(host.calls.map(call => call.key)).toEqual([key, `${key}.c1`]);
+    expect(host.writes).toHaveLength(0);
+
+    host.reconcile(true);
+    const result = await host.execute();
+    expect(result.status, result.error).toBe("completed");
+    expect(host.calls.map(call => call.key)).toEqual([key, `${key}.c1`, ...reviewKeys.slice(1)]);
+    expect(host.writes.map(call => call.outcome)).toEqual(["appended"]);
+    const {receipt} = host.archived().originals.find((entry: {key: string}) => entry.key === key);
+    expect(receipt).toMatchObject({key, agent: "pitako.review-director", runId: `native-${key}`,
+      rule: "structured-output", sha256: createHash("sha256").update(error).digest("hex")});
+    expect(error.startsWith(receipt.excerpt)).toBe(true);
+    expect(Buffer.byteLength(receipt.excerpt)).toBeLessThanOrEqual(512);
+  });
+
+  test.each(["director-prepare", "director-synthesis"])("standalone review re-enters Q41 exhaustion of %s.c1", async key => {
+    const prepare = "director-prepare", synthesis = key !== prepare, repaired = `${key}.c1`;
+    const host = fixture((current, request) => {
+      if (current !== repaired && !(synthesis && current === key))
+        return child(current, current === key || synthesis && [prepare, `${prepare}.c1`].includes(current) ? {reason: ""} : {});
+      const ancestry = synthesis ? [prepare, `${prepare}.c1`, `${prepare}.c2`].map(key => `native-${key}`) : [];
+      if (current === repaired) ancestry.push(`native-${key}`);
+      expect(request.resume).toBe(ancestry.at(-1));
+      const failure = structuredOutputRejection(current, "pitako.review-director", missingStructuredOutput);
+      return {...failure, continuation: {runIds: [...ancestry, failure.runId]},
+        results: failure.results.map(entry => ({...entry, index: 0, task: request.task,
+          usage: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0}}))};
+    });
+    let blocked = await host.execute();
+    if (synthesis) {
+      expect(blocked.validationRetry?.haltDigest).toMatch(/^[a-f0-9]{64}$/);
+      blocked = await host.execute({...args, validationRetry: blocked.validationRetry});
+    }
+    const haltDigest = blocked.validationRetry?.haltDigest;
+    expect(haltDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(blocked).toMatchObject({status: "blocked",
+      error: expect.stringContaining(`[["structured-output","${repaired}"]]`)});
+    expect(host.writes).toHaveLength(0);
+    expect((await host.execute()).validationRetry).toEqual(blocked.validationRetry);
+    expect(host.calls.map(call => call.key)).toEqual(synthesis
+      ? [prepare, `${prepare}.c1`, `${prepare}.c2`, ...reviewKeys.slice(1), repaired] : [key, repaired]);
+    expect(await host.execute({...args, validationRetry: {haltDigest}})).toMatchObject({status: "completed"});
+    expect(host.calls.find(call => call.key === `${key}.c2`)?.request.resume).toBe(`native-${repaired}`);
+    if (synthesis) expect(host.archived().originals.find((entry: {key: string}) => entry.key === key)?.receipt)
+      .toMatchObject({key, rule: "structured-output", runId: `native-${key}`});
+  });
+
+  test("a native timeout during a correction holds standalone review before later sibling corrections", async () => {
+    const first = "independent-evidence-contract-r1", sibling = "independent-evidence-contract-r2";
+    const host = fixture(key => key === `${first}.c1`
+      ? {...child(key), ok: false, structuredOutput: undefined, error: "Native deadline",
+        results: [{exitCode: 1, timedOut: true}] as Result["results"]}
+      : child(key, [first, sibling].includes(key) ? {coverage: ""} : {}));
+    const result = await host.execute();
+    expect(result).toMatchObject({status: "failed", nativeBarrier: "native-barrier", error: expect.stringContaining("Native deadline")});
+    const calls = host.calls.map(call => call.key);
+    expect(calls).toEqual([...reviewKeys.slice(0, -1), `${first}.c1`]);
+    expect(host.writes).toHaveLength(0);
+    expect(await host.execute()).toMatchObject({status: "failed", nativeBarrier: "native-barrier"});
+    expect(host.calls.map(call => call.key)).toEqual(calls);
+    expect(host.writes).toHaveLength(0);
+  });
+
   test("a native host cut before the first settlement leaves a bounded cursor and resumes to a framed CLI save", async () => {
     const host = fixture(undefined, undefined, {framedSave: true});
     const script = host.bound + source;
@@ -489,7 +722,7 @@ describe("review scripted workflow", () => {
     try {
       // Observe the same native verifier settlement from just before its cursor save.
       writeFileSync(host.stateFile, beforeVerifier!);
-      const observed = observeReview({op: "observe-review", missionPath: host.missionFile,
+      const observed = observeReview({op: "observe-review", input: args, missionPath: host.missionFile,
         cursor: JSON.parse(beforeVerifier!)["pitako-review"]}, host.root);
       expect(observed.settlements).toContainEqual(expect.objectContaining({key: "verify-synthesis",
         result: expect.objectContaining({output: JSON.stringify(host.verifications[0]!.output)})}));
@@ -673,7 +906,7 @@ describe("review scripted workflow", () => {
     expect(result.status).toBe("failed");
     expect(result.screening).toBeUndefined();
     if (finalDisposition.decision === "discard" || ["out-of-scope", "related-improvement"].includes(finalDisposition.classification))
-      expect(result.error).toContain("Execute screening contradicts dispositions or lacks consequences. a-r1-1");
+      expect(result.error).toContain('["review-screening","a-r1-1"]');
     expect(host.calls.find(call => call.key.endsWith("director-synthesis"))!.request.task)
       .toContain("A discarded duplicate, out-of-scope or related-improvement finding is assessed material:false; the kept finding carries its consequence.");
   });
@@ -1001,16 +1234,17 @@ Prior report and correction delta: /owned/evidence/closure.txt. Retain unaffecte
     ["director-synthesis", { dispositions: [disposition, disposition] }],
     ["director-synthesis", { dispositions: [{ ...disposition, findingId: "invented" }] }],
   ] as const)("rejects incomplete, duplicate, or invented finding accounting at %s", async (key, properties) => {
-    const host = fixture(current => child(current, current === key ? properties : {}));
+    const host = fixture(current => child(current, current.replace(/\.c1$/, "") === key ? properties : {}));
     const result = await host.execute();
-    expect(result.status).toBe("failed");
-    expect(result.error).toContain("finding dispositions");
+    expect(result.status).toBe("blocked");
+    expect(result.error).toContain("review-disposition");
     expect(result.memo).toBeUndefined();
     const calls = host.calls.length;
     const retainedBytes = readFileSync(host.stateFile, "utf8");
     const relaunch = await host.execute();
     expect(relaunch.status).toBe("blocked");
-    expect(relaunch.error).toContain("already terminal");
+    expect(relaunch.error).toBe(result.error);
+    expect(host.writes).toHaveLength(0);
     expect(host.calls).toHaveLength(calls);
     expect(readFileSync(host.stateFile, "utf8")).toBe(retainedBytes);
   });
@@ -1024,22 +1258,22 @@ Prior report and correction delta: /owned/evidence/closure.txt. Retain unaffecte
   ])("refuses invalid director rosters before launching reviewers: %j", async properties => {
     const host = fixture(key => child(key, properties));
     const result = await host.execute();
-    expect(result.status).toBe("failed");
-    expect(host.calls).toHaveLength(1);
+    expect(result.status).toBe("blocked");
+    expect(host.calls.map(call => call.key)).toEqual(["director-prepare", "director-prepare.c1"]);
     const retainedBytes = readFileSync(host.stateFile, "utf8");
     const relaunch = await host.execute();
     expect(relaunch.status).toBe("blocked");
-    expect(relaunch.error).toContain("already terminal");
-    expect(host.calls).toHaveLength(1);
+    expect(relaunch.error).toBe(result.error);
+    expect(host.calls).toHaveLength(2);
     expect(readFileSync(host.stateFile, "utf8")).toBe(retainedBytes);
   });
 
   test("rejects a plan risk angle that duplicates decision-fidelity", async () => {
     const host = fixture(key => child(key, { angles: [{ ...angles[0], id: "decision-fidelity" }] }));
     const result = await host.execute({ ...args, target: { ...args.target, kind: "plan" } });
-    expect(result.status).toBe("failed");
-    expect(result.error).toContain("distinct from the fixed angle");
-    expect(host.calls).toHaveLength(1);
+    expect(result.status).toBe("blocked");
+    expect(result.error).toContain('["review-angle","decision-fidelity"]');
+    expect(host.calls).toHaveLength(2);
   });
 
   test("incomplete supplied model slots cannot silently use native defaults", async () => {
@@ -1052,7 +1286,8 @@ Prior report and correction delta: /owned/evidence/closure.txt. Retain unaffecte
   test("does not treat process success as an adequate review", async () => {
     const inadequate = fixture(key => key === "independent-a-r1"
       ? { ok: true, runId: "native-empty", structuredOutput: { status: "ready" } } : child(key));
-    expect((await inadequate.execute()).status).toBe("failed");
+    expect((await inadequate.execute()).status).toBe("completed");
+    expect(inadequate.calls.find(call => call.key === "independent-a-r1.c1")?.request.resume).toBe("native-empty");
   });
 
   test.each(["director-prepare", "independent-a-r1", "director-synthesis"])(
@@ -1124,9 +1359,9 @@ Prior report and correction delta: /owned/evidence/closure.txt. Retain unaffecte
     ["director-synthesis", { dispositions: [{ ...disposition, requirement: undefined }] }],
     ["director-synthesis", { dispositions: [{ ...disposition, classification: "uncertain", decision: "include" }] }],
   ] as const)("rejects inadequate report evidence at %s", async (key, properties) => {
-    const host = fixture(current => child(current, current === key ? properties : {}));
+    const host = fixture(current => child(current, current.replace(/\.c1$/, "") === key ? properties : {}));
     const result = await host.execute();
-    expect(result.status).toBe("failed");
+    expect(result.status).toBe("blocked");
     expect(result.memo).toBeUndefined();
     // The synthesis contract states every rule its validator enforces.
     if (key === "director-synthesis") expect(host.calls.find(call => call.key === key)!.request.task)
@@ -1381,10 +1616,10 @@ Prior report and correction delta: /owned/evidence/closure.txt. Retain unaffecte
   test("published schema-valid but semantically invalid dispositions are not sufficient in durable state", async () => {
     const host = fixture(key => child(key, key === "director-synthesis" ? { dispositions: [] } : {}));
     const result = await host.execute();
-    expect(result.status).toBe("failed");
-    const original = host.archived().originals.at(-1);
+    expect(result.status).toBe("completed");
+    const original = host.archived().originals.find((item: any) => item.key === "director-synthesis");
     expect(original).toMatchObject({ publication: "published", delivery: "complete", sufficient: false });
-    expect(original.diagnostic).toContain("finding dispositions");
+    expect(original.diagnostic).toContain("review-disposition");
     expect(original.failedOriginal).toBeUndefined();
   });
 

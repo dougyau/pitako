@@ -86,6 +86,20 @@ test("without binding calls pass unchanged; outside-root, ignored files and unre
   expect(existsSync(f.directory)).toBe(false);
 });
 
+test("the retained worker binding permits only structured_output during .c1", () => {
+  const f = fixture();
+  f.cursor.action = {kind: "launched", key: "invoke-hook.l1.t1.a1.c1", role: "worker", runId: null,
+    input: f.cursor.loop!.attempt!.intent!};
+  f.persist();
+  for (const tool of ["edit", "bash", "codemode", "checkpoint_create", "file_sha256_save"])
+    expect(f.call(tool)).toMatchObject({block: true, reason: expect.stringContaining("report-only")});
+  expect(f.call("structured_output")).toBeUndefined();
+  f.cursor.halt = {stage: "stop", digest: "a".repeat(64)};
+  f.persist();
+  expect(f.call("structured_output")).toHaveProperty("block", true);
+  expect(existsSync(f.directory)).toBe(false);
+});
+
 test.each(["~/file", "@file", "a\u00a0b", "a\u2009b", "file://file", "C:/file", "C:\\file", "a\\file", ".git/config", ".git/../file", ".pi/file", ".pitako/file"])("reject special/protected path: %s", target => {
   const f = fixture(); expect(f.call("edit", target)).toHaveProperty("block", true);
   for (const patch of [

@@ -82,8 +82,9 @@ function visitContinuationCopies(packet, worker, copy) {
   const frame = packet.taskFrame;
   const attempt = packet.attempt;
   const workerKey = attempt?.key;
-  const knowledge = worker && worker.reference?.key === workerKey &&
-    text(worker.reference?.runId) && worker.reference.runId === attempt?.launch?.runId
+  const producer = workerAttemptProducer(worker?.reference);
+  const knowledge = producer?.key === workerKey &&
+    text(producer?.runId) && producer.runId === attempt?.launch?.runId
     ? worker.value?.knowledge : undefined;
   const copyKnowledge = source => {
     for (const key of Object.keys(source?.workerKnowledge ?? {}))
@@ -146,7 +147,7 @@ function verifyCursorBaselineHistory(cursor, attemptKey, baselineInput, cursorBa
 function verifyCursorPredecessorBaseline(cursor) {
   const { cursorPredecessorBaseline, closedWorker } = retainedBaselineHistory ?? {};
   if (cursorPredecessorBaseline)
-    verifyCursorBaselineHistory(cursor, closedWorker?.reference.key, undefined, cursorPredecessorBaseline);
+    verifyCursorBaselineHistory(cursor, workerAttemptProducer(closedWorker?.reference)?.key, undefined, cursorPredecessorBaseline);
 }
 function verifiedBaselineHistory(packet, receipt, isBaseline) {
   const key = packet?.attempt?.key;
@@ -493,7 +494,7 @@ function nativeBarrier(cause, ref, settled) {
 }
 function settledNativeHalt(witness) {
   const status = ["stopped", "interrupted"].includes(witness.cause) ||
-    /\.task-(reviewer|synthesis)$/.test(witness.ref.key) ? "cancelled" : "blocked";
+    executeAnalysisSlot(witness.ref.key)?.role.startsWith("task-") ? "cancelled" : "blocked";
   const reason = `${status === "cancelled" ? "Execution cancelled: " : ""}${nativeBarrier(witness.cause).message}`;
   return { status, code: "native-barrier", reason, ...witness };
 }
@@ -530,7 +531,7 @@ function directorInterruptionHalt(action, cause) {
     ref: { key: action.key, runId: action.runId, agent: "pitako.execution-director" } };
 }
 function closingInterruptionHalt(action, cause) {
-  const cancelled = ["stopped", "interrupted"].includes(cause) || /\.task-(reviewer|synthesis)$/.test(action.key);
+  const cancelled = ["stopped", "interrupted"].includes(cause) || executeAnalysisSlot(action.key)?.role.startsWith("task-");
   return { status: cancelled ? "cancelled" : "blocked", code: "native-barrier", cause,
     reason: `${cancelled ? "Execution cancelled: " : ""}${nativeBarrier(cause).message}`,
     // The digest uses the cursor's family, which is unchanged across the rename.
@@ -561,14 +562,19 @@ const noRunBarrier = { stop: "stopped", interrupt: "interrupted", permission: "n
 function noRunHalt(action, { stage, reason }) {
   const cause = noRunBarrier[stage];
   return { status: stage === "task-review-model" ? "blocked" : !cause ? "partial" :
-    cause === "native permission denial" && !/\.task-(reviewer|synthesis)$/.test(action.key) ? "blocked" : "cancelled",
+    cause === "native permission denial" && !executeAnalysisSlot(action.key)?.role.startsWith("task-") ? "blocked" : "cancelled",
     code: cause ? "native-barrier" : stage, ...(cause ? { cause } : {}), reason, ref: { key: action.key } };
 }
 function taskReviewModelHalt(key, result, models) {
-  const role = key.endsWith(".task-reviewer") ? "taskReviewer" : "taskSynthesis";
+  const role = executeAnalysisSlot(key)?.role === "task-reviewer" ? "taskReviewer" : "taskSynthesis";
   return { status: "blocked", code: "task-review-model",
     reason: excerpt(`pitako.execute.${role} model '${models[role]}' failed: ${result?.error ?? "missing original"}. Fix the setting and start a new invocation; no retry or fallback model.`),
     ref: result?.runId ? nativeReference(key, result) : { key } };
+}
+function dispatchRole(request) {
+  return pitakoAgentFamily(request.agent) ??
+    (request.resume && /\.director\.c[12]$/.test(request.key) ? "execution-director" :
+      pitakoReviewerAgent(request.key) || request.key.includes(".review.") ? "reviewer" : "worker");
 }
 function dispatch(requests) {
   let calledNative = false;
@@ -584,17 +590,21 @@ function dispatch(requests) {
     if (!models.length || !invocation?.head) return;
     const request = models[0];
     dispatchedAction = { kind: "launched", key: request.key, runId: null,
-      role: pitakoAgentFamily(request.agent) ?? (request.key.includes(".review.") ? "reviewer" : "worker") };
+      role: dispatchRole(request) };
     if (dispatchedAction.role === "worker" && loop?.task)
       dispatchedAction.gateTimeoutMs = gateOperationTimeout(gateTaskFor(loop.task));
-    return save();
+    return save().then(() => {
+      const attempt = loop?.attempt;
+      if (request.key === attempt?.key && request.resume && attempt.foldedBaseline &&
+          storeProjection.P.control.operation.operation === "close")
+        return bindFoldedWorkerResume(attempt).then(() => save());
+    });
   }).then(() => {
     calledNative = true;
     return retainNativeCall(runs.all(requests));
   }).then(results => {
     results.forEach((result, index) => {
-      const request = requests[index], role = pitakoAgentFamily(request.agent) ??
-        (request.key.includes(".review.") ? "reviewer" : "worker");
+      const request = requests[index], role = dispatchRole(request);
       if (dispatchedAction?.key === request.key && text(result.runId))
         dispatchedAction.runId = result.runId;
       // A settled worker is still an input until its consuming writer commits.
@@ -627,7 +637,7 @@ function dispatch(requests) {
     if (error?.spawnBudgetExhausted) throw error;
     if (error?.nativeBarrier || !calledNative) throw error;
     const { key, agent } = requests[0];
-    const nativeDispatch = { key, role: pitakoAgentFamily(agent) ?? "reviewer" };
+    const nativeDispatch = { key, role: agent || requests[0].resume ? dispatchRole(requests[0]) : "reviewer" };
     if (/^Blocked by pi-subagents permission rule:/.test(String(error?.message ?? error)))
       throw Object.assign(nativeBarrier("native permission denial", { key }), { nativeDispatch });
     const cause = nativeFailure(key, error);
@@ -684,6 +694,15 @@ function observeReplayDirector(director) {
     }
     throw error;
   });
+}
+function directorRunNotFound(observed, childKey) {
+  if (observed?.ok !== false || observed.runId || typeof observed.output !== "string") return false;
+  const prefix = `Status '${childKey}' failed: `;
+  let lines = (observed.output.startsWith(prefix) ? observed.output.slice(prefix.length) : observed.output).trimEnd().split(/\r?\n/);
+  if (lines[0] === `Status target: run ${childKey}` &&
+      /^Spawn budget:/.test(lines[1] ?? "") && /^Active async capacity:/.test(lines[2] ?? ""))
+    lines = lines.slice(3);
+  return lines.length === 1 && lines[0] === "Async run not found. Provide id or dir.";
 }
 function host(grant, attempt = 1, original = grant) {
   if (!grant) return Promise.reject(new Error("Missing trusted inspection grant."));
@@ -841,19 +860,19 @@ function executeCursor() {
   const input = committedIntentReference(operation.input, invocation.head);
   const attempt = loop?.attempt;
   const integrated = loop?.integratedReview;
-  const closingSlots = integrated ? new Map(integrated.originals.map(original => [original.key, {
+  const closingSlots = integrated ? new Map(integrated.originals.map(original => [reviewSlot(original.key)?.logicalKey ?? original.key, {
     key: original.key, runId: original.runId ?? null, phase: original.phase ?? integrated.phase,
     digest: original.digest ?? loop.closingSeed?.digests[original.key] ??
       (original.failedOriginal === undefined ? null : canonicalDigest(original.failedOriginal)),
   }])) : null;
   if (closingSlots && loop?.halt?.class === "final-review")
     for (const call of loop.analysisCalls ?? [])
-      if (call.key.startsWith(reviewPrefix()) && !closingSlots.has(call.key))
-        closingSlots.set(call.key, { key: call.key, runId: call.ref.runId ?? null, phase: integrated.phase, digest: null });
+      if (call.key.startsWith(reviewPrefix()) && !closingSlots.has(reviewSlot(call.key)?.logicalKey))
+        closingSlots.set(reviewSlot(call.key)?.logicalKey, { key: call.key, runId: call.ref.runId ?? null, phase: integrated.phase, digest: null });
   const taskReview = attempt?.taskReview ? { generation: 1, phase: "task",
     slots: [attempt.launch && { ...attempt.launch, phase: "worker" },
       ...(loop.analysisCalls ?? []).filter(call => call.key.startsWith(`${attempt.key}.`) &&
-        /\.task-(reviewer|synthesis)$/.test(call.key)).map(call => ({ ...call.ref, phase: "reviewer" }))]
+        executeAnalysisSlot(call.key)?.role.startsWith("task-")).map(call => ({ ...call.ref, phase: "reviewer" }))]
       .filter(Boolean).map(ref => ({ key: ref.key, runId: ref.runId ?? null, phase: ref.phase, digest: null })),
     verifier: null } : loop?.taskReviewCursor;
   const stageDigest = value => value ? {
@@ -875,6 +894,12 @@ function executeCursor() {
     action.gateTimeoutMs = gateOperationTimeout(gateTaskFor(loop.task));
   if (action.kind === "launched" && action.role === "worker")
     action.op = operation.operation;
+  if (closingSlots && action.kind === "launched" && action.role === "reviewer" &&
+      action.key.startsWith(reviewPrefix()) && reviewSlot(action.key)?.correction) {
+    const logical = reviewSlot(action.key).logicalKey;
+    if (closingSlots.get(logical)?.key !== action.key)
+      closingSlots.set(logical, {key: action.key, runId: action.runId, phase: integrated.phase, digest: null});
+  }
   if (action.kind === "pending" && ["gate", "close"].includes(action.op) &&
       action.gateTimeoutMs === undefined && loop?.task)
     action.gateTimeoutMs = gateOperationTimeout(gateTaskFor(loop.task));
@@ -1242,8 +1267,8 @@ function projection(childKey, result) {
 const analysisResults = new Map();
 function analysisStep(childKey) {
   if (childKey.includes(".review.")) return "final-review";
-  if (/\.task-reviewer$/.test(childKey)) return "task-reviewer";
-  if (/\.task-synthesis$/.test(childKey)) return "task-synthesis";
+  const slot = executeAnalysisSlot(childKey);
+  if (slot) return slot.role;
   if (childKey.endsWith(".demand-observation")) return "demand-observation";
   return "compliance";
 }
@@ -1252,11 +1277,7 @@ function generationKey(base, step) {
   return generation === 1 ? base : `${base}.g${generation}`;
 }
 function reviewPrefix(generation = loop.analysisGenerations?.["final-review"] ?? 1, number = loop.number) {
-  if (generation === 1) return `${key}.l${number}.review.`;
-  const suffix = `.l${number}.g${generation}.review.`;
-  const base = key.length + suffix.length <= 83 ? key
-    : `${key.slice(0, 83 - suffix.length - 13)}-${canonicalDigest(key).slice(0, 12)}`;
-  return `${base}${suffix}`;
+  return reviewLaunchPrefix(key, number, generation);
 }
 function demandKey() {
   return `${generationKey(`${key}.l${loop.number}`, "demand-observation")}.demand-observation`;
@@ -1404,7 +1425,8 @@ function renewAnalysisTimeout(cursor) {
     delete loop.halt;
     delete loop.outcome;
     retiringAnalysis = step === "final-review" ? reviewPrefix() :
-      `${halt.key.replace(new RegExp(`(?:\\.g[23])?\\.${step}$`), "")}.g${generation + 1}.${step}`;
+      `${executeAnalysisSlot(halt.key)?.base ??
+        halt.key.replace(new RegExp(`(?:\\.g[23])?\\.${step}$`), "")}.g${generation + 1}.${step}`;
   }).catch(error => {
     // This pre-budget observation precedes admissionValidated; retain current
     // Stop/denial evidence here rather than relying on the general catch below.
@@ -1431,7 +1453,7 @@ function analysisSettled(observed, ref) {
   // Failed management status proves retirement, never successful original admission.
   return observed?.ok && (observed.state === "complete" || managementAnalysisState(observed, ref) === "complete");
 }
-function retainedReadOnlyOriginal(observed, ref, originals = inspectedAnalyses) {
+function retainedReadOnlyOriginal(observed, ref, originals = inspectedAnalyses, admittedDigest) {
   // Management status is not the original. Prefer its complete native body;
   // only fall back to the exact associated original read by the inspector.
   const original = originals.find(value => value.key === ref.key && value.runId === ref.runId);
@@ -1441,6 +1463,9 @@ function retainedReadOnlyOriginal(observed, ref, originals = inspectedAnalyses) 
     throw new Error(original.error);
   if (observed?.agent && original?.agent && observed.agent !== original.agent)
     throw new Error("Conflicting retained analysis producer agents.");
+  if (admittedDigest && observed?.structuredOutput &&
+      canonicalDigest(clone(observed.structuredOutput)) !== admittedDigest)
+    throw new Error("Retained review original integrity mismatch.");
   if (observed?.structuredOutput && original?.ok && !same(observed.structuredOutput, original.structuredOutput))
     throw new Error("Conflicting complete retained analysis originals.");
   if (!observed?.structuredOutput && original) {
@@ -1625,16 +1650,20 @@ function analysisDispatch(requests) {
       && !budgetRejected(request.key) ? observeStatus(request.key, true).then(observed => {
         const cause = analysisBarrier(observed, request.key);
         if (cause) throw nativeBarrier(cause, { key: request.key, runId: observed.runId });
-        if (observed?.runId || observed?.state && observed.state !== "unknown" ||
-            observed?.state === "unknown" && !String(observed.output).endsWith("Run not found. Provide id or runId."))
+        if (reviewSlot(request.key)?.correction && !directorRunNotFound(observed, request.key) &&
+            !String(observed.output).endsWith("Run not found. Provide id or runId.") ||
+            observed?.runId || observed?.state && observed.state !== "unknown" ||
+            observed?.state === "unknown" && !String(observed.output).endsWith("Run not found. Provide id or runId.") &&
+              !(reviewSlot(request.key)?.correction && directorRunNotFound(observed, request.key)))
           throw new Error(`Review re-entry lacks an exact original for ${request.key}; no replacement dispatched.`);
       }) : Promise.resolve();
-    return checkMissing.then(() => save()).then(() => {
+    // A correction replaces its logical slot only with the matching dispatch intent.
+    return checkMissing.then(() => executeAnalysisSlot(request.key)?.correction ? undefined : save()).then(() => {
       if (persistenceFailed) throw new Error(persistenceReason);
       return dispatch([{ ...request, timeoutMs: call.timeoutMs }]);
     }).then(([result]) => {
       call.stage = "receipt";
-      call.ref = request.key.includes(".review.") || /\.task-(reviewer|synthesis)$/.test(request.key) || request.key === demandKey()
+      call.ref = request.key.includes(".review.") || executeAnalysisSlot(request.key)?.role.startsWith("task-") || request.key === demandKey()
         ? nativeReference(request.key, result)
         : { key: request.key, ...(text(result?.runId) ? { runId: result.runId } : {}) };
       call.barrier = analysisBarrier(result);
@@ -1658,7 +1687,7 @@ function analysisDispatch(requests) {
       if (persistenceFailed) throw error;
       call.stage = "receipt";
       call.barrier = error?.nativeBarrier ?? null;
-      if (error?.nativeBarrier && /\.task-(reviewer|synthesis)$/.test(request.key))
+      if (error?.nativeBarrier && executeAnalysisSlot(request.key)?.role.startsWith("task-"))
         error.nativeReference ??= clone(call.ref);
       return save().then(() => { throw error; });
     });
@@ -1716,13 +1745,218 @@ function planConflict(reason, result) {
   throw new Error(reason);
 }
 function planAuthority(value, result) {
-  const reason = planConflictReason(value, result, loop.plan.ref.runId, same);
+  const reason = planConflictReason(value, result, loop.plan.ref.runId, same, loop.plan.ref.key);
   if (reason) planConflict(reason, result);
 }
 function validatePlan(value) {
-  if (!value || !(value.select === null || text(value.select)) || !Array.isArray(value.changes) || !text(value.reason))
-    throw new Error("Invalid backlog selection: select, changes and reason required.");
+  const violations = directorPlanViolations(value, loop.plan.ref.key);
+  if (violations.length)
+    throw Object.assign(new Error(correction.renderViolations(violations)), { directorViolations: violations });
   return value;
+}
+function directorValidationHalt(cursor, rejection) {
+  return validationHalt("Director", correction.renderViolations(rejection.violations),
+    cursor.head, cursor.action.input, rejection.rejectedRef);
+}
+function checkExecuteValidation(cursor, ref, { replay = false, retry = false, next, digest } = {}) {
+  const haltDigest = cursor.halt?.stage === "validation-exhausted" ? cursor.halt.digest : undefined;
+  const opKey = `${ref.key}.validation${retry ? "-retry" : replay ? "-replay" : ""}`;
+  return observeStatus(opKey, true).then(observed => {
+    const cause = analysisBarrier(observed, opKey);
+    if (cause || nativeTimeout(observed))
+      throw nativeBarrier(cause ?? "timeout", { key: opKey, runId: observed?.runId });
+    if (observed?.runId && !terminalAnalysis(observed, { key: opKey, runId: observed.runId }))
+      throw new Error("Validation publisher has no exact terminal settlement.");
+    return replayLoopIO(opKey, { operation: "verifySelection", key: opKey,
+      root: cursor.root, invocation: cursor.invocation, storeId: cursor.storeId,
+      scope: `exec:${cursor.invocation}.e${cursor.epoch}`, expectedHead: cursor.head,
+      validation: { anchor: cursor.action.input, ref, ...(haltDigest ? { haltDigest } : {}),
+        ...(retry ? { retry } : {}), ...(next ? { next } : {}), ...(digest ? { digest } : {}) },
+    });
+  }).then(({ receipt }) => {
+    if (!receipt.ok || receipt.storeId !== cursor.storeId || receipt.head?.seq < cursor.head.seq ||
+        !/^[a-f0-9]{64}$/.test(receipt.head?.hash ?? ""))
+      throw new Error("Validation receipt differs from its committed source.");
+    return receipt;
+  });
+}
+function publishReviewValidation(cursor, ref, {digest, haltDigest} = {}) {
+  const publisher = reviewValidationPublisher(`${key}.l${cursor.loop.number}`, ref.key, !!haltDigest);
+  return replayLoopIO(publisher, {operation: "verifySelection", key: publisher, root: cursor.root,
+    invocation: cursor.invocation, storeId: cursor.storeId, scope: `exec:${cursor.invocation}.e${cursor.epoch}`,
+    expectedHead: cursor.head, validation: {review: true, anchor: cursor.action.input,
+      ref: {key: ref.key, runId: ref.runId}, ...(haltDigest ? {haltDigest} : {digest})}}, undefined, 0)
+    .then(({receipt, result}) => {
+      const agent = pitakoLoopAgent("verifySelection");
+      if (result.agent !== agent || result.results.some(item => item.agent !== undefined && item.agent !== agent))
+        throw new Error("Review rejection publisher identity mismatch.");
+      if (!receipt.ok || receipt.storeId !== cursor.storeId || receipt.head?.seq !== cursor.head.seq + 1 ||
+          !/^[a-f0-9]{64}$/.test(receipt.head.hash) || receipt.rejected?.key !== ref.key ||
+          receipt.rejected.runId !== ref.runId)
+        throw new Error("Review rejection receipt differs from its committed operation.");
+      return receipt;
+    });
+}
+function workerCorrectionWitness(descriptor, stage, correctionRunId, reportDigest) {
+  const cursor = executeCursor();
+  const ref = {key: descriptor.key, runId: descriptor.launch.runId};
+  const publisher = `${ref.key}.report-${stage}`;
+  const priorAction = dispatchedAction;
+  dispatchedAction = {kind: "pending", op: "verifySelection", opKey: publisher};
+  const input = {
+    operation: "verifySelection", key: publisher, root: cursor.root, invocation: cursor.invocation,
+    storeId: cursor.storeId, scope: `exec:${cursor.invocation}.e${cursor.epoch}`, expectedHead: cursor.head,
+    validation: {worker: true, stage, anchor: cursor.action.input, intent: cursor.loop.attempt.intent, ref,
+      ...(correctionRunId ? {correctionRunId} : {}),
+      ...(reportDigest ? {reportDigest} : {}),
+      ...(stage === "o1" && descriptor.restore ? {restoreSources: frameRestoreSources(descriptor.restore.sourceKeys)} : {})},
+  };
+  return save().then(() => dispatch([loopIORequest(publisher, input)])).then(([result]) => {
+    const ref = nativeReference(publisher, result);
+    const cause = analysisBarrier(result, publisher);
+    if (cause || nativeTimeout(result)) throw nativeBarrier(cause ?? "timeout", ref, result);
+    let receipt;
+    const last = result.output?.trim().split("\n").at(-1);
+    try { if (last && utf8Bytes(last) <= EXECUTE_TRANSPORT_MAX) receipt = JSON.parse(last); } catch (_) { /* Not a receipt. */ }
+    if (!terminalLoopIOResult(result, publisher, input.operation) || receipt?.error)
+      throw new Error(receipt?.reason ?? result.error ?? "Worker correction publisher did not settle.");
+    if (result.agent !== "pitako.loop-verify-selection" ||
+        result.results.some(item => item.agent !== undefined && item.agent !== result.agent))
+      throw new Error("Worker correction publisher identity mismatch.");
+    if (!receipt?.ok || receipt.storeId !== cursor.storeId || receipt.head?.seq !== cursor.head.seq + 1 ||
+        !/^[a-f0-9]{64}$/.test(receipt.head?.hash) || receipt.witness?.prev !== cursor.head.hash ||
+        receipt.witness.publisher?.key !== publisher)
+      throw new Error("Worker correction witness differs from its committed operation.");
+    invocation.head = clone(receipt.head);
+    storeProjection.head = clone(receipt.head);
+    dispatchedAction = priorAction;
+    return save().then(() => ({head: receipt.head, witness: receipt.witness}));
+  }).catch(error => {
+    if (error?.nativeDispatch?.key !== publisher) throw error;
+    if (error.nativeBarrier === "native permission denial" || error.nativeFailure?.code === "capacity")
+      throw error;
+    if (error.nativeFailure?.code !== "native-dispatch") throw error;
+    // Delivery can fail after the deterministic child committed. Leave its
+    // saved pending action intact so replay observes the publisher first.
+    throw new StoreError("execute-continuation-integrity", error.message);
+  });
+}
+function bindFoldedWorkerResume(attempt) {
+  const cursor = executeCursor();
+  const publisher = `${attempt.key}.resumeIO`;
+  attempt.resumeIO ??= {key: publisher, retry: 0, stage: "intention"};
+  return loopIO("resumeIO", {
+    operation: "verifySelection", key: publisher, root: cursor.root, invocation: cursor.invocation,
+    storeId: cursor.storeId, scope: `exec:${cursor.invocation}.e${cursor.epoch}`,
+    expectedHead: {seq: attempt.intent.seq, hash: attempt.intent.digest},
+    validation: {workerResume: attempt.key, intent: attempt.intent, resumeRunId: attempt.resume},
+  }, attempt).then(receipt => {
+    if (!receipt.ok || receipt.storeId !== cursor.storeId || !(receipt.head?.seq > attempt.intent.seq) ||
+        !/^[a-f0-9]{64}$/.test(receipt.head.hash) || !same(receipt.binding, {
+          key: attempt.key, intent: attempt.intent, close: cursor.action.input, resumeRunId: attempt.resume,
+        }))
+      throw new StoreError("execute-continuation-integrity", "Worker resume receipt differs from its committed launch.");
+    if (receipt.head.seq > invocation.head.seq) {
+      invocation.head = clone(receipt.head);
+      storeProjection.head = clone(receipt.head);
+    }
+  });
+}
+function correctWorkerReport(descriptor, violations, recovered) {
+  const pending = descriptor.correction ??= {};
+  const [intent, before, after] = recovered?.stages ?? [];
+  const childKey = `${descriptor.key}.c1`;
+  let o1;
+  return Promise.resolve(intent ?? workerCorrectionWitness(descriptor, "intent")).then(({witness}) => {
+    pending.intent = witness;
+    if (witness.rejected?.key !== descriptor.key ||
+        witness.rejected.runId !== descriptor.launch.runId || !same(witness.violations, violations))
+      throw new Error("Worker correction intent differs from the rejected report.");
+    return before ?? workerCorrectionWitness(descriptor, "o1");
+  }).then(({witness}) => {
+    o1 = witness;
+    const task = correction.correctionTask(
+      "Correct the worker report only. Do not use tools, run commands, edit files, or resume implementation. Call structured_output with the complete report.",
+      violations) + (pending.intent.rejected.excerpt ? `\nNative diagnostic: ${pending.intent.rejected.excerpt}` : "");
+    return recovered?.report ?? collect(childKey, "pitako.worker",
+      {label: "Worker report correction", phase: "worker-report"}, task, workerSchema, true, dispatch, descriptor.launch.runId);
+  }).then(report => {
+    const ref = nativeReference(childKey, report);
+    const cause = analysisBarrier(report, childKey);
+    if (cause || nativeTimeout(report)) throw nativeBarrier(cause ?? "timeout", ref, report);
+    if (!text(report?.runId) || analysisOutputConflict(report, childKey, "pitako.worker") ||
+        !same(report.continuation?.runIds?.slice(-2), [descriptor.launch.runId, report.runId]))
+      throw new Error("Worker correction producer or continuation identity mismatch.");
+    if (workerBindingIssue(report, same) === "conflict") throw new Error("Changed/conflicting worker binding.");
+    const retryViolations = recovered?.report ? recovered.retryViolations :
+      workerReportViolations(report, childKey, correction, same, report.runId, descriptor.launch.runId);
+    if (!directorValidationSuccess(report, "pitako.worker") && !retryViolations.length)
+      throw new Error(report.error ?? "Worker correction did not settle successfully.");
+    const reportDigest = recovered?.report ? recovered.reportDigest : canonicalDigest(clone(report));
+    return Promise.resolve(after ?? workerCorrectionWitness(descriptor, "o2", report.runId, reportDigest)).then(({head, witness: o2}) => {
+      if (o2.correction?.key !== childKey || o2.correction.runId !== report.runId || o2.correction.digest !== reportDigest)
+        throw new Error("Worker correction observation differs from its settled report.");
+      inFlight.delete(childKey);
+      dispatchedAction = {kind: "launched", key: descriptor.key, runId: descriptor.launch.runId, role: "worker"};
+      pending.producer = {key: childKey, runId: report.runId, agent: "pitako.worker"};
+      if (recovered?.report) usage(report, childKey);
+      pending.binding = {key: childKey, runId: report.runId, lineage: {key: descriptor.key,
+        runId: descriptor.launch.runId, observation: {seq: head.seq, digest: head.hash}}};
+      if (!same(candidate(o1.candidate), candidate(o2.candidate))) {
+        // O1 is an observation, not a restore point. Reject the report and
+        // require the usual journal observation to prove a clean continuation.
+        pending.rejectionBaseline = candidate(o1.candidate);
+        return {result: report, rejection: `candidate changed during ${childKey}`};
+      }
+      return {result: report, ...(retryViolations.length ? {rejection: correction.renderViolations(retryViolations)} : {})};
+    });
+  });
+}
+function withAnalysisCorrection(logicalKey, launch, validate) {
+  const pending = loop.validationCorrections?.[logicalKey];
+  const childKey = pending?.key ?? logicalKey;
+  const predecessor = pending?.rejected;
+  const task = predecessor && correction.correctionTask("Return the requested analysis in full.", predecessor.violations) +
+    (predecessor?.receipt ? `\nNative diagnostic: ${predecessor.receipt.excerpt}` : "");
+  return launch(childKey, predecessor?.rejectedRef.runId, task).then(result => {
+    const agent = pitakoReviewerAgent(childKey);
+    const structured = correction.isStructuredOutputRejection(correction.normalizeResumeLineage(result,
+      pending?.resumeLineage ?? (predecessor && [predecessor.rejectedRef.runId])), { key: childKey, agent });
+    let violations = structured ? [{ rule: "structured-output", ids: [childKey] }] : null;
+    if (!structured) {
+      if (predecessor && (!directorValidationSuccess(result, agent) || analysisOutputConflict(result, childKey, agent)))
+        throw new Error(result?.error ?? "Correction lacks unimpeded terminal success from its exact producer.");
+      try { return validate(childKey, result); }
+      catch (error) {
+        if (!error.violations || !directorValidationSuccess(result, agent) ||
+            analysisOutputConflict(result, childKey, agent)) throw error;
+        violations = error.violations;
+      }
+    }
+    const cursor = executeCursor();
+    const ref = { key: childKey, runId: result.runId };
+    const digest = canonicalDigest(structured ? result.results[0].error ?? result.error : clone(result.structuredOutput));
+    return checkExecuteValidation(cursor, ref, { digest }).then(({ rejected, head }) => {
+      if (!rejected || !same(rejected.violations, violations) || rejected.rejectedRef.runId !== ref.runId ||
+          rejected.rejectedRef.key !== ref.key || !structured &&
+          rejected.rejectedRef.digest !== canonicalDigest(clone(result.structuredOutput)))
+        throw new Error("Validation rejection differs from its exact native original.");
+      invocation.head = head;
+      storeProjection.head = head;
+      const slot = executeAnalysisSlot(childKey);
+      if (slot.correction) {
+        loop.halt = validationHalt(slot.role, correction.renderViolations(rejected.violations),
+          head, cursor.action.input, rejected.rejectedRef);
+        return save().then(() => { throw new Error(loop.halt.reason); });
+      }
+      return resumeRejectedAnalysis(logicalKey, `${logicalKey}.c1`, rejected, launch, validate);
+    });
+  });
+}
+function resumeRejectedAnalysis(logicalKey, childKey, rejected, launch, validate) {
+  (loop.validationCorrections ??= {})[logicalKey] = { key: childKey, rejected };
+  loop.analysisCalls = (loop.analysisCalls ?? []).filter(call => call.key !== rejected.rejectedRef.key);
+  return withAnalysisCorrection(logicalKey, launch, validate);
 }
 function sharedContext() {
   return { material: "Use the immutable spec, selected backlog task and current Board view. Authority: spec, frozen amendments and current HUMAN rulings (most recent human source wins; cite it) > DECISION > FINDING > HANDOFF; code wins over any map.",
@@ -2340,9 +2574,8 @@ work in mixed tasks, explicit requirements, admitted gates and whole-spec suffic
 function inspectRecovery(kind, ref, retained) {
   // Subject identity comes from the frozen work, not a replaceable output path
   // or query key. There is one finite observation route for this subject/stage.
-  // The authorized replacement director has its own finite recovery route.
-  const planSubject = ref.key === `${key}.l${loop.number}.director.d1` ? "loop-plan:d1" : "loop-plan";
-  const subject = kind === "checkpoint" ? `checkpoint:${loop.attempt.taskId}:${loop.attempt.number}` : planSubject;
+  const subject = kind === "checkpoint" ? `checkpoint:${loop.attempt.taskId}:${loop.attempt.number}` :
+    directorRecoverySubject(ref.key);
   if (loop.recoveries.some(item => !text(item.subject)))
     return Promise.reject(new Error("Retained recovery lacks immutable subject/stage; no replacement query or migration authorized."));
   let recovery = loop.recoveries.find(item => item.subject === subject);
@@ -2444,6 +2677,9 @@ Use structured_output.`, recoverySchema))).then(result => {
     });
   });
 }
+function lastRecoverySequence(recoveries) {
+  return Math.max(0, ...recoveries.map(recovery => Number(recovery.ref.key.match(/\.recover(\d+)$/)?.[1] ?? 0)));
+}
 function recoverPlan() {
   if (loop.task && loop.plan?.stage === "admitted") {
     assertSelection();
@@ -2451,16 +2687,18 @@ function recoverPlan() {
   }
   const ref = loop.plan.ref;
   return observeStatus(ref.runId ?? ref.key).then(result => {
-    if (barrier(result, ref.runId ?? ref.key)) throw nativeBarrier(barrier(result, ref.runId ?? ref.key), ref);
+    const cause = analysisBarrier(result, ref.runId ?? ref.key);
+    if (cause) throw nativeBarrier(cause, ref, result);
     // Status that actually contains the original full value is usable, unlike management previews.
     const original = result?.structuredOutput;
     if ((ref.agent && ref.agent !== "pitako.execution-director") ||
         (result?.agent && result.agent !== "pitako.execution-director") ||
-        (ref.runId && result?.runId && result.runId !== ref.runId))
+        (ref.runId && result?.runId && result.runId !== ref.runId) ||
+        (result?.key && ![ref.key, ref.runId].includes(result.key)))
       planConflict("backlog selection producer/run identity conflict.");
-    if (original && text(result.runId) && (!ref.runId || result.runId === ref.runId)) {
+    if (original !== undefined && text(result.runId) && (!ref.runId || result.runId === ref.runId)) {
       planAuthority(original, result);
-      if (activePlan && !same(activePlan, original)) planConflict("Conflicting complete backlog selection values.");
+      if (activePlan !== undefined && activePlan !== null && !same(activePlan, original)) planConflict("Conflicting complete backlog selection values.");
       activePlan = original;
       loop.plan.ref = nativeReference(ref.key, result);
       // No model recovery when both actual complete values are directly present.
@@ -2491,7 +2729,7 @@ function recoverPlan() {
     // Preserve its concrete explanation for every caller, including replay.
     if (observed.status === "unresolved")
       throw new Error(`Plan recovery unresolved: ${observed.reason}`);
-    if (observed.originalAvailable && observed.original) {
+    if (observed.originalAvailable && observed.original !== undefined) {
       planAuthority(observed.original);
       if (activePlan && !same(activePlan, observed.original)) planConflict("Conflicting complete backlog selection values.");
       activePlan = observed.original;
@@ -2499,7 +2737,7 @@ function recoverPlan() {
         binding: observed.binding, comparison: observed.comparison };
     }
     // Admitted cache is itself a complete value; optional witnesses are not mandatory.
-    if (!activePlan) return false;
+    if (activePlan === undefined || activePlan === null && !observed.originalAvailable) return false;
     planAuthority(activePlan);
     if (loop.plan.stage === "admitted") validatePlan(activePlan, loop.number, loop.manifest);
     return true;
@@ -2557,7 +2795,7 @@ function confirmedUnitForPending() {
     if (Object.entries(invocation.tasks).some(([id, task]) => id !== loop.attempt.taskId && task.admitted.length) ||
         point.position.phase !== "implementation" || loop.cursor !== 0 ||
         point.progress.consumedLoops !== point.position.loop || invocation.consumedLoops !== loop.number ||
-        point.checkpointRef !== `${config.root}/.pi/subagents/checkpoints/${point.resultRef.key}/unit.json`)
+        point.checkpointRef !== `${config.root}/.pi/subagents/checkpoints/${workerAttemptProducer(point.resultRef).key}/unit.json`)
       throw new Error("Confirmed unit conflicts with admitted pending progress.");
     return clone(point);
   }
@@ -2752,20 +2990,19 @@ function rejectReport(message) {
 function workerValue(result, descriptor, task, statusRef, observed) {
   const original = result?.structuredOutput;
   const value = original && { ...original };
+  const producer = descriptor.correction?.producer ?? descriptor.launch ?? {key: descriptor.key};
   if ((result?.agent !== undefined && result.agent !== "pitako.worker") ||
       // A status response may echo its exact queried run ID as key. That is
       // transport association, not a different producer dispatch key.
-      (result?.key !== undefined && result.key !== descriptor.key && result.key !== statusRef) ||
-      (descriptor.launch?.runId && result?.runId !== descriptor.launch.runId) ||
+      (result?.key !== undefined && result.key !== producer.key && result.key !== statusRef) ||
+      (producer.runId && result?.runId !== producer.runId) ||
       (Array.isArray(result?.results) && result.results.some(entry =>
         (entry.agent !== undefined && entry.agent !== "pitako.worker") ||
         (entry.exitCode !== undefined && entry.exitCode !== 0))))
     throw new Error("Worker producer/run identity conflicts with frozen attempt.");
-  if (text(result?.output) && /^[\s]*\{/.test(result.output)) {
-    let binding;
-    try { binding = JSON.parse(result.output); } catch (_) { throw new Error("Invalid complete worker binding JSON."); }
-    if (!same(binding, original)) throw new Error("Changed/conflicting worker binding.");
-  }
+  const binding = workerBindingIssue(result, same);
+  if (binding === "invalid") throw new Error("Invalid complete worker binding JSON.");
+  if (binding === "conflict") throw new Error("Changed/conflicting worker binding.");
   if (!result?.ok || !value)
     throw new Error("Worker returned no result for the frozen attempt.");
   if (!["complete", "continue", "gaps", "blocked"].includes(value.status) ||
@@ -2853,7 +3090,7 @@ function admitWorker(result, descriptor, task, recoveryRef, statusRef, observed,
   // A worker-declared block still halts with the validation reason, after the
   // root's kind-null journal verification already ran in sealAndAdmit.
   const declaredBlock = result?.structuredOutput?.status === "blocked";
-  if (structural?.rejection && declaredBlock) throw new Error(structural.rejection);
+  if (structural?.rejection && declaredBlock && !descriptor.correction) throw new Error(structural.rejection);
   try { parsed = structural?.rejection ? structural : workerValue(result, descriptor, task, statusRef, observed); } catch (error) {
     if (!error?.reportRejection || declaredBlock) throw error;
     parsed = { rejection: String(error.message) };
@@ -2863,12 +3100,15 @@ function admitWorker(result, descriptor, task, recoveryRef, statusRef, observed,
   if (value?.status === "complete" && taskState.completed)
     throw new Error("Duplicate task completion rejected at admission.");
   const original = descriptor.gate?.receipt?.workerOriginal;
-  if (descriptor.gate && (!original || original.key !== descriptor.key ||
-      original.runId !== descriptor.launch.runId || !text(original.path) || !/^[a-f0-9]{64}$/.test(original.sha256 ?? "")))
+  const producer = workerAttemptProducer(original);
+  if (descriptor.gate && (!original || producer.key !== descriptor.key || producer.runId !== descriptor.launch.runId ||
+      descriptor.correction && (!original.lineage || original.runId !== descriptor.correction.producer.runId) ||
+      !text(original.path) || !/^[a-f0-9]{64}$/.test(original.sha256 ?? "")))
     throw new Error("Worker admission lacks its verified native original.");
-  const base = { ...projection(descriptor.key, result), taskId: descriptor.taskId, attempt: descriptor.number,
+  const base = { ...projection(descriptor.correction?.producer.key ?? descriptor.key, result), taskId: descriptor.taskId, attempt: descriptor.number,
     ...(original ? { ref: {
       key: original.key, runId: original.runId, path: original.path, digest: original.sha256,
+      ...(original.lineage ? {lineage: clone(original.lineage)} : {}),
     } } : {}),
     ...(observed ? { candidate: candidate(observed.candidate) } : {}),
     ...(descriptor.checkpoint ? { checkpoint: {
@@ -2905,7 +3145,7 @@ function admitWorker(result, descriptor, task, recoveryRef, statusRef, observed,
     projected.usefulContinuation = false;
   // The seal is not confirmed until this result and pointer are saved together.
   // A failed essential save leaves the previous durable point authoritative.
-  if (value?.checkpointReceipt) {
+    if (value?.checkpointReceipt) {
     projected.checkpoint.confirmation = clone(value.checkpointReceipt);
     invocation.lastConfirmed = { ...clone(value.checkpointReceipt), taskId: descriptor.taskId,
       attempt: descriptor.number, resultRef: clone(projected.ref) };
@@ -3069,7 +3309,7 @@ function verifyAttempt(descriptor, task, value, reuse) {
         loop: loop.number, attempt: descriptor.number, key: gateKey, task: gateTask,
         workerStatus: value.status, writerSettled: true, checkpoint: descriptor.checkpoint,
         requestObservation: invocation.requestObservation ?? 0,
-        ...(descriptor.checkpoint ? { worker: { key: descriptor.key, runId: descriptor.launch.runId } } : {}),
+        ...(descriptor.checkpoint ? { worker: workerGateProducer(descriptor) } : {}),
         ...(reuse ? { reuse } : {}),
       };
       dispatchedAction = { kind: "pending", op: "gate", opKey: pending.key,
@@ -3262,7 +3502,7 @@ function closeAttemptInput(descriptor, task, value) {
       loop: loop.number, attempt: descriptor.number, key: gateKey, task: gateTask,
       workerStatus: value.status, writerSettled: true, checkpoint: descriptor.checkpoint,
       ...(descriptor.revival ? { revival: { decision: descriptor.revival.decision } } : {}),
-      worker: { key: descriptor.key, runId: descriptor.launch.runId } },
+      worker: workerGateProducer(descriptor) },
     seal: { unit: seal, pause: seal }, nextBaseline: nextBaselines,
     continuation: encodeContinuation({ attempt: { ...Object.fromEntries(["taskId", "index", "number", "key", "timeoutMs",
       "checkpoint", "intent", "baseline", "bindingKey", "revival", "resume", "resumeAfter", "boardPostIds",
@@ -3272,6 +3512,13 @@ function closeAttemptInput(descriptor, task, value) {
       results: clone(loop.results), recoveries: clone(loop.recoveries),
       usage: clone(loop.usage),
       metricSeries: clone(loop.metricSeries ?? task.progress), lastConfirmed: clone(invocation.lastConfirmed ?? null) }, workerOriginal) };
+}
+function workerGateProducer(descriptor) {
+  const key = descriptor.key, runId = descriptor.launch.runId;
+  return descriptor.correction?.binding ?? {key, runId};
+}
+function workerGateProducerFromReference({key, runId, lineage}) {
+  return {key, runId, lineage: clone(lineage)};
 }
 function storedWorkerCloseInput(position, worker, input, operation = "close", history) {
   return { operation, root: position.root, invocation: position.invocation,
@@ -3543,18 +3790,19 @@ When repairing, review the whole slot delta and verify every prior blocking find
 Report conflict when expectedResult requires a spec exclusion. No unrelated improvements.
 Finish with structured_output.`;
     return ["reviewer", "synthesis"].reduce((previous, stage) => previous.then(() => {
-      const childKey = `${generationKey(descriptor.key, `task-${stage}`)}.task-${stage}`;
+      const logicalKey = `${generationKey(descriptor.key, `task-${stage}`)}.task-${stage}`;
       if (review[stage]) return;
       const prior = stage === "synthesis" ? review.reviewer : null;
-      return analysisDispatch([{ key: childKey, agent: pitakoReviewerAgent(childKey), context: "fresh",
+      return withAnalysisCorrection(logicalKey, (childKey, resume, correctionTask) => analysisDispatch([{ key: childKey,
+        ...(resume ? { resume } : { agent: pitakoReviewerAgent(childKey), context: "fresh",
+          model: invocation[stage === "reviewer" ? "taskReviewer" : "taskSynthesis"] }),
         cwd: config.root, label: `Task ${stage}: ${task.id}`, phase: `task-${stage}`,
-        model: invocation[stage === "reviewer" ? "taskReviewer" : "taskSynthesis"],
         output: `${childKey}.json`, outputMode: "file-only", reads: false, progress: false,
         skill: ["verify-behavior", "ponytail", "ponytail-review", "rust-best-practices", "rust-review", "scope-discipline"], outputSchema: taskReviewSchema,
-        task: brief + (prior ? `\nStrict synthesis: read the reviewer original by path ${prior.path}
+        task: correctionTask ?? (brief + (prior ? `\nStrict synthesis: read the reviewer original by path ${prior.path}
 (canonical digest ${prior.digest}); re-check every finding against source and rescore independently.
-Admit only if all three scores >=9 and no introduced or task-outcome finding blocks.` : ""),
-      }]).then(([result]) => {
+Admit only if all three scores >=9 and no introduced or task-outcome finding blocks.` : "")),
+      }]).then(([result]) => result), (childKey, result) => {
         if (!result?.ok || !result.structuredOutput) {
           loop.halt = taskReviewModelHalt(childKey, result, invocation);
           return save().then(() => { throw new Error(loop.halt.reason); });
@@ -3577,11 +3825,11 @@ function checkpointIntegrityHalt(observed, ref) {
     ref: { key: ref.key, runId: ref.runId, agent: ref.agent }, originalDigest: canonicalDigest(clone(observed)) };
 }
 // Only the active root can turn the settled result and its saved gates into a seal.
-function sealAndAdmit(result, descriptor, task, recoveryRef, statusRef) {
+function sealAndAdmit(result, descriptor, task, recoveryRef, statusRef, rejection) {
   if (loop.attempt.stage === "result") throw new Error("Duplicate attempt admission rejected.");
   // Replay must check the observed native reference before any close or review.
   let structural;
-  try { structural = workerValue(result, descriptor, task, statusRef); } catch (error) {
+  try { structural = rejection ? {rejection} : workerValue(result, descriptor, task, statusRef); } catch (error) {
     if (!error?.reportRejection) throw error;
     structural = { rejection: String(error.message) };
   }
@@ -3692,6 +3940,13 @@ function sealAndAdmit(result, descriptor, task, recoveryRef, statusRef) {
       throw nativeBarrier("Invalid captured path count.", ref);
     const fields = Object.keys(observed).filter(field => field !== "capturedPaths").sort().join(",");
     const baseFields = "candidate,kind,outcome,v";
+    const rejectionBaseline = descriptor.correction?.rejectionBaseline;
+    if (rejectionBaseline && observed.outcome !== "mismatch" &&
+        (observed.outcome !== "observed" || !same(candidate(observed.candidate), rejectionBaseline))) {
+      const reason = `Worker report rejected: ${structural.rejection}; the pre-correction checkout is not verified.`;
+      loop.halt = {status: "blocked", code: "checkpoint-integrity", reason};
+      return save().then(() => { throw new Error(reason); });
+    }
     if (observed.outcome === "open") {
       if (fields !== "candidate,kind,outcome,paths,v" || !Array.isArray(observed.paths) ||
           !observed.paths.length || observed.paths.length > 10 || !observed.paths.every(text))
@@ -3904,7 +4159,7 @@ function loopArchive(frozen) {
     "recoveries", "analysisCalls", "review", "integratedReview", "compliance", "candidate", "usage", "retired", "analysisGenerations"]) {
     const value = field === "results" ? loopResults()
       : field === "analysisCalls" ? loop.analysisCalls?.map(call =>
-        /\.task-(?:reviewer|synthesis)$/.test(call.key) && call.stage === "receipt" && call.ref.runId
+        executeAnalysisSlot(call.key)?.role.startsWith("task-") && call.stage === "receipt" && call.ref.runId
           // The unit links the exact originals. Debug paths and observation-only
           // metadata from native status must not alter replayed archive bytes.
           ? { key: call.key, stage: call.stage, ref: { key: call.key, agent: call.ref.agent, runId: call.ref.runId } }
@@ -4106,7 +4361,7 @@ function finishBudgetExhaustion() {
       key: loop.attempt.key, worker: loop.attempt.launch?.runId ?? null,
       gate: loop.attempt.gate?.stage === "receipt" ? loop.attempt.gate.key : null,
       delta: loop.attempt.delta?.stage === "receipt" ? loop.attempt.delta.key : null,
-      analyses: (loop.analysisCalls ?? []).filter(call => /\.task-(reviewer|synthesis)$/.test(call.key) &&
+      analyses: (loop.analysisCalls ?? []).filter(call => executeAnalysisSlot(call.key)?.role.startsWith("task-") &&
         call.stage === "receipt" && call.ref.runId).map(call => call.ref.runId),
     } : null };
   const progress = canonicalDigest(marker);
@@ -4170,9 +4425,14 @@ function finish(status, reason, drained = false) {
     loopReport: loop ? loopReport(status === "partial" && loop.outcome === "gaps" && !persistenceFailed ? "gaps" : status, reason) : null,
     actionRequired: ["complete", "budget-exhausted"].includes(status) ? "none" : reason,
     action: action(status, reason),
+    ...(!persistenceFailed && loop?.halt?.code === "validation-exhausted" ? validationDisposition(loop.halt) : {}),
     publication: "not performed by workflow", references, cancelledScope: cancelledScope(),
     originalProblem: originalProblem(),
   };
+}
+function validationDisposition(halt) {
+  return { code: halt.code, ...(!halt.ref.key.endsWith(".c2") ?
+    { validationRetry: { haltDigest: canonicalDigest(clone(halt)) } } : {}) };
 }
 function continuationBudgetHalt(cursor, stage, reason) {
   return { stage, reason, digest: canonicalDigest({ action: clone(cursor.action), stage, reason }) };
@@ -4248,7 +4508,7 @@ function nextWorkerAttempt(task) {
   if (repair) Object.assign(revival, { decision: "fresh", code: "task-review-repair" });
   loop.attempt = { taskId: task.id, index: loop.cursor, number: previous.attempt + 1,
     timeoutMs: effectiveTimeouts().workerMs,
-    revival, ...(revival.decision === "resume" && !repair ? { resume: source.launch.runId,
+    revival, ...(revival.decision === "resume" && !repair ? { resume: source.correction?.producer.runId ?? source.launch.runId,
       bindingKey: source.bindingKey ?? source.key, resumeAfter: source.gate.receipt.after,
       boardPostIds: source.boardPostIds ?? [] } : {}),
     key: `${key}.l${loop.number}.t${loop.cursor + 1}.a${previous.attempt + 1}`,
@@ -4263,10 +4523,11 @@ function restoreClosedWorkerValue(packet) {
   if (worker?.value && !Object.hasOwn(worker, "valueRef")) return worker.value;
   const ref = worker?.valueRef;
   const source = retainedBaselineHistory?.closedWorker;
+  const producer = workerAttemptProducer(worker?.reference);
   if (!source || !ref || Object.hasOwn(worker, "value") || !same(source.ref, ref) ||
       ref.seq !== packet.ref.seq || ref.digest !== packet.ref.digest ||
       !same(source.reference, worker.reference) ||
-      worker.reference.key !== packet.attempt.key || worker.reference.runId !== packet.attempt.launch?.runId ||
+      producer?.key !== packet.attempt.key || producer.runId !== packet.attempt.launch?.runId ||
       canonicalDigest(source.value) !== ref.contentDigest)
     throw new StoreError("execute-continuation-integrity", "Missing or changed execute closed worker decision.");
   return clone(source.value);
@@ -4294,8 +4555,12 @@ function restoreCloseContinuation(packet) {
   currentCandidate = candidate(packet.gate.receipt.after);
   for (const body of packet.drained) compactSealedAttempts(body);
   const source = loop.attempt;
-  admitWorker({ ...clone(source.launch), ok: true, structuredOutput: workerValue },
-    source, task, undefined, source.launch.runId, packet.seal);
+  const producer = packet.worker.reference.lineage ? {
+    key: packet.worker.reference.key, runId: packet.worker.reference.runId, agent: "pitako.worker",
+  } : source.launch;
+  if (producer !== source.launch) source.correction = {producer, binding: workerGateProducerFromReference(packet.worker.reference)};
+  admitWorker({ ...clone(producer), ok: true, structuredOutput: workerValue },
+    source, task, undefined, producer.runId, packet.seal);
   if (invocation.sealPending) queueSeal(invocation.sealPending);
   nextWorkerAttempt(task);
   const regenerated = loop.attempt;
@@ -4357,7 +4622,7 @@ function validateClosingProjection(published, context) {
 }
 function replayClosingCursor(cursor, keyObservedAgent) {
   const checkoutKey = `${key}.l${cursor.loop.number}.checkout`;
-  const synthesis = cursor.action.key.endsWith(".director-synthesis");
+  const synthesis = reviewSlot(cursor.action.key)?.logicalKey.endsWith(".director-synthesis");
   let inspection;
   function verifyClosingAnalysisAgent(agent) {
     const { key, runId } = cursor.action;
@@ -4405,7 +4670,7 @@ function replayClosingCursor(cursor, keyObservedAgent) {
     // while the producer is still visible but its settlement cannot be proved.
     const action = cursor.action;
     if (cursor.budget.rejectedKeys.includes(canonicalDigest(action.key))) {
-      const producer = cursor.review?.slots.findLast(slot => slot.key.endsWith(".director-synthesis") && slot.runId);
+      const producer = cursor.review?.slots.findLast(slot => reviewSlot(slot.key)?.logicalKey.endsWith(".director-synthesis") && slot.runId);
       if (producer) return replayFinalReview({ ...cursor,
         action: { ...action, key: producer.key, runId: producer.runId } });
     }
@@ -4419,7 +4684,7 @@ function replayClosingCursor(cursor, keyObservedAgent) {
       throw new Error(`Closing replay lacks exact compliance evidence for ${action.key}.`);
     });
   }
-  return host(config.inspections[0]).then(observation => {
+  return Promise.resolve(replayAdmissionObservation ?? host(config.inspections[0])).then(observation => {
     inspection = observation;
     if (inspection.error) throw new Error(inspection.error);
     if (!matchesCursorRequest(cursor)) throw new Error("Closing replay admission integrity mismatch.");
@@ -4465,6 +4730,10 @@ function replayClosingCursor(cursor, keyObservedAgent) {
         const { key, runId } = cursor.action;
         const ref = { key, runId };
         verifyClosingAnalysisAgent(status?.agent);
+        if (!executeAnalysisSlot(key)?.correction && analysisInvalidHint(cursor, status)) {
+          replayAdmissionObservation = inspection;
+          return replayAnalysisCorrection(cursor);
+        }
         if (status?.structuredOutput?.status !== "blocked" &&
             !config.recovery?.originals?.some(original =>
               original.key === key && original.runId === runId && original.structuredOutput?.status === "blocked"))
@@ -4516,7 +4785,7 @@ function restoreClosingCursor(cursor, receipt, checkoutKey, observed) {
   let reviewSynthesis;
   if (body.review?.verdict === "material-gaps") {
     const synthesis = body.integratedReview?.originals.at(-1);
-    if (!synthesis?.key.endsWith(".director-synthesis"))
+    if (!reviewSlot(synthesis?.key)?.logicalKey.endsWith(".director-synthesis"))
       throw new Error("Closing replay lacks the bound review synthesis original.");
     reviewSynthesis = { key: synthesis.key, path: synthesis.path, sha256: synthesis.sha256 };
   }
@@ -4558,7 +4827,7 @@ function replayTaskReviewHalt(cursor) {
   return host(config.inspections[0]).then(observation => {
     replayAdmissionObservation = observation;
     const captured = capture(observation);
-    const base = cursor.action.key.replace(/\.task-(reviewer|synthesis)$/, "");
+    const base = executeAnalysisSlot(cursor.action.key).base;
     const original = captured.metadata.retainedAnalyses.find(item => item.key === `${base}.seal` ||
       item.key.startsWith(`${base}.seal.r`));
     if (!original?.sealer && cursor.halt.stage === "native-barrier") {
@@ -4770,7 +5039,7 @@ function replayFinalGateTimeout(cursor) {
 const reviewerRenewalCauses = ["stopped", "interrupted", "native permission denial"];
 function reviewerTimeoutAction(action) {
   return action.kind === "launched" && action.role === "reviewer" &&
-    /\.(?:task-(?:reviewer|synthesis)|demand-observation)$/.test(action.key);
+    (executeAnalysisSlot(action.key)?.role.startsWith("task-") || action.key.endsWith(".demand-observation"));
 }
 function observeReviewerTimeoutStatus(runId) {
   return observeStatus(runId, true, message => Object.assign(new Error(message), {
@@ -4887,9 +5156,9 @@ function replayReviewerTimeout(cursor) {
         restored.loop.analysisGenerations = {};
         for (const slot of cursor.review?.slots ?? []) {
           if (slot.phase !== "reviewer") continue;
-          const stage = slot.key.endsWith(".task-synthesis") ? "synthesis" : "reviewer";
-          restored.loop.analysisGenerations[`${worker.key}.task-${stage}`] =
-            Number(slot.key.match(/\.g([23])\.task-/)?.[1] ?? 1);
+          const logical = executeAnalysisSlot(slot.key);
+          const stage = logical.role === "task-synthesis" ? "synthesis" : "reviewer";
+          restored.loop.analysisGenerations[`${worker.key}.${logical.role}`] = logical.generation;
           if (slot.key === call.key) continue;
           const original = captured.metadata.retainedAnalyses.find(item =>
             item.key === slot.key && item.runId === slot.runId);
@@ -4993,7 +5262,8 @@ function replayLoopIO(childKey, input, timeoutMs, maxRetries = 2) {
     const currentKey = retry ? `${childKey.replace(/\.r\d+$/, "")}.r${Number(childKey.match(/\.r(\d+)$/)?.[1] ?? 0) + retry}` : childKey;
     const request = typeof input === "function" ? input(currentKey) : input;
     return retainNativeCall(runs.all([loopIORequest(currentKey, request, timeoutMs)])).then(([result]) => {
-      const cause = barrier(result, currentKey);
+      const cause = request.operation === "selection" && request.refs?.director
+        ? analysisBarrier(result, currentKey) : barrier(result, currentKey);
       const last = result.output?.trim().split("\n").at(-1);
       let receipt;
       try { if (last && utf8Bytes(last) <= EXECUTE_TRANSPORT_MAX) receipt = JSON.parse(last); } catch (_) { /* Native errors need not be JSON. */ }
@@ -5055,17 +5325,50 @@ function replayInitialAdvance({ storeId, input }, previous) {
 }
 function isCurrentDirector(cursor, ref) {
   const directorKey = `${key}.l${cursor.loop?.number}.director`;
-  return ref.role === "execution-director" && (ref.key === directorKey || ref.key === `${directorKey}.d1`);
+  return ref.role === "execution-director" && ["", ".c1", ".d1", ".c2"].some(suffix => ref.key === directorKey + suffix);
 }
 function boundInspectorDirector(cursor) {
   return cursor.inFlight.findLast(ref => isCurrentDirector(cursor, ref));
 }
+function directorSelectionReplayInput(cursor, ref, validationOnly, inspector, validationDigest) {
+  return {
+    operation: "selection", root: cursor.root, invocation: cursor.invocation, key: directorSelectionKey(ref.key),
+    storeId: cursor.storeId, scope: `exec:${cursor.invocation}.e${cursor.epoch}`, expectedHead: cursor.head,
+    refs: { input: cursor.action.input, director: { ...ref,
+      ...(validationOnly ? { validationOnly: true } : {}),
+      ...(validationDigest ? { validationDigest } : {}) },
+      loop: cursor.loop.number, consumedLoops: cursor.budget.consumedLoops, backlogDigest: cursor.backlogDigest,
+      reviewerMs: cursor.timeouts.reviewerMs,
+      ...(inspector ? { inspector } : {}),
+      ...(cursor.budget.consumedLoops === cursor.budget.maxCycles ? { spec: config.preliminary.content } : {}) },
+  };
+}
+function checkDirectorValidationPublisher(result) {
+  const agent = pitakoLoopAgent("selection");
+  if (result.agent !== agent || result.results.some(item => item.agent !== undefined && item.agent !== agent))
+    throw new Error("Director rejection publisher identity mismatch.");
+}
+function observeDirectorValidationPublishers() {
+  return Promise.all((config.recovery?.validationPublishers ?? []).map(ref =>
+    observeStatus(ref.runId, true).then(observed => {
+      const cause = analysisBarrier(observed, ref.runId);
+      if (cause || nativeTimeout(observed)) throw nativeBarrier(cause ?? "timeout", ref);
+      const managed = managementAnalysisState(observed, ref);
+      if ((observed?.runId ? observed.runId !== ref.runId : !managed) ||
+          observed?.key && ![ref.key, ref.runId].includes(observed.key) ||
+          observed?.agent && pitakoAgentFamily(observed.agent) !== "loop-io" ||
+          !["complete", "completed", "failed"].includes(observed?.state ?? managed))
+        throw new Error(`Director validation publisher lacks exact terminal settlement for ${ref.key}.`);
+    })));
+}
 function replayDirectorSelection(cursor, inspection, observedDirector) {
+  if (cursor.halt?.stage === "validation-exhausted" && !matchesCursorRequest(cursor))
+    throw new Error("Director validation halt admission integrity mismatch.");
   const action = inspection ? boundInspectorDirector(cursor) : cursor.action;
   if (!action) throw new Error("Inspector selection replay lacks its bound director.");
   const ref = { key: action.key, runId: action.runId };
   return (observedDirector ? Promise.resolve(observedDirector) : observeStatus(ref.runId, true)).then(observed => {
-    const cause = analysisBarrier(observed, ref.runId);
+    const cause = analysisBarrier(observed, ref.runId) ?? (nativeTimeout(observed) ? "timeout" : null);
     if (cause) throw nativeBarrier(cause, ref);
     if (observed?.runId !== ref.runId && !managementAnalysisState(observed, ref) ||
         observed?.key && ![ref.key, ref.runId].includes(observed.key) ||
@@ -5073,6 +5376,7 @@ function replayDirectorSelection(cursor, inspection, observedDirector) {
       throw new Error("Selection replay awaits its exact settled director.");
     return inspection?.observation ?? host(config.inspections[0]);
   }).then(observation => {
+    if (observation.error) throw new Error(observation.error);
     if (!observation.storeFailure && !config.preliminaryStoreFailure) return observation;
     const failure = observation.storeFailure ?? config.preliminaryStoreFailure;
     if (failure.code === EXECUTE_CONTINUATION_INCOMPATIBLE || isContinuationBudgetCode(failure.code))
@@ -5092,7 +5396,8 @@ function replayDirectorSelection(cursor, inspection, observedDirector) {
     capture(observation, { ...config, preliminaryStoreFailure: undefined });
     replayAdmissionObservation = observation;
     const { packet, digest } = observation.selectionRecovery ?? {};
-    const selectionKey = action.key.replace(/\.director(?=\.d1$|$)/, ".selectionIO");
+    const selectionKey = directorSelectionKey(action.key);
+    const validationOnly = cursor.halt?.stage === "validation-exhausted";
     if (packet && (canonicalDigest({ packet, cursorHead: clone(cursor.head), director: action.runId }) !== digest ||
         packet.key !== selectionKey || packet.head?.seq <= cursor.head.seq))
       throw new Error("Selection replay differs from its exact committed result.");
@@ -5101,7 +5406,8 @@ function replayDirectorSelection(cursor, inspection, observedDirector) {
     const input = committedIntentReference(packet?.input ?? advance, head);
     const producer = cursor.inFlight.findLast(item => item.role === "loop-io" &&
       item.key.replace(/\.r\d+$/, "") === selectionKey) ?? { key: selectionKey };
-    return observeStatus(producer.runId ?? producer.key, true).then(selected => {
+    // A committed marker does not prove that its publisher settled before a cut.
+    return observeDirectorValidationPublishers().then(() => observeStatus(producer.runId ?? producer.key, true)).then(selected => {
       const selectionBarrier = analysisBarrier(selected, producer.runId ?? producer.key);
       if (selectionBarrier) throw nativeBarrier(selectionBarrier, producer);
       if (producer.runId && selected?.runId !== producer.runId && !managementAnalysisState(selected, producer) ||
@@ -5114,7 +5420,7 @@ function replayDirectorSelection(cursor, inspection, observedDirector) {
       const unimpeded = { ...cursor, inFlight: cursor.inFlight.filter(item =>
         item.key !== producer.key && item.key !== ref.key), halt: null };
       function pendingDrain(drainKey, head, input) {
-        if (drainKey.replace(/\.finishDrain(?:\.v[1-9]\d*)?$/, ".selectionIO") !== selectionKey.replace(/\.d1$/, "") ||
+        if (drainKey.replace(/\.finishDrain(?:\.v[1-9]\d*)?$/, ".selectionIO") !== selectionKey.replace(/\.(?:d1|c2)$/, "") ||
             input.seq !== head.seq || input.digest !== head.hash || cursor.budget.consumedLoops !== cursor.budget.maxCycles)
           throw new Error("Selection rejection replay differs from its committed drain.");
         const pending = { ...unimpeded, head, loop: { ...cursor.loop, outcome: "gaps" },
@@ -5124,19 +5430,16 @@ function replayDirectorSelection(cursor, inspection, observedDirector) {
       }
       if (packet?.drainKey) return pendingDrain(packet.drainKey, head, input);
       const retry = Number(producer.key.match(/\.r(\d+)$/)?.[1] ?? 0) + 1;
-      const retryKey = `${selectionKey}.r${retry}`;
-      return observeStatus(retryKey, true).then(retryStatus => {
-        const retryBarrier = analysisBarrier(retryStatus, retryKey);
-        if (retryBarrier) throw nativeBarrier(retryBarrier, { key: retryKey, runId: retryStatus.runId });
-        return replayLoopIO(retryKey, {
-          operation: "selection", root: cursor.root, invocation: cursor.invocation, key: selectionKey,
-          storeId: cursor.storeId, scope: `exec:${cursor.invocation}.e${cursor.epoch}`, expectedHead: cursor.head,
-          refs: { input: advance, director: ref, loop: cursor.loop.number,
-            consumedLoops: cursor.budget.consumedLoops, backlogDigest: cursor.backlogDigest,
-            reviewerMs: cursor.timeouts.reviewerMs,
-            ...(inspection ? { inspector: inspection.ref } : {}),
-            ...(cursor.budget.consumedLoops === cursor.budget.maxCycles ? { spec: config.preliminary.content } : {}) },
-        }).then(({ receipt }) => admitReceipt(receipt), error => {
+      const replayKey = validationOnly ? `${ref.key}.validation-replay` :
+        `${selectionKey}${ref.key.endsWith(".c1") ? ".c1" : ""}.r${retry}`;
+      return observeStatus(replayKey, true).then(retryStatus => {
+        const retryBarrier = analysisBarrier(retryStatus, replayKey);
+        if (retryBarrier) throw nativeBarrier(retryBarrier, { key: replayKey, runId: retryStatus.runId });
+        return replayLoopIO(replayKey,
+          directorSelectionReplayInput(cursor, ref, validationOnly, inspection?.ref)).then(({ receipt, result }) => {
+          if (receipt.selectionFailure?.validationRejection) checkDirectorValidationPublisher(result);
+          return admitReceipt(receipt);
+        }, error => {
           const drain = !packet && error.rejectedDrain;
           if (!drain || drain.storeId !== cursor.storeId || drain.head?.seq <= head.seq) throw error;
           return pendingDrain(drain.key, drain.head, committedIntentReference({ seq: drain.head.seq, digest: drain.head.hash }, drain.head));
@@ -5145,24 +5448,49 @@ function replayDirectorSelection(cursor, inspection, observedDirector) {
 
       function admitReceipt(receipt) {
         if (!packet && receipt.selectionFailure) {
-          const { plan, reason, replayRejected, usage, requestObservation, analysisCalls, previous } = receipt.selectionFailure;
-          if (receipt.head?.seq > cursor.head.seq || !same(receipt.P?.control.operation?.input, advance) ||
+          const { plan, reason, replayRejected, usage, requestObservation, analysisCalls, previous, validationRejection } = receipt.selectionFailure;
+          if (!validationRejection && receipt.head?.seq > cursor.head.seq ||
+              validationOnly && !same(receipt.head, cursor.head) ||
+              !same(receipt.P?.control.operation?.input, advance) ||
               plan?.ref.key !== ref.key || plan.ref.runId !== ref.runId)
             throw new Error("Selection rejection replay differs from its advance and director.");
+          if (validationOnly) {
+            if (!validationRejection) throw new Error("Director validation halt lacks its rejected original.");
+            const halt = directorValidationHalt(cursor, validationRejection);
+            if (canonicalDigest(clone(halt)) !== cursor.halt.digest)
+              throw new Error("Director validation halt digest integrity mismatch.");
+            if (!config.validationRetry) return { retainedValidationHalt: halt };
+            if (config.validationRetry.haltDigest !== cursor.halt.digest)
+              throw new Error("validationRetry does not name the current validation-exhausted halt.");
+            return checkExecuteValidation(cursor, ref, { retry: true }).then(({ head }) =>
+              replayCursorAdmission({ ...unimpeded, action: { kind: "pending", op: "advance",
+                opKey: receipt.P.control.operation.key, input: advance } }, receipt).then(restored => {
+                restored.head = head;
+                storeProjection.head = head;
+                restored.requestObservation = requestObservation;
+                Object.assign(restored.loop, { directorValidationRetry: validationRejection, usage, analysisCalls,
+                  recoveries: receipt.selectionFailure.recoveries ?? [],
+                  ...(plan.directorCorrection ? { directorCorrection: plan.directorCorrection } : {}) });
+                restored.recoverySeq = lastRecoverySequence(restored.loop.recoveries);
+                config.validationRetry = undefined;
+                return restored;
+              }));
+          }
           inFlight.delete(producer.key);
           inFlight.delete(ref.key);
           return replayCursorAdmission({ ...unimpeded, action: {
             kind: "pending", op: "advance", opKey: receipt.P.control.operation.key, input: advance,
           } }, receipt).then(restored => {
-            restored.head = cursor.head;
+            restored.head = validationRejection ? receipt.head : cursor.head;
             restored.requestObservation = requestObservation;
             Object.assign(restored.loop, { plan, usage, analysisCalls, recoveries: receipt.selectionFailure.recoveries ?? [],
               ...(previous ? { directorRetry: previous } : {}),
-              replayedSelectionFailure: { reason, replayRejected, local: receipt.selectionFailure.local === true } });
+              ...(plan.directorCorrection ? { directorCorrection: plan.directorCorrection } : {}),
+              ...(validationRejection ? { replayedDirectorValidation: validationRejection } :
+                { replayedSelectionFailure: { reason, replayRejected, local: receipt.selectionFailure.local === true } }) });
             if (receipt.selectionFailure.local) {
               dispatchedAction = clone(cursor.action);
-              restored.recoverySeq = Math.max(restored.recoverySeq, ...restored.loop.recoveries.map(recovery =>
-                Number(recovery.ref.key.match(/\.recover(\d+)$/)?.[1] ?? 0)));
+              restored.recoverySeq = Math.max(restored.recoverySeq, lastRecoverySequence(restored.loop.recoveries));
               for (const field of ["retired", "analysisGenerations"])
                 if (receipt.selectionFailure[field]) restored.loop[field] = receipt.selectionFailure[field];
               const demand = analysisCalls?.findLast(call => call.key.endsWith(".demand-observation") && !call.barrier);
@@ -5171,7 +5499,7 @@ function replayDirectorSelection(cursor, inspection, observedDirector) {
             return restored;
           });
         }
-        if (packet && (!same(receipt.head, head) || !same(receipt.P?.control.operation?.input, input)) ||
+        if (validationOnly || packet && (!same(receipt.head, head) || !same(receipt.P?.control.operation?.input, input)) ||
             !packet && receipt.head?.seq <= head.seq ||
             !same(receipt.P?.prompt.execution?.plan?.ref && {
               key: receipt.P.prompt.execution.plan.ref.key, runId: receipt.P.prompt.execution.plan.ref.runId,
@@ -5477,7 +5805,7 @@ function replayDemandObservation(cursor) {
   });
 }
 
-function replayFinalReview(cursor) {
+function replayFinalReview(cursor, validation) {
   if (!matchesCursorRequest(cursor)) throw new Error("Final review replay admission integrity mismatch.");
   const request = finalReviewRequest(cursor);
   const { key: synthesisKey, runId } = cursor.action;
@@ -5497,7 +5825,8 @@ function replayFinalReview(cursor) {
     const { head, P } = receipt, admission = P?.prompt.admission;
     const gate = P?.prompt.closingSeed?.body.finalAttempt.gate;
     if (!admission || !gate || receipt.storeId !== cursor.storeId ||
-        ![head, { seq: gate.record.seq, hash: gate.record.digest }].some(pos => same(pos, cursor.head)) ||
+        !validation && ![head, receipt.reviewAnchor, { seq: gate.record.seq, hash: gate.record.digest }]
+          .some(pos => pos && same(pos, cursor.head)) ||
         canonicalDigest(admission.association) !== cursor.associationDigest ||
         admission.admissionBinding !== cursor.admissionBinding ||
         !same(P.control.operation?.input, cursor.action.input))
@@ -5508,8 +5837,9 @@ function replayFinalReview(cursor) {
     const checkout = candidate(receipt.checkout);
     if (!same(candidate(gate.receipt.after), checkout))
       throw new Error("Final review replay checkout differs from final acceptance.");
-    storeProjection = { head, P };
-    dispatchedAction = clone(cursor.action);
+    const restoredHead = validation?.head ?? head;
+    storeProjection = { head: restoredHead, P };
+    dispatchedAction = clone(validation?.action ?? cursor.action);
     return {
       version: config.stateVersion, association: admission.association, admissionBinding: admission.admissionBinding,
       amendments: admission.amendments, revivalContextPeak: admission.revivalContextPeak,
@@ -5520,19 +5850,257 @@ function replayFinalReview(cursor) {
       requestObservation: P.control.requestObservation, lastRequestReceipt: receiptReference(receipt.selectionReference),
       receiptReference: receiptReference(receipt.selectionReference), budgetRejectedKeys: clone(cursor.budget.rejectedKeys),
       lastConfirmed: P.control.lastConfirmed, usageTotals: P.preview.usage, tasks: {}, taskFrame: null,
-      loop: { ...restored, metricSeries: gate.receipt.progress, analysisCalls: [], replayedFinalReview: true },
+      loop: { ...restored, metricSeries: gate.receipt.progress, analysisCalls: [], replayedFinalReview: true,
+        ...(validation ? { validationCorrections: { [validation.logicalKey]: validation.pending },
+          analysisGenerations: { ...(restored.analysisGenerations ?? {}), compliance: validation.generation } } : {}) },
       planRejections: P.preview.planRejections, closeReferences: P.preview.closeReferences,
       loopSummaries: P.prompt.loopSummaries ?? P.preview.loopSummaries,
       demandSources: P.prompt.demand?.sources ?? [], demandObservations: P.prompt.demand?.observations ?? [],
       excludedScope: Object.fromEntries((restored.cancelledScope ?? []).map(task => [task.id, task])),
-      root: cursor.root, epoch: cursor.epoch, head, storeId: cursor.storeId,
+      root: cursor.root, epoch: cursor.epoch, head: restoredHead, storeId: cursor.storeId,
       backlogDigest: cursor.backlogDigest, backlogPath: P.prompt.execution.backlogPath,
       boardTopicId: gate.receipt.view.topicId, currentView: gate.receipt.view, reviewReplayCheckout: checkout,
     };
   });
 }
+function analysisInvalidHint(cursor, observed) {
+  const { key, runId } = cursor.action;
+  const slot = executeAnalysisSlot(key);
+  const original = config.recovery?.originals?.find(item => item.key === key && (!runId || item.runId === runId));
+  if (original?.structuredOutputRejected ||
+      correction.isStructuredOutputRejection(observed, { key, agent: pitakoReviewerAgent(key) })) return true;
+  const result = observed?.structuredOutput ? observed : original;
+  if (!result?.structuredOutput) return false;
+  try {
+    const ref = { key, runId, path: "", digest: "" };
+    if (slot.role === "compliance") closingCompliance(result.structuredOutput, ref, result.agent, null);
+    else taskReviewProjection(result.structuredOutput, ref, false);
+  } catch (error) { return !!error.violations; }
+  return false;
+}
+function observeAnalysisValidationPublishers(key) {
+  const freshKey = `${key}.validation`;
+  const publishers = (config.recovery?.validationPublishers ?? []).filter(ref =>
+    ref.key.startsWith(freshKey) && /^(?:-replay|-retry)?(?:\.r[12])?$/.test(ref.key.slice(freshKey.length)));
+  // A committed marker may still have a running or stopped publisher.
+  if (!publishers.some(ref => ref.key === freshKey)) publishers.push({ key: freshKey });
+  return Promise.all(publishers.map(ref => {
+    const target = ref.runId ?? ref.key;
+    return observeStatus(target, true).then(observed => {
+      const cause = analysisBarrier(observed, target);
+      if (cause || nativeTimeout(observed)) throw nativeBarrier(cause ?? "timeout", ref);
+      const runId = ref.runId ?? observed?.runId;
+      if (runId && (observed?.runId ? observed.runId !== runId : !managementAnalysisState(observed, { ...ref, runId })) ||
+          observed?.key && ![ref.key, runId].includes(observed.key) ||
+          observed?.agent && pitakoAgentFamily(observed.agent) !== "loop-io" ||
+          runId && !terminalAnalysis(observed, { ...ref, runId }))
+        throw new Error("Analysis validation publisher lacks exact terminal settlement.");
+    });
+  }));
+}
+function replayAnalysisCorrection(cursor, committedAdvance) {
+  const action = cursor.action;
+  const slot = executeAnalysisSlot(action.key);
+  const { key, runId } = action;
+  const halted = cursor.halt?.stage === "validation-exhausted";
+  const retry = halted && !!config.validationRetry;
+  if (!matchesCursorRequest(cursor)) throw new Error("Validation replay admission integrity mismatch.");
+  function checkStatus(observed, id) {
+    const cause = analysisBarrier(observed, id ?? key);
+    if (cause || nativeTimeout(observed)) throw nativeBarrier(cause ?? "timeout", { key, runId: id });
+    if (observed?.runId && id && observed.runId !== id ||
+        observed?.agent && observed.agent !== pitakoReviewerAgent(key) ||
+        observed?.key && ![key, observed.runId, id].includes(observed.key))
+      throw new Error("Validation replay producer identity mismatch.");
+  }
+  return observeStatus(runId ?? key, true).then(observed => {
+    checkStatus(observed, runId);
+    return Promise.resolve(replayAdmissionObservation ?? host(config.inspections[0])).then(inspection => {
+      capture(inspection);
+      replayAdmissionObservation = inspection;
+      const retainedRun = config.recovery?.references?.find(ref => ref.key === key)?.runId;
+      const boundRun = runId ?? retainedRun ?? observed?.runId ?? null;
+      if (retainedRun && retainedRun !== boundRun)
+        throw new Error("Validation replay producer identity mismatch.");
+      checkStatus(observed, boundRun);
+      if (!boundRun) {
+        if (!slot.correction || !directorRunNotFound(observed, key) &&
+            !cursor.budget.rejectedKeys.includes(canonicalDigest(key)))
+          throw new Error("Correction dispatch is unconfirmed; no replacement dispatched.");
+        return null;
+      }
+      const ref = { key, runId: boundRun };
+      const status = observed?.runId !== boundRun && !managementAnalysisState(observed, ref)
+        ? observeStatus(boundRun, true) : observed;
+      return Promise.resolve(status).then(retained => {
+        checkStatus(retained, boundRun);
+        if (retained?.runId !== boundRun && !managementAnalysisState(retained, ref) || !terminalAnalysis(retained, ref))
+          throw new Error("Correction replay awaits exact terminal settlement.");
+        return boundRun;
+      });
+    });
+  }).then(boundRun => observeAnalysisValidationPublishers(key).then(() =>
+    checkExecuteValidation(cursor, { key, runId: boundRun },
+      { replay: true, retry, ...(!boundRun ? { next: key } : {}) })).then(receipt => admit(receipt, boundRun)));
+
+  function admit({ head, rejected, resumeLineage }, boundRun) {
+    if (!rejected) {
+      if (!slot.correction || halted || !boundRun) throw new Error("Retained rejected original is missing.");
+      return replayCursorAdmission({ ...cursor, action: { ...action, runId: boundRun } }, committedAdvance,
+        { validationVerified: true });
+    }
+    if (boundRun && slot.correction && !retry) {
+      const halt = validationHalt(slot.role, correction.renderViolations(rejected.violations), head, action.input, rejected.rejectedRef);
+      return (halted ? Promise.resolve() : persistState(stateKey, { ...cursor, head,
+        action: { ...action, runId: boundRun }, halt: { stage: halt.code, digest: canonicalDigest(halt) } }))
+        .then(() => ({ retainedValidationHalt: halt }));
+    }
+    const childKey = boundRun ? `${slot.logicalKey}.c${retry ? 2 : 1}` : key;
+    const pending = { key: childKey, rejected, resumeLineage };
+    const successor = { ...cursor, head, halt: null, action: { ...action, key: childKey, runId: null },
+      ...(slot.role.startsWith("task-") ? { review: { ...cursor.review,
+        slots: cursor.review.slots.map(ref => ref.key === key ? { ...ref, key: childKey, runId: null, digest: null } : ref) } } : {}) };
+    const synthesis = slot.role === "compliance"
+      ? cursor.review?.slots.findLast(ref => reviewSlot(ref.key)?.logicalKey.endsWith(".director-synthesis") && ref.runId) : null;
+    if (slot.role === "compliance" && !synthesis)
+      throw new Error("Compliance correction lacks its exact review synthesis.");
+    return (boundRun ? persistState(stateKey, successor) : Promise.resolve()).then(() => {
+      if (retry) config.validationRetry = undefined;
+      return synthesis ? replayFinalReview({ ...successor, action: { ...action, key: synthesis.key, runId: synthesis.runId } },
+        { ...slot, head, pending, action: successor.action }) : replayCursorAdmission(successor, committedAdvance, {
+          validationVerified: true, validationPending: { logicalKey: slot.logicalKey, pending },
+        });
+    });
+  }
+}
+function replayIntegratedReviewValidation(cursor, recovery) {
+  const {action} = cursor;
+  if (!matchesCursorRequest(cursor) || !same(recovery.gate.selectionInput, action.input))
+    throw new Error("Review correction replay admission integrity mismatch.");
+  return host(config.inspections[0]).then(observation => {
+    capture(observation); // Independently binds the host's marker, publisher and original observations.
+    if (!same(candidate(recovery.gate.receipt.after), candidate(observation.checkout)))
+      throw new Error("Review correction replay checkout differs from final acceptance.");
+    const sources = [...recovery.originals, ...recovery.publishers];
+    return Promise.all(sources.map(ref => observeStatus(ref.runId, true).then(observed => {
+      const cause = analysisBarrier(observed, ref.runId);
+      if (cause || nativeTimeout(observed)) throw nativeBarrier(cause ?? "timeout", ref);
+      if ((observed?.runId ? observed.runId !== ref.runId : !managementAnalysisState(observed, ref)) ||
+          observed?.key && ![ref.key, ref.runId].includes(observed.key) ||
+          observed?.agent && observed.agent !== ref.agent || !terminalAnalysis(observed, ref))
+        throw new Error(`Review replay lacks exact terminal settlement for ${ref.key}.`);
+    }))).then(() => {
+      const pending = new Map();
+      function queueCorrection(ref, slot) {
+        const base = recovery.rejected.find(item => item.ref.key === slot.logicalKey)?.ref;
+        if (!base) throw new Error("Review correction replay lacks its exact initial rejection.");
+        pending.set(slot.logicalKey, {key: `${slot.logicalKey}.c${slot.correction + 1}`, rejected: ref,
+          resumeLineage: slot.correction === 1 ? [base.runId, ref.runId] : [base.runId]});
+      }
+      for (const {ref} of recovery.rejected) {
+        const slot = reviewSlot(ref.key);
+        if (slot.correction === 0 || slot.correction === 1 && recovery.retries.includes(slot.logicalKey))
+          queueCorrection(ref, slot);
+      }
+      const exhausted = recovery.rejected.find(({ref}) => {
+        const slot = reviewSlot(ref.key);
+        return (slot.correction === 1 && !recovery.retries.includes(slot.logicalKey)) || slot.correction === 2;
+      });
+      const halt = exhausted && validationHalt("Review", correction.renderViolations(exhausted.ref.violations),
+        exhausted.head, action.input, exhausted.ref);
+      if (cursor.halt?.stage === "validation-exhausted" && (!halt || canonicalDigest(clone(halt)) !== cursor.halt.digest)) {
+        // A retry marker can be committed while the previous exhausted cursor is still saved.
+        const prior = recovery.rejected.find(({ref}) => ref.key === action.key);
+        const previousHalt = prior && validationHalt("Review", correction.renderViolations(prior.ref.violations),
+          prior.head, action.input, prior.ref);
+        if (!prior || !recovery.retries.includes(reviewSlot(prior.ref.key).logicalKey) ||
+            canonicalDigest(clone(previousHalt)) !== cursor.halt.digest)
+          throw new Error("Retained review validation halt digest differs.");
+      }
+      const reenter = halt && config.validationRetry && reviewSlot(exhausted.ref.key).correction === 1;
+      if (halt && !reenter) {
+        const held = {...cursor, head: recovery.head, action: {...action, key: exhausted.ref.key, runId: exhausted.ref.runId},
+          halt: {stage: halt.code, digest: canonicalDigest(clone(halt))}};
+        return (cursor.halt ? Promise.resolve() : persistState(stateKey, held)).then(() => ({retainedValidationHalt: halt}));
+      }
+      const retry = reenter ? publishReviewValidation({...cursor, head: recovery.head}, exhausted.ref,
+        {haltDigest: config.validationRetry.haltDigest}).then(receipt => {
+          queueCorrection(receipt.rejected, reviewSlot(exhausted.ref.key));
+          return receipt.head;
+        }) : Promise.resolve(recovery.head);
+      return retry.then(head => {
+        if (cursor.halt) config.validationRetry = undefined;
+        const gate = recovery.gate;
+        const restored = restoreFinalAcceptance({...cursor, head: gate.head,
+          action: {kind: "pending", op: "gate", opKey: gate.finalGate.producer.replace(/\.r\d+$/, ""), input: action.input}},
+        gate, {key: gate.finalGate.producer}, observation, action);
+        restored.head = head;
+        storeProjection.head = head;
+        restored.loop.analysisGenerations = {"final-review": cursor.review?.generation ?? 1};
+        restored.loop.reviewCorrections = Object.fromEntries(pending);
+        restored.loop.replayedEarlyReview = true;
+        restored.loop.replayedReviewAccess = recovery.reviewAccess;
+        restored.loop.analysisCalls = recovery.originals.map(result => {
+          analysisResults.set(result.key, result);
+          return {key: result.key, stage: "receipt", ref: nativeReference(result.key, result)};
+        });
+        return restored;
+      });
+    });
+  });
+}
 function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false, selectionReplay) {
   const retainedAction = cursor.action;
+  const correctionPublisher = retainedAction.kind === "pending" && retainedAction.op === "verifySelection" &&
+    /^(.*\.a\d+)\.report-(intent|o1|o2)$/.exec(retainedAction.opKey);
+  if (correctionPublisher && !cursor.halt && !cursor.hostHalt) {
+    const [, base, stage] = correctionPublisher;
+    const workers = cursor.inFlight.filter(ref => ref.role === "worker");
+    const predecessor = workers.find(ref => ref.key === base);
+    const successor = stage === "o2" && workers.find(ref => ref.key === `${base}.c1`);
+    if (!matchesCursorRequest(cursor) || !predecessor || stage === "o2" && !successor)
+      throw new Error("Worker report observation lacks its exact producer intent.");
+    return observeStatus(retainedAction.opKey, true).then(observed => {
+      const cause = analysisBarrier(observed, retainedAction.opKey);
+      if (cause || nativeTimeout(observed))
+        throw nativeBarrier(cause ?? "timeout", nativeReference(retainedAction.opKey, observed), observed);
+      if (observed?.agent && observed.agent !== "pitako.loop-verify-selection" ||
+          observed?.key && ![retainedAction.opKey, observed.runId].includes(observed.key))
+        throw new Error("Worker report observation publisher identity mismatch.");
+      const {role, key, runId} = successor || predecessor;
+      // The anchor still names the underlying selected attempt, not an observation.
+      const op = retainedBaselineHistory?.sources.some(source => source.key === base) ? "baseline" :
+        cursor.loop.attempt.number > 1 ? "close" : "selection";
+      return replayCursorAdmission({...cursor, action: {kind: "launched", op, role, key, runId,
+        input: retainedAction.input}}, committedAdvance, false, selectionReplay);
+    });
+  }
+  if (retainedAction.kind === "launched" && retainedAction.role === "worker" &&
+      /\.a\d+\.c1$/.test(retainedAction.key) && !cursor.halt && !cursor.hostHalt) {
+    const base = retainedAction.key.slice(0, -3);
+    const predecessor = cursor.inFlight.find(ref => ref.role === "worker" && ref.key === base);
+    if (!predecessor?.runId || !matchesCursorRequest(cursor))
+      throw new Error("Worker correction replay lacks its exact predecessor.");
+    return observeStatus(retainedAction.runId ?? retainedAction.key, true).then(observed => {
+      const cause = analysisBarrier(observed, retainedAction.runId ?? retainedAction.key);
+      if (cause || nativeTimeout(observed)) throw nativeBarrier(cause ?? "timeout", retainedAction, observed);
+      if (observed?.runId && retainedAction.runId && observed.runId !== retainedAction.runId ||
+          observed?.agent && observed.agent !== "pitako.worker" ||
+          observed?.key && ![retainedAction.key, retainedAction.runId, observed.runId].includes(observed.key))
+        throw new Error("Worker correction replay producer identity mismatch.");
+      return replayCursorAdmission({...cursor, action: {...retainedAction, key: base, runId: predecessor.runId}},
+        committedAdvance, {workerCorrectionAction: {ref: retainedAction, observed}}, selectionReplay);
+    });
+  }
+  if (config.recovery?.reviewValidation && retainedAction.kind === "launched" &&
+      retainedAction.role === "reviewer" && ["review", "implementation"].includes(cursor.loop?.phase))
+    return replayIntegratedReviewValidation(cursor, config.recovery.reviewValidation);
+  const analysisSlot = retainedAction.kind === "launched" && retainedAction.role === "reviewer"
+    ? executeAnalysisSlot(retainedAction.key) : null;
+  if (!cursor.hostHalt && !observedGrouped?.validationVerified && analysisSlot &&
+      (cursor.halt?.stage === "validation-exhausted" || !cursor.halt &&
+        (analysisSlot.correction || analysisInvalidHint(cursor))))
+    return replayAnalysisCorrection(cursor, committedAdvance);
   if (cursor.halt?.stage === "timeout" && retainedAction.kind === "launched" &&
       retainedAction.role === "worker" && retainedAction.op === "baseline" && retainedAction.runId &&
       !cursor.hostHalt) return host(config.inspections[0]).then(observation => {
@@ -5622,8 +6190,9 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       const { key } = retainedAction;
       return observeStatus(key, true).then(observed => {
         const runId = observed?.runId;
-        if (!text(runId) || !observed.ok || analysisBarrier(observed, runId) || nativeTimeout(observed) ||
-            !(observed.structuredOutput || analysisSettled(observed, { key, runId })))
+      if (!text(runId) || analysisBarrier(observed, runId) || nativeTimeout(observed) ||
+            !(observed.ok && (observed.structuredOutput || analysisSettled(observed, { key, runId })) ||
+              correction.isStructuredOutputRejection(observed, {key, agent: "pitako.worker"})))
           return { retainedDispatchHalt: halt };
         if (observed.key && ![key, runId].includes(observed.key) ||
             observed.agent && observed.agent !== "pitako.worker")
@@ -5635,7 +6204,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
     return Promise.resolve({ retainedDispatchHalt: halt });
   }
   if (cursor.halt?.stage === "task-review-model" && retainedAction.kind === "launched" &&
-      retainedAction.role === "reviewer" && retainedAction.runId && /\.task-(reviewer|synthesis)$/.test(retainedAction.key)) {
+      retainedAction.role === "reviewer" && retainedAction.runId && analysisSlot?.role.startsWith("task-")) {
     if (!matchesCursorRequest(cursor)) throw new Error("Retained task review admission integrity mismatch.");
     const { key, runId } = retainedAction;
     return host(config.inspections[0]).then(observation => {
@@ -5657,7 +6226,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
     const rebuild = retainedAction.role === "worker" ? workerInterruptionHalt :
       retainedAction.role === "execution-director" ? directorInterruptionHalt : null;
     if (rebuild) return replayNativeInterruption(cursor, retainedAction, rebuild);
-    if (retainedAction.role === "reviewer" && !/\.task-(reviewer|synthesis)$/.test(retainedAction.key))
+    if (retainedAction.role === "reviewer" && !analysisSlot?.role.startsWith("task-"))
       return replayNativeInterruption(cursor, retainedAction, closingInterruptionHalt);
   }
   if (!selectionReplay && retainedAction.kind === "launched" && retainedAction.role === "execution-inspector" &&
@@ -5714,7 +6283,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       // Use the launch's committed advance ref, including a previous loop's nextAdvance.
       return replayCursorAdmission({ ...cursor, action: { ...director, kind: "launched",
         runId: null, input: retainedAction.input } }, undefined, {
-        ...(director.key.endsWith(".d1") ? { retryDirector: { key: director.key, runId: director.runId } } : {}),
+        ...(/\.(?:c[12]|d1)$/.test(director.key) ? { retryDirector: { key: director.key, runId: director.runId } } : {}),
       }).then(restored => {
         if (sequence <= restored.recoverySeq)
           throw new Error("Rejected inspector recovery sequence conflicts with its prior selection.");
@@ -5726,7 +6295,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
     });
   }
   if (retainedAction.kind === "launched" && retainedAction.role === "reviewer" && retainedAction.runId &&
-      (retainedAction.key.includes(".review.") || retainedAction.key.endsWith(".compliance")) &&
+      (retainedAction.key.includes(".review.") || analysisSlot?.role === "compliance") &&
       cursor.halt?.stage === "timeout" && !cursor.hostHalt) {
     const { key, runId } = retainedAction;
     return host(config.inspections[0]).then(observation => {
@@ -5738,7 +6307,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
           pitakoAgentFamily(settled.agent) !== "reviewer" || !nativeTimeout(settled) ||
           !Number.isSafeInteger(original.launchedMs) || original.launchedMs < 1 || original.launchedMs > 86400000)
         throw new Error("Final review timeout original integrity mismatch.");
-      const generation = Number(key.match(/\.g([23])\.(?:review\.|compliance$)/)?.[1] ?? 1);
+      const generation = analysisSlot?.generation ?? Number(key.match(/\.g([23])\.review\./)?.[1] ?? 1);
       const halt = analysisTimeoutHalt({ key, timeoutMs: original.launchedMs }, settled, generation);
       if (canonicalDigest(halt) !== cursor.halt.digest)
         throw new Error("Final review timeout halt digest integrity mismatch.");
@@ -5755,16 +6324,17 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         action: { kind: "pending", op: "gate", opKey, input: saved.selectionInput } },
       { ...saved, P: packet.P, storeId: packet.storeId, head: { seq: saved.finalGate.seq, hash: saved.finalGate.digest } },
       { key: saved.finalGate.producer }, observation, retainedAction);
+      restored.head = packet.head;
+      storeProjection = { head: packet.head, P: packet.P };
       const call = { key, stage: "receipt", timeout: true, timeoutMs: original.launchedMs, ref: halt.ref };
       const target = restored.loop;
       if (halt.class === "compliance") {
         const seed = packet.archiveSeed;
         if (!seed || seed.body.review.verdict !== "clear" || !same(candidate(seed.body.candidate), candidate(observation.checkout)))
           throw new Error("Compliance timeout differs from its committed review candidate.");
-        restored.head = packet.head;
-        storeProjection = { head: packet.head, P: packet.P };
         Object.assign(target, seed.body, { phase: "compliance", replayedFinalReview: true });
-        admitFinalReview({ storeId: packet.storeId, head: packet.head, P: { prompt: { closingSeed: clone(seed) } } },
+        admitFinalReview({ storeId: packet.storeId, head: packet.archiveSeedHead ?? packet.head,
+          P: { prompt: { closingSeed: clone(seed) } } },
           { storeId: cursor.storeId, invocation: cursor.invocation,
             refs: { input: seed.input, originals: seed.body.integratedReview.originals } }, target);
         target.analysisCalls.push(call);
@@ -5790,12 +6360,13 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
     });
   }
   if (retainedAction.kind === "launched" && retainedAction.role === "reviewer" && retainedAction.runId &&
-      /(?:\.review\.director-(?:prepare|synthesis)|\.compliance)$/.test(retainedAction.key) &&
+      (analysisSlot?.role === "compliance" || /\.review\.director-(?:prepare|synthesis)$/.test(reviewSlot(retainedAction.key)?.logicalKey)) &&
       cursor.halt?.stage === "semantic-block" && !cursor.hostHalt) {
     const { key, runId } = retainedAction;
     const ref = { key, runId };
-    const prepare = key.endsWith(".director-prepare");
-    const synthesis = key.endsWith(".director-synthesis");
+    const logical = reviewSlot(key)?.logicalKey;
+    const prepare = logical?.endsWith(".director-prepare");
+    const synthesis = logical?.endsWith(".director-synthesis");
     return observeStatus(runId, true).then(observed => {
       const cause = analysisBarrier(observed, runId);
       if (cause) throw nativeBarrier(cause, ref);
@@ -5807,12 +6378,14 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         const { metadata } = capture(observation);
         if (observation.binding !== cursor.admissionBinding)
           throw new Error("Retained review admission binding mismatch.");
-        const result = retainedReadOnlyOriginal(observed, ref, metadata.retainedAnalyses);
-        const value = result?.structuredOutput;
         const slot = cursor.review?.slots.find(slot => slot.key === key && slot.runId === runId);
+        const result = retainedReadOnlyOriginal(observed, ref, metadata.retainedAnalyses,
+          prepare || synthesis ? slot?.digest : undefined);
+        const value = result?.structuredOutput;
         if ((prepare || synthesis) && slot?.digest && value && canonicalDigest(clone(value)) !== slot.digest)
           throw new Error("Retained review original integrity mismatch.");
-        if (!result?.ok || result.runId !== runId || !value)
+        if (!result?.ok || result.runId !== runId || !value ||
+            !observed?.structuredOutput && observed?.runId !== runId && !analysisSettled(observed, ref))
           throw new Error(`Complete retained analysis unavailable for ${runId}; no replacement dispatched.`);
         if ((prepare || synthesis) && !slot?.digest)
           throw new Error(`No admitted original digest for ${key}; no replacement dispatched.`);
@@ -5825,7 +6398,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
           throw new Error("Retained review original integrity mismatch.");
         const disposition = { retainedSemanticHalt: halt, ref };
         if (!synthesis) return disposition;
-        const prefix = key.slice(0, -"director-synthesis".length);
+        const prefix = logical.slice(0, -"director-synthesis".length);
         const slots = cursor.review.slots.filter(slot => slot.key.startsWith(`${prefix}independent-`));
         if (!slots.length) throw new Error("Retained synthesis lacks its independent originals.");
         return Promise.all(slots.map(slot => {
@@ -5892,7 +6465,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
   }
   if (!selectionReplay && cursor.action.kind === "launched" && cursor.action.role === "execution-director" &&
       cursor.action.runId && cursor.loop?.phase === "director" && !cursor.hostHalt &&
-      (!cursor.halt || cursor.halt.stage === "recovery"))
+      (!cursor.halt || ["recovery", "validation-exhausted"].includes(cursor.halt.stage)))
     return replayDirectorSelection(cursor);
   if (!selectionReplay && !observedGrouped && retainedAction.kind === "launched" &&
       isCurrentDirector(cursor, retainedAction) && !retainedAction.runId &&
@@ -5903,7 +6476,10 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         // Select from that exact original rather than dispatching the director again.
         return replayDirectorSelection({ ...cursor, action: { ...retainedAction, runId: observed.runId } }, null, observed);
       }
-      if (retainedAction.key.endsWith(".d1"))
+      if (/\.c[12]$/.test(retainedAction.key) && !directorRunNotFound(observed, retainedAction.key) &&
+          !cursor.budget.rejectedKeys.includes(canonicalDigest(retainedAction.key)))
+        throw new Error("Director correction dispatch is unconfirmed; no replacement dispatched.");
+      if (/\.(?:c[12]|d1)$/.test(retainedAction.key))
         return replayCursorAdmission(cursor, undefined, { retryDirector: { key: retainedAction.key, runId: null } });
       return replayCursorAdmission(cursor, committedAdvance, true);
     });
@@ -5935,7 +6511,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       });
     }).then(({ receipt }) => {
       const committedKey = receipt.P?.control.operation?.key;
-      if (committedKey !== opKey && !(selectionCancellation && committedKey === `${opKey}.d1`))
+      if (committedKey !== opKey && !(selectionCancellation && [".d1", ".c2"].some(suffix => committedKey === opKey + suffix)))
         throw new Error("Selection replay differs from its committed operation.");
       return replayCursorAdmission({ ...cursor,
         action: { kind: "pending", op: "selection", opKey: committedKey, input }, loop: { ...cursor.loop, phase: "director" } },
@@ -5984,22 +6560,25 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
   // result settled. Recover the completed review rather than running the gate.
   if (cursor.action.kind === "pending" && cursor.action.op === "gate" &&
       cursor.loop?.attempt?.stage === "result" && !cursor.halt && !cursor.hostHalt) {
-    const synthesisKey = cursor.action.opKey.replace(/\.gate$/, ".task-synthesis");
-    const synthesis = cursor.review?.slots.find(slot => slot.key === synthesisKey && slot.phase === "reviewer");
+    const base = cursor.action.opKey.replace(/(?:\.g[23])?\.gate$/, "");
+    const synthesis = cursor.review?.slots.findLast(slot => {
+      const logical = executeAnalysisSlot(slot.key);
+      return logical?.base === base && logical.role === "task-synthesis" && slot.phase === "reviewer";
+    });
     if (synthesis?.runId)
       return replayCursorAdmission({ ...cursor, action: { kind: "launched", role: "reviewer",
         key: synthesis.key, runId: synthesis.runId, input: cursor.action.input } });
   }
   // A transport exception after dispatch is not an undispatched worker or a native Stop.
-  let interruptedWorker = cursor.action.kind === "launched" && cursor.action.role === "worker" &&
+  const recoveryHaltedWorker = cursor.action.kind === "launched" && cursor.action.role === "worker" &&
     cursor.halt?.stage === "recovery" &&
     !cursor.hostHalt;
+  let interruptedWorker = recoveryHaltedWorker;
   if (interruptedWorker) cursor = { ...cursor, halt: null };
   // dispatch retains a sealer here only when its native response was active.
   // Re-observe that producer before interpreting a seal file as settled work.
   const reviewSealerKey = cursor.action.kind === "launched" && cursor.action.role === "reviewer" &&
-    cursor.action.key.endsWith(".task-synthesis")
-    ? `${cursor.action.key.slice(0, -".task-synthesis".length)}.seal` : null;
+    analysisSlot?.role === "task-synthesis" ? `${analysisSlot.base}.seal` : null;
   const activeSealer = cursor.inFlight.find(ref => ref.role === "checkpoint-sealer" &&
     (ref.key === reviewSealerKey || ref.key.startsWith(`${reviewSealerKey}.r`)));
   if (activeSealer && cursor.halt?.stage === "sealer-activity" &&
@@ -6026,16 +6605,16 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
     });
   }
   if (cursor.action.kind === "launched" && cursor.action.role === "reviewer" &&
-      (cursor.action.key.endsWith(".compliance") ||
-        cursor.loop?.phase === "closing" && cursor.action.runId && cursor.action.key.endsWith(".director-synthesis")) &&
+      (executeAnalysisSlot(cursor.action.key)?.role === "compliance" ||
+      cursor.loop?.phase === "closing" && cursor.action.runId && reviewSlot(cursor.action.key)?.logicalKey.endsWith(".director-synthesis")) &&
       !cursor.halt && !cursor.hostHalt)
     return replayClosingCursor(cursor);
   if (retainedAction.kind === "launched" && retainedAction.role === "reviewer" && retainedAction.runId &&
-      retainedAction.key.endsWith(".director-synthesis") && !cursor.loop?.taskId &&
+      reviewSlot(retainedAction.key)?.logicalKey.endsWith(".director-synthesis") && !cursor.loop?.taskId &&
       ["review", "compliance"].includes(cursor.loop?.phase) && !cursor.halt && !cursor.hostHalt)
     return replayFinalReview(cursor);
   if (cursor.action.kind === "launched" && cursor.action.role === "reviewer" &&
-      /\.task-(reviewer|synthesis)$/.test(cursor.action.key) &&
+      analysisSlot?.role.startsWith("task-") &&
       ["checkpoint-integrity", "native-barrier"].includes(cursor.halt?.stage) &&
       !cursor.hostHalt)
     return replayTaskReviewHalt(cursor).then(halt => ({ retainedReviewHalt: halt }));
@@ -6043,13 +6622,15 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
     throw new Error(`Retained ${cursor.halt.stage} original integrity failure; no replay or dispatch.`);
   const reviewAction = cursor.action;
   const reviewRecovery = cursor.action.kind === "launched" && cursor.action.role === "reviewer" &&
-    /\.task-(reviewer|synthesis)$/.test(cursor.action.key) && cursor.loop?.phase === "implementation" &&
+    analysisSlot?.role.startsWith("task-") && cursor.loop?.phase === "implementation" &&
     !cursor.halt && !cursor.hostHalt;
-  const base = reviewRecovery ? cursor.action.key.replace(/\.task-(reviewer|synthesis)$/, "") : null;
+  const base = reviewRecovery ? analysisSlot.base : null;
+  const validationPending = observedGrouped?.validationPending;
   const cursorBaseline = retainedBaselineHistory?.cursorBaseline;
   const reviewedNative = new Map();
   let reviewAdmission, unadmittedReview;
-  const inspectReviewAdmission = () => reviewAdmission ??= host(config.inspections[0]).then(observation => {
+  const inspectReviewAdmission = () => reviewAdmission ??= (replayAdmissionObservation
+    ? Promise.resolve(replayAdmissionObservation) : host(config.inspections[0])).then(observation => {
     if (text(observation.error)) throw new Error(observation.error);
     checkAdmissionBinding(observation);
     // Store failures still go to the existing deterministic recovery writer.
@@ -6061,11 +6642,13 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
   });
   const verifyReviewAdmission = reviewRecovery && cursor.budget.rejectedKeys.length
     ? inspectReviewAdmission() : Promise.resolve();
-  return verifyReviewAdmission.then(() => reviewRecovery ? Promise.all((cursor.action.key.endsWith(".task-synthesis")
-      ? ["reviewer", "synthesis"] : ["reviewer"]).filter(stage =>
-        !cursor.budget.rejectedKeys.includes(canonicalDigest(`${base}.task-${stage}`))).map(stage => {
-      const ref = cursor.review?.slots.find(ref => ref.key === `${base}.task-${stage}` && ref.phase === "reviewer");
+  return verifyReviewAdmission.then(() => reviewRecovery ? Promise.all((analysisSlot.role === "task-synthesis"
+      ? ["reviewer", "synthesis"] : ["reviewer"]).map(stage => {
+      const ref = cursor.review?.slots.findLast(ref => executeAnalysisSlot(ref.key)?.role === `task-${stage}` &&
+        executeAnalysisSlot(ref.key)?.base === base && ref.phase === "reviewer");
       if (!ref) throw new Error("Missing task review recovery producer.");
+      if (ref.key === validationPending?.pending.key || cursor.budget.rejectedKeys.includes(canonicalDigest(ref.key)))
+        return null;
       function settled(observed, producer) {
         const cause = analysisBarrier(observed, producer.runId ?? producer.key);
         if (cause) throw nativeBarrier(cause, producer);
@@ -6079,6 +6662,10 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         return { key: ref.key, runId: observed.runId };
       }
       return observeStatus(ref.runId ?? ref.key, true).then(observed => {
+        if (ref.key === reviewAction.key && !observedGrouped?.validationVerified &&
+            analysisInvalidHint(cursor, observed)) {
+          return { validation: true };
+        }
         if (ref.key !== reviewAction.key || reviewAction.runId !== null || ref.runId !== null ||
             ref.digest !== null || observed?.state !== "unknown" ||
             !/(?:^|\n| failed: )(?:Async run not found\. Provide id or dir\.|Run not found\. Provide id or runId\.)$/.test(observed.output))
@@ -6099,6 +6686,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         });
       });
     })).then(refs => refs.filter(Boolean)) : Promise.resolve(null)).then(reviewRefs => {
+  if (reviewRefs?.some(ref => ref.validation)) return replayAnalysisCorrection(cursor, committedAdvance);
   if (reviewRecovery) {
     cursor = clone(cursor);
     const worker = cursor.review?.slots.find(ref => ref.key === base && ref.phase === "worker");
@@ -6162,7 +6750,20 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       }
     })
     : action.kind === "launched" && action.role === "worker" && !worker.runId
-    ? observeStatus(worker.key, true).then(observed => {
+    ? (config.recovery?.workerReport?.key === worker.key
+      ? Promise.resolve(replayAdmissionObservation ?? host(config.inspections[0])).then(observation => {
+        capture(observation);
+        replayAdmissionObservation = observation;
+        const {runId} = config.recovery.workerReport;
+        return observeStatus(runId, true).then(observed => {
+          const cause = analysisBarrier(observed, runId);
+          if (cause && cause !== "interrupted") throw nativeBarrier(cause, {key: worker.key, runId});
+          if (observed?.runId && observed.runId !== runId ||
+              observed?.key && ![worker.key, runId].includes(observed.key))
+            throw new Error("Execute worker replay producer mismatch.");
+          return {...observed, runId};
+        });
+      }) : observeStatus(worker.key, true)).then(observed => {
     const cause = barrier(observed, worker.key);
     if (cause === "interrupted" && !cursor.halt && !cursor.hostHalt) {
       assertFallbackProducer(observed, { key: worker.key });
@@ -6177,10 +6778,13 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       return;
     }
     if (cause) throw nativeBarrier(cause, worker);
-    if (text(observed?.runId) && observed.ok && !["running", "queued", "pending"].includes(observed.state)) {
+    if (text(observed?.runId) && (config.recovery?.workerReport?.runId === observed.runId ||
+        observed.ok && !["running", "queued", "pending"].includes(observed.state) ||
+        correction.isStructuredOutputRejection(observed, {key: worker.key, agent: "pitako.worker"}))) {
       if (observed.agent && observed.agent !== "pitako.worker")
         throw new Error("Execute worker replay producer mismatch.");
       worker = { ...worker, runId: observed.runId };
+      observedWorker = observed;
       inFlight.set(worker.key, { key: worker.key, runId: worker.runId, role: "worker" });
     } else if (action.op === "selection") {
       if (observed?.agent && observed.agent !== "pitako.worker" ||
@@ -6201,7 +6805,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
     worker.key === `${key}.l${cursor.loop.number}.t${cursor.loop.cursor + 1}.a${cursor.loop.attempt.number}`;
   const retryDirector = observedGrouped?.retryDirector;
   const directorLaunch = action.kind === "launched" && isCurrentDirector(cursor, action) && action.runId === null &&
-    (!action.key.endsWith(".d1") || retryDirector);
+    (!/\.(?:c[12]|d1)$/.test(action.key) || retryDirector);
   // COMMIT may have advanced the store while the cursor still names the last close.
   const committedTransition = action.kind === "pending" && action.op === "close" &&
     cursor.loop?.outcome === "gaps" && cursor.budget.consumedLoops < cursor.budget.maxCycles;
@@ -6211,10 +6815,12 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
   const transitionKey = `${key}.l${cursor.loop?.number}.nextAdvance`;
   const operation = pendingGate ? "gate" : workerLaunch || closedReceipt ? "close" : undispatchedWorker ? action.op : "advance";
   const input = reviewRecovery ? { operation: "gate", root: cursor.root, invocation: cursor.invocation,
-    key: reviewRefs.length ? `${reviewRefs.at(-1).key}.review-recovery` : `${base}.review-context-recovery`,
+    key: validationPending ? `${validationPending.pending.key}.review-recovery` :
+      reviewRefs.length ? `${reviewRefs.at(-1).key}.review-recovery` : `${base}.review-context-recovery`,
     storeId: cursor.storeId, scope: `exec:${cursor.invocation}.e${cursor.epoch}`,
     expectedHead: cursor.head, refs: { input: action.input,
-      history: retainedBaselineHistory?.cursorPredecessorBaseline ?? cursorBaseline ?? null, reviewRecovery: reviewRefs } }
+      history: retainedBaselineHistory?.cursorPredecessorBaseline ?? cursorBaseline ?? null, reviewRecovery: reviewRefs,
+      ...(validationPending ? { rejected: validationPending.pending.key } : {}) } }
     : workerLaunch ? storedWorkerCloseInput({ ...cursor, intent: cursor.loop.attempt.intent,
     gateFloorMs: cursor.timeouts.gateFloorMs }, worker, action.input, operation,
     pendingGate && cursor.loop.attempt.number === 1 ? cursorBaseline : undefined)
@@ -6230,7 +6836,13 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
   const replayKey = committedTransition ? transitionKey : directorLaunch ? `${action.key}.advance-replay` : action.opKey;
   const recoveringWorker = workerLaunch && action.kind === "launched";
   const standaloneA1Recovery = recoveringWorker && action.op === "baseline" && cursor.loop.attempt.number === 1;
-  if (recoveringWorker) input.key = `${worker.key}.recover`;
+  if (recoveringWorker) input.key = `${worker.key}.${observedGrouped?.workerCorrectionAction ? "report-recover" : "recover"}`;
+  const correctionAction = observedGrouped?.workerCorrectionAction;
+  if (recoveringWorker && correctionAction)
+    input.refs.correctionRun = correctionAction.ref.runId ?? correctionAction.observed?.runId ?? null;
+  // An unarmed crash cut can read the report, but a retained generic halt
+  // may be from before report correction and must keep its old recovery route.
+  if (recoveringWorker && !correctionAction && !recoveryHaltedWorker) input.refs.readWorkerReport = true;
   const committedCloseReplay = pendingClose && !pendingCloseReplay &&
     (observedGrouped?.committed || cursor.loop.attempt.number > 1 || closedReceipt);
   if (committedCloseReplay) input.refs.committed = true;
@@ -6278,7 +6890,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
   };
   const childKey = reviewRecovery ? `${input.key}.r1` :
     pendingCloseReplay ? `${worker.key}.pending-close-replay.r1` :
-    undispatchedWorker ? `${worker.key}.${operation}-replay.r1` : recoveringWorker ? `${worker.key}.recover.r1` :
+    undispatchedWorker ? `${worker.key}.${operation}-replay.r1` : recoveringWorker ? `${input.key}.r1` :
     committedCloseReplay ? `${action.opKey}.r${Number(observedGrouped?.key?.match(/\.r(\d+)$/)?.[1] ?? 0) + 1}` :
     workerLaunch ? `${worker.key}.${operation}` : closedReceipt ? action.opKey : `${replayKey}.r1`;
   return (committedAdvance ? Promise.resolve({ receipt: committedAdvance }) : (workerLaunch ?
@@ -6304,8 +6916,13 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         verifyCursorBaselineHistory(cursor, base ?? action.opKey.replace(/(?:\.g[23])?\.gate$/, ""));
       }
     }
-    return replayLoopIO(gate?.childKey ?? childKey, input, workerLaunch ? action.gateTimeoutMs : undefined,
-      unadmittedReview ? 0 : gate ? 2 - gate.retry : undefined);
+    const verified = retryDirector ? host(config.inspections[0]).then(observation => {
+      if (observation.error) throw new Error(observation.error);
+      capture(observation);
+      replayAdmissionObservation = observation;
+    }).then(observeDirectorValidationPublishers) : Promise.resolve();
+    return verified.then(() => replayLoopIO(gate?.childKey ?? childKey, input, workerLaunch ? action.gateTimeoutMs : undefined,
+      unadmittedReview ? 0 : gate ? 2 - gate.retry : undefined));
   })).then(({ receipt, result, childKey: replayedKey }) => {
     if (pendingGate) receipt = readTaskGateWire(receipt, receipt.gateTask?.gates ?? receipt.P?.prompt.selectedTask?.gates,
       receipt.P?.prompt.execution?.worker?.reference);
@@ -6315,10 +6932,14 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       if (operation?.operation !== "advance" || operation.key !== `${key}.l${cursor.loop.number}.nextAdvance` ||
           operation.loop !== cursor.loop.number + 1 || advance.storeId !== cursor.storeId)
         throw new Error("Task review committed advance position integrity mismatch.");
-      // Rebuild the committed transition locally; never reissue its native key with new params.
-      return replayCursorAdmission({ ...cursor, head: advance.head,
-        action: { kind: "pending", op: "advance", opKey: operation.key, input: operation.input },
-        loop: { ...cursor.loop, outcome: "gaps", attempt: null } }, advance);
+      // Verify the old review's native admission before the committed transition
+      // changes which originals the inspector can observe at the durable cursor.
+      return inspectReviewAdmission().then(observation => {
+        if (observation.storeFailure) capture(observation);
+        return replayCursorAdmission({ ...cursor, head: advance.head,
+          action: { kind: "pending", op: "advance", opKey: operation.key, input: operation.input },
+          loop: { ...cursor.loop, outcome: "gaps", attempt: null } }, advance);
+      });
     }
     const restorationBaseline = !pendingBaseline && !pendingCloseReplay && action.role === "worker" &&
       receipt.replayOperation === "baseline" &&
@@ -6401,12 +7022,15 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         admitted: true, receipt: receiptReference(receipt) } } : {}) };
     const retryContext = retryDirector && receipt.retryDirector;
     if (retryDirector) {
-      const { plan, rejection, requestObservation, ...context } = retryContext ?? {};
-      if (!same(receipt.head, cursor.head) || !text(rejection?.diagnostic) ||
+      const { plan, rejection, directorCorrection, directorValidationRetry, requestObservation, ...context } = retryContext ?? {};
+      const correcting = retryDirector.key.endsWith(".c1");
+      const humanRetry = retryDirector.key.endsWith(".c2");
+      if (!same(receipt.head, cursor.head) ||
+          (humanRetry ? !directorValidationRetry : correcting ? !directorCorrection || rejection : !text(rejection?.diagnostic)) ||
           (retryDirector.runId === null ? plan !== undefined :
             plan?.ref?.key !== retryDirector.key || plan.ref.runId !== retryDirector.runId))
         throw new Error("Director replay lacks its exact retry selection context.");
-      Object.assign(restoredLoop, context, { plan: plan ?? null, directorRetry: rejection });
+      Object.assign(restoredLoop, context, { plan: plan ?? null, directorRetry: rejection, directorCorrection, directorValidationRetry });
     }
     if (selectionReplay) Object.assign(restoredLoop, {
       plan: clone(execution.plan), usage: clone(execution.usage),
@@ -6416,14 +7040,23 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
     });
     if (workerPosition) {
       const checkpoint = execution?.checkpoint;
+      const reference = execution?.worker?.reference;
+      const producer = workerAttemptProducer(reference);
+      const reportRecovery = recoveringWorker && receipt.reportRecovery;
+      if (correctionAction && (!reportRecovery || !reportRecovery.stages?.[1] ||
+          (reportRecovery.report ? (correctionAction.ref.runId ?? correctionAction.observed?.runId ?? reportRecovery.report.runId) !==
+            reportRecovery.report.runId : correctionAction.ref.runId ||
+            !directorRunNotFound(correctionAction.observed, correctionAction.ref.key) &&
+            !cursor.budget.rejectedKeys.includes(canonicalDigest(correctionAction.ref.key)))))
+        throw new Error("Worker correction dispatch or settlement is unconfirmed.");
       const intent = committedIntentReference(reviewRecovery ? {
         seq: receipt.P.control.intent.seq, digest: receipt.P.control.intent.digest,
       } : replayedBaseline ? receipt.intent : cursor.loop.attempt.intent, receipt.head);
       if (checkpoint?.key !== worker.key || checkpoint.taskId !== cursor.loop.taskId ||
           checkpoint.attempt !== cursor.loop.attempt.number + (restorationBaseline ? 1 : 0) ||
           prepared.selected?.id !== checkpoint.taskId ||
-          !execution.plan?.ref || !undispatchedWorker && !restorationBaseline && (!execution.worker?.value ||
-          execution.worker.reference.key !== worker.key || execution.worker.reference.runId !== worker.runId))
+          !execution.plan?.ref || !undispatchedWorker && !restorationBaseline && !reportRecovery && (!execution.worker?.value ||
+          producer?.key !== worker.key || producer.runId !== worker.runId))
         throw new Error("Execute worker replay lacks its committed selection and intent.");
       const { selected, completedTasks, ...selection } = prepared;
       Object.assign(restoredLoop, {
@@ -6439,9 +7072,13 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
           ...(undispatchedWorker || restorationBaseline ? { undispatched: true, continuationRef: continuation?.attempt.continuationRef ?? null,
             foldedBaseline: { checkpoint, intent } } : {
           launch: { key: worker.key, agent: "pitako.worker", runId: worker.runId,
-            outputReference: execution.worker.reference.path },
-          received: { ok: true, agent: "pitako.worker", key: worker.key, runId: worker.runId,
-            structuredOutput: execution.worker.value },
+            ...(reference?.path ? {outputReference: reference.path} : {}) },
+          ...(reportRecovery ? {reportRecovery} : {
+            ...(reference.lineage ? {correction: {producer: {key: reference.key, runId: reference.runId, agent: "pitako.worker"},
+              binding: workerGateProducerFromReference(reference)}} : {}),
+            received: { ok: true, agent: "pitako.worker", key: reference.key, runId: reference.runId,
+              structuredOutput: execution.worker.value },
+          }),
           ...(closedPacket?.worker.knowledgeRef ? { closedKnowledge: clone(closedPacket.worker.knowledgeRef) } : {}) }),
           ...(pendingGate ? { gate: { key: action.opKey, stage: "receipt", retry: 0,
             ref: nativeReference(childKey, result),
@@ -6495,6 +7132,11 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         const originals = execution.taskReviewRecovery?.originals;
         if (!originals || originals.length !== reviewRefs.length) throw new Error("Missing recovered task review originals.");
         restoredLoop.attempt.taskReview = {};
+        if (validationPending) restoredLoop.validationCorrections = { [validationPending.logicalKey]: validationPending.pending };
+        for (const ref of cursor.review.slots) {
+          const slot = executeAnalysisSlot(ref.key);
+          if (slot?.generation > 1) (restoredLoop.analysisGenerations ??= {})[`${base}.${slot.role}`] = slot.generation;
+        }
         restoredLoop.analysisCalls = originals.map(({ reference, agent, body }, index) => {
           const observed = reviewedNative.get(reference.key);
           const producerAgent = agent ?? observed?.agent;
@@ -6527,7 +7169,8 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       }
       if (pendingCloseReplay) {
         const original = receipt.recoveredWorker;
-        if (original?.reference.key !== worker.key || original.reference.runId !== worker.runId)
+        const originalProducer = workerAttemptProducer(original?.reference);
+        if (originalProducer?.key !== worker.key || originalProducer.runId !== worker.runId)
           throw new Error("Pending close worker original integrity mismatch.");
         const id = `${original.reference.runId}:0`, reported = original.usage;
         if (!restoredLoop.usage.some(value => value.id === id)) restoredLoop.usage.push({ id,
@@ -6537,7 +7180,9 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
         Object.assign(restoredLoop.attempt, { stage: "launched", launch: { key: worker.key,
           agent: "pitako.worker", runId: worker.runId, outputReference: original.reference.path },
           boardPostIds: view.posts.map(post => post.id),
-          received: { ok: true, agent: "pitako.worker", key: worker.key, runId: worker.runId,
+          ...(original.reference.lineage ? {correction: {producer: {key: original.reference.key,
+            runId: original.reference.runId, agent: "pitako.worker"}, binding: workerGateProducerFromReference(original.reference)}} : {}),
+          received: { ok: true, agent: "pitako.worker", key: original.reference.key, runId: original.reference.runId,
             structuredOutput: original.value } });
         delete restoredLoop.attempt.undispatched;
         delete restoredLoop.attempt.close;
@@ -6554,7 +7199,8 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
           checkpoint: clone(closedPacket.checkpoint), intent: clone(closedPacket.intent) };
       }
       const consumingOp = (pendingCloseReplay ? receipt.recoveredWorker.value : execution.worker?.value)?.status === "complete" ? "gate" : "close";
-      dispatchedAction = restorationBaseline ? undefined : recoveringWorker || pendingCloseReplay ? { kind: "pending", op: consumingOp,
+      dispatchedAction = reportRecovery ? clone(correctionAction?.ref ?? action) :
+        restorationBaseline ? undefined : recoveringWorker || pendingCloseReplay ? { kind: "pending", op: consumingOp,
         opKey: `${worker.key}.${consumingOp}`, gateTimeoutMs: action.gateTimeoutMs,
         ...(consumingOp === "gate" ? { gateTimeouts: prepared.selected.gates.map(gate => gate.timeoutMs ?? 1800000),
           gateMetricMs: prepared.selected.metric ? 1800000 : 0 } : {}) }
@@ -6569,7 +7215,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       restoredFrame.reviewProjections ??= {};
       for (const { reference, body, projection = taskReviewProjection(body, reference, carried) } of execution.taskReviewRecovery.originals) {
         restoredFrame.reviewProjections[reference.key] = projection;
-        if (reference.key.endsWith(".task-synthesis")) {
+        if (executeAnalysisSlot(reference.key)?.role === "task-synthesis") {
           retainTaskReviewRepair(restoredFrame, reference, projection);
           const observed = clone(execution.taskReviewRecovery.seal);
           const retainedSealer = cursor.inFlight.find(ref => ref.role === "checkpoint-sealer" &&
@@ -6604,8 +7250,7 @@ function replayCursorAdmission(cursor, committedAdvance, observedGrouped = false
       ...(reviewRecovery ? { requestObservation: execution.taskReviewRecovery.observation?.number ??
         execution.taskReviewRecovery.requestObservation } : {}),
       budgetRejectedKeys: cursor.budget.rejectedKeys.filter(digest => digest !== canonicalDigest(replayedKey ?? childKey)),
-      sealPending: null, recoverySeq: Math.max(0, ...restoredLoop.recoveries.map(recovery =>
-        Number(recovery.ref.key.match(/\.recover(\d+)$/)?.[1] ?? 0))), lastRecoveryRef: null,
+      sealPending: null, recoverySeq: lastRecoverySequence(restoredLoop.recoveries), lastRecoveryRef: null,
       ...(receipt.P.control.finishDrain?.key.startsWith(`${key}.l${restoredLoop.number}.finishDrain`) ? {
         finishDrain: { ...clone(receipt.P.control.finishDrain), admitted: true, stage: "receipt" },
       } : {}),
@@ -6704,6 +7349,10 @@ try {
   if (!text(config.missionId) || !text(config.missionPath) || !text(config.invocation))
     return finish("blocked", "Existing native missionId and actually returned missionPath are required.");
   retainedCursor = recoveredEpochCursor ? null : await state.get(stateKey);
+  if (config.validationRetry && (retainedCursor?.invocation !== config.invocation ||
+      retainedCursor.halt?.stage !== "validation-exhausted" ||
+      config.validationRetry.haltDigest !== retainedCursor.halt.digest))
+    return finish("blocked", "validationRetry must name the current, unconsumed validation-exhausted halt.");
   if (retainedCursor?.invocation === config.invocation) {
     if (retainedCursor.version !== config.stateVersion) {
       const reason = `${EXECUTE_CONTINUATION_INCOMPATIBLE}: Retained execution created by an incompatible Pitako contract v${retainedCursor.version}. No migration or replay is supported; retained unchanged.`;
@@ -6788,7 +7437,7 @@ try {
         return { ...cursorDisposition(held, halt.status, halt.reason), loopReport: { halt } };
       }
       if (pitakoAgentFamily(error.nativeReference?.agent) === "loop-io" && error.nativeReference.runId &&
-          retainedCursor.action.kind === "pending" && ["close", "drain", "gate"].includes(retainedCursor.action.op) &&
+          retainedCursor.action.kind === "pending" && ["close", "drain", "gate", "verifySelection"].includes(retainedCursor.action.op) &&
           error.nativeReference.key.replace(/\.r\d+$/, "") === retainedCursor.action.opKey &&
           ["stopped", "interrupted", "native permission denial"].includes(error.nativeBarrier) && !retainedCursor.halt) {
         const halt = loopIOHalt(error.nativeReference, error.nativeBarrier);
@@ -6810,16 +7459,17 @@ try {
         const disposition = cursorDisposition(retainedCursor,
           error.code === "superseded" ? "partial" :
             ["stopped", "interrupted"].includes(error.nativeBarrier) ||
-              error.nativeBarrier && /\.task-(reviewer|synthesis)$/.test(error.nativeReference?.key ?? "") ? "cancelled" : "blocked",
+              error.nativeBarrier && executeAnalysisSlot(error.nativeReference?.key)?.role.startsWith("task-") ? "cancelled" : "blocked",
           String(error.message ?? error));
         return [EXECUTE_CONTINUATION_INCOMPATIBLE, "execute-continuation-integrity"].includes(error.code)
           ? { ...disposition, code: error.code } : disposition;
       }
     }
   }
-  if (invocation?.retainedReviewHalt) {
-    const halt = invocation.retainedReviewHalt;
-    return { ...cursorDisposition(retainedCursor, halt.status, halt.reason), loopReport: { halt } };
+  if (invocation?.retainedReviewHalt || invocation?.retainedValidationHalt) {
+    const halt = invocation.retainedReviewHalt ?? invocation.retainedValidationHalt;
+    return { ...cursorDisposition(retainedCursor, halt.status, halt.reason), loopReport: { halt },
+      ...(halt.code === "validation-exhausted" ? validationDisposition(halt) : {}) };
   }
   if (invocation?.retainedGateHalt || invocation?.retainedAnalysisHalt)
     return retainedTimeoutDisposition(retainedCursor, invocation.retainedGateHalt ?? invocation.retainedAnalysisHalt);
@@ -7054,7 +7704,7 @@ try {
   if (loop?.attempt?.stage === "result" && loop.attempt.result?.status === "blocked" &&
       (!loop.halt || loop.halt.code === "semantic-block"))
     retainWorkerBlock(loop.attempt.result);
-  if (["capacity", "native-dispatch", "semantic-block", "checkpoint-integrity", "task-review-model",
+  if (["capacity", "native-dispatch", "semantic-block", "checkpoint-integrity", "task-review-model", "validation-exhausted",
       "needs-decision", "repeat-acceptance"].includes(loop?.halt?.code))
     return finish(loop.halt.status, loop.halt.reason, true);
   // A completed verdict is reusable only for the same closing candidate.
@@ -7116,15 +7766,24 @@ try {
       if (!invocation.currentView) {
         await advanceLoop();
       }
-      const directorKey = `${key}.l${loop.number}.director${loop.directorRetry ? ".d1" : ""}`;
+      const directorKey = `${key}.l${loop.number}.director${loop.directorValidationRetry ? ".c2" :
+        loop.directorRetry ? ".d1" : loop.directorCorrection ? ".c1" : ""}`;
       const replayedSelection = loop.replayedSelection;
       const replayedFailure = loop.replayedSelectionFailure;
-      if (!replayedSelection && !replayedFailure && (!loop.plan || budgetRejected(directorKey))) {
-        const observation = loop.directorRetry ? null : await observeDemands();
+      let rejected = loop.replayedDirectorValidation;
+      let structuredRejection;
+      if (!replayedSelection && !replayedFailure && !rejected && (!loop.plan || budgetRejected(directorKey))) {
+        const correctionSource = directorKey.endsWith(".c2") ? loop.directorValidationRetry :
+          directorKey.endsWith(".c1") ? loop.directorCorrection : undefined;
+        const correcting = !!correctionSource;
+        const observation = loop.directorRetry || correcting ? null : await observeDemands();
         loop.plan = { stage: "intention", ref: { key: directorKey } };
-        await save();
+        if (!correcting) await save();
         const result = await collect(directorKey, "pitako.execution-director",
-          { label: "Plan execution work", phase: "planning" }, `${fullContext()}
+          { label: "Plan execution work", phase: "planning" }, correcting
+            ? correction.correctionTask("Publish one complete read-only backlog selection then END.", correctionSource.violations) +
+              (correctionSource.receipt ? `\nNative diagnostic: ${correctionSource.receipt.excerpt}` : "")
+            : `${fullContext()}
 EXCLUDED SCOPE (not human intent; do not plan this work again, including under new IDs): ${JSON.stringify(cancelledScope())}
 Report this work as unfulfilled: cancelled by main-session request, with its origin.
 INDEPENDENT DEMAND OBSERVATION (advisory): ${JSON.stringify(observation)}
@@ -7163,19 +7822,30 @@ Final acceptance limits: ${FINAL_ACCEPTANCE_COUNT_MAX} commands, ${FINAL_ACCEPTA
 An exception is allowed only when a current HUMAN in the view exempts that command; humanRef is that post's id. At least one entry stays blocking.
 Do not run the acceptance commands; the final phase runs them.
 Publish one selection with the native output binding then END. Native permissions and Stop apply.`,
-          planSchema);
-        loop.plan = { ...projection(directorKey, result), stage: "published" };
-        if (barrier(result)) throw nativeBarrier(barrier(result), loop.plan.ref, result);
+          planSchema, false, dispatch, correctionSource?.rejectedRef.runId);
+        loop.plan = { ...projection(directorKey, result), stage: "published",
+          ...(loop.directorCorrection ? { directorCorrection: loop.directorCorrection } : {}) };
+        const cause = analysisBarrier(result);
+        if (cause) throw nativeBarrier(cause, loop.plan.ref, result);
         // Publication and admission are separate durable cuts.
         await save();
         if (!result?.ok && !text(result?.runId))
-          throw new Error("Director failed without an authoritative settled producer reference.");
+          throw new Error(result?.error ?? "Director failed without an authoritative settled producer reference.");
         activePlan = result?.structuredOutput;
-        if (!activePlan && !(await recoverPlan()))
-          throw new Error("No authoritative complete new backlog selection survives.");
-        planAuthority(activePlan, result?.structuredOutput ? result : undefined);
-        if (!result?.structuredOutput) planAuthority(activePlan, result);
-      } else if (!replayedSelection && !replayedFailure && (!loop.task || replay)) {
+        if (directorStructuredOutputRejection(result, directorKey, correction,
+            correctionSource?.rejectedRef, loop.directorCorrection?.rejectedRef)) {
+          structuredRejection = workflowSha256(result.results[0].error ?? result.error);
+        } else {
+          const terminalSuccess = directorValidationSuccess(result);
+          if (correcting && !terminalSuccess) {
+            if (activePlan !== undefined) planAuthority(activePlan, result);
+            throw new Error(result.error ?? "Director has no unimpeded successful settlement.");
+          }
+          if (activePlan === undefined && (!terminalSuccess || directorHasPublication(result)) && !(await recoverPlan()))
+            throw new Error("No authoritative complete new backlog selection survives.");
+        }
+        planAuthority(activePlan, result);
+      } else if (!replayedSelection && !replayedFailure && !rejected && (!loop.task || replay)) {
         replay = false;
         if (!await recoverPlan()) {
           if (loop.plan.ok === false) throw new Error("No authoritative complete new backlog selection survives.");
@@ -7186,7 +7856,51 @@ Publish one selection with the native output binding then END. Native permission
       }
       if (!replayedSelection && !replayedFailure) {
         planAuthority(activePlan);
-        validatePlan(activePlan);
+        if (!rejected) {
+          let violations;
+          if (structuredRejection) violations = [{ rule: "structured-output", ids: [directorKey] }];
+          else try { validatePlan(activePlan); } catch (error) {
+            if (!error.directorViolations) throw error;
+            violations = error.directorViolations;
+          }
+          if (violations) {
+            const { key, runId } = loop.plan.ref;
+            const ref = { key, runId };
+            const cursor = executeCursor();
+            // Persist the verified original (or confirmed absence) before saving a correction intent.
+            const validationDigest = canonicalDigest({ violations,
+              ...(structuredRejection ? { receipt: structuredRejection } : {}),
+              ...(activePlan !== undefined ? { digest: canonicalDigest(clone(activePlan)) } : {}) });
+            const { receipt, result } = await replayLoopIO(`${key}.validation`,
+              directorSelectionReplayInput(cursor, ref, true, undefined, validationDigest));
+            checkDirectorValidationPublisher(result);
+            rejected = receipt.selectionFailure?.validationRejection;
+            if (!rejected || !same(rejected.violations, violations) || rejected.receipt?.sha256 !== structuredRejection ||
+                rejected.rejectedRef.key !== key || rejected.rejectedRef.runId !== runId ||
+                activePlan !== undefined && rejected.rejectedRef.digest !== canonicalDigest(clone(activePlan)) ||
+                receipt.storeId !== cursor.storeId || receipt.head?.seq <= cursor.head.seq ||
+                !same(receipt.P?.control.operation?.input, cursor.action.input))
+              throw new Error("Director validation differs from its exact native original.");
+            invocation.head = receipt.head;
+            storeProjection = { head: receipt.head, P: receipt.P };
+          }
+        }
+        if (rejected) {
+          delete loop.replayedDirectorValidation;
+          inFlight.delete(loop.plan.ref.key);
+          const ref = rejected.rejectedRef;
+          dispatchedAction = { kind: "launched", role: "execution-director", key: ref.key, runId: ref.runId };
+          if (correction.correctionVerdict({ barrier: false, violations: rejected.violations,
+            correcting: ref.key !== `${key}.l${loop.number}.director` }) === "exhausted") {
+            loop.halt = directorValidationHalt(executeCursor(), rejected);
+            await save();
+            return finish("blocked", loop.halt.reason, true);
+          }
+          loop.directorCorrection = rejected;
+          loop.plan = null;
+          activePlan = null;
+          continue;
+        }
       }
       let applied;
       let rejectionArchive;
@@ -7217,13 +7931,14 @@ Publish one selection with the native output binding then END. Native permission
               digest: invocation.association.digest } } : {}),
             ...(loop.directorRetry ? { previous: archiveProjection(loop.directorRetry) } : {}) };
         }
-        transport = replayedSelection ?? await groupedIO(`selectionIO${loop.directorRetry ? ".d1" : ""}`, { operation: "selection",
+        const selectionKey = directorSelectionKey(loop.plan.ref.key);
+        transport = replayedSelection ?? await groupedIO(selectionKey.match(/\.selectionIO(?:\.(?:d1|c2))?$/)[0].slice(1), { operation: "selection",
           ...(committedLoopOpen(loop.number) === undefined ? { loopStartedAt: loop.startedAt } : {}),
           plan: clone(loop.plan), usage: clone(loop.usage),
           ...(loop.recoveries.length ? { recoveries: clone(loop.recoveries) } : {}),
           ...(rejectionArchive ? { rejectionArchive } : {}),
           apply: { root: config.root, specId: config.id, expectedDigest: invocation.backlogDigest,
-            key: `${key}.l${loop.number}.selection${loop.directorRetry ? ".d1" : ""}`,
+            key: selectionKey.replace(/\.selectionIO(?=\.(?:d1|c2)$|$)/, ".selection"),
             invocation: config.invocation, loop: loop.number, authority: backlogAuthority(), director: activePlan },
           ...(loop.initialCheckpoint ? { baseline: loop.initialCheckpoint } : {}) });
         applied = groupedStep(transport, "apply");
@@ -7238,7 +7953,7 @@ Publish one selection with the native output binding then END. Native permission
         const diagnostic = String(error?.message ?? error);
         if (!error.selectionRejected || error.backlogConflict) throw error;
         inFlight.delete(loop.plan.ref.key);
-        if (!loop.directorRetry && !error.replayRejected && !loop.plan.ref.key.endsWith(".d1")) {
+        if (!loop.directorRetry && !loop.directorValidationRetry && !error.replayRejected && !loop.plan.ref.key.endsWith(".d1")) {
           loop.directorRetry = { diagnostic: diagnostic.slice(0, 2000), rejectedRef: clone(loop.plan.ref) };
           loop.plan = null; delete loop.selection; delete loop.initialCheckpoint; activePlan = null;
           await save(); continue;
@@ -7329,7 +8044,7 @@ Publish one selection with the native output binding then END. Native permission
         await observeGroupedRequests(loop.selectionRequests.reference, false, loop.selectionRequests.page);
       }
       delete loop.selectionRequests;
-      for (const slot of ["selectionIO", "selectionIO.d1"]) if (loop[slot]?.stage === "receipt") {
+      for (const slot of ["selectionIO", "selectionIO.d1", "selectionIO.c2"]) if (loop[slot]?.stage === "receipt") {
         loop[slot].receipt = receiptReference(loop[slot].receipt); delete loop[slot].input;
       }
       await save();
@@ -7340,7 +8055,7 @@ Publish one selection with the native output binding then END. Native permission
       let attemptObservation;
       if (replay && loop.attempt && loop.attempt.stage !== "result" && !budgetRejected(loop.attempt.key)) {
         await observePendingSealer();
-        const ref = loop.attempt.launch ?? { key: loop.attempt.key };
+        const ref = loop.attempt.correction?.producer ?? loop.attempt.launch ?? { key: loop.attempt.key };
         attemptObservation = await observeStatus(ref.runId ?? ref.key, !!loop.attempt.checkpoint);
         assertFallbackProducer(attemptObservation, ref);
       }
@@ -7377,10 +8092,23 @@ Publish one selection with the native output binding then END. Native permission
           assertAttemptBudget(previous.attempt + 1);
           nextWorkerAttempt(task);
           await save();
+        } else if (loop.attempt?.reportRecovery) {
+          const descriptor = loop.attempt;
+          const recovered = descriptor.reportRecovery;
+          const {result, rejection} = await correctWorkerReport(descriptor, recovered.violations, recovered);
+          delete descriptor.reportRecovery;
+          if (!rejection) recordWorkerClose(descriptor, result, task);
+          await save();
+          value = await sealAndAdmit(result, descriptor, task, undefined, undefined, rejection);
+          await save();
+          if (invocation.sealPending) await archiveSeal();
+          await persistCancellations();
+          if (value?.status === "blocked") return finish("blocked", loop.halt.reason);
+          continue;
         } else if (loop.attempt && !loop.attempt.undispatched && !loop.attempt.restore?.undispatched && !budgetRejected(loop.attempt.key)) {
           // Never call an unresolved writer key as if native reuse were read-only.
           await observePendingSealer();
-          const ref = loop.attempt.launch ?? { key: loop.attempt.key };
+          const ref = loop.attempt.correction?.producer ?? loop.attempt.launch ?? { key: loop.attempt.key };
           let observed = attemptObservation ?? await observeStatus(ref.runId ?? ref.key);
           attemptObservation = null;
           assertFallbackProducer(observed, ref);
@@ -7435,7 +8163,8 @@ Publish one selection with the native output binding then END. Native permission
         loop.attempt.checkpoint = clone(admitted.checkpoint);
         loop.attempt.intent = clone(admitted.intent);
         for (const [childKey] of inFlight)
-          if (childKey !== loop.attempt.key && /\.a\d+(?:\.task-(?:reviewer|synthesis))?$/.test(childKey))
+          if (childKey !== loop.attempt.key &&
+              (executeAnalysisSlot(childKey)?.base === loop.attempt.key || /\.a\d+$/.test(childKey)))
             inFlight.delete(childKey);
         delete loop.taskReviewCursor;
         if (loop.attempt.number === 1) delete loop.initialCheckpoint;
@@ -7599,10 +8328,19 @@ Return structured_output after all owned journaled writes settle.`,
           await save();
           throw new Error("Resume failed without a definitive no-child refusal; replacement is not authorized.");
         }
+        if (text(result?.runId) && !analysisBarrier(result, descriptor.key) && !nativeTimeout(result)) {
+          if (analysisOutputConflict({...result, agent: result.agent ?? "pitako.worker"}, descriptor.key, "pitako.worker"))
+            throw new Error("Worker producer/run identity conflicts with frozen attempt.");
+          const resumeConflict = workerResumeConflict(result, descriptor.resume, same);
+          if (resumeConflict) throw new StoreError("execute-continuation-integrity", resumeConflict);
+          if (workerBindingIssue(result, same) === "conflict")
+            throw new Error("Changed/conflicting worker binding.");
+        }
         retainReceived(result);
+        const violations = workerReportViolations(result, descriptor.key, correction, same, launch.runId, descriptor.resume);
         // Missing modifying results use the same checkpoint route on first
         // receipt as on replay; an inspector is not a rollback prerequisite.
-        if (barrier(result) === "interrupted" || (pendingCheckpointUnit() && !barrier(result) &&
+        if (barrier(result) === "interrupted" || (!violations.length && pendingCheckpointUnit() && !barrier(result) &&
             !(result?.ok && result.structuredOutput && text(result.runId)))) {
           loop.attempt.stage = "launched";
           await save();
@@ -7614,11 +8352,16 @@ Return structured_output after all owned journaled writes settle.`,
           throw nativeBarrier(barrier(result), nativeReference(descriptor.key, result), result);
         }
         loop.attempt.stage = "launched";
-        if (result?.ok && result.structuredOutput)
+        let rejection;
+        if (violations.length) {
+          await save();
+          ({result, rejection} = await correctWorkerReport(loop.attempt, violations));
+        }
+        if (!rejection && result?.ok && result.structuredOutput)
           recordWorkerClose(loop.attempt, result, task);
         await save();
-        if (!result?.ok) await observeMainRequests();
-        if (!result?.ok) {
+        if (!result?.ok && !rejection) await observeMainRequests();
+        if (!result?.ok && !rejection) {
           loop.attempt.stage = "settled";
           loop.results.push({ ...projection(descriptor.key, result), taskId: descriptor.taskId, attempt: descriptor.number,
             checkpoint: { key: descriptor.checkpoint.key, manifest: `.pi/subagents/checkpoints/${descriptor.checkpoint.key}/manifest.json` } });
@@ -7626,9 +8369,9 @@ Return structured_output after all owned journaled writes settle.`,
           loop.outcome = "gaps"; loop.endedAt = Date.now(); await save();
           break;
         }
-        if (!result.structuredOutput)
+        if (!result.structuredOutput && !rejection)
           throw new Error("Pending v6 worker has no complete result/checkpoint route; no inspector or replacement authorized.");
-        value = await sealAndAdmit(result, loop.attempt, task);
+        value = await sealAndAdmit(result, loop.attempt, task, undefined, undefined, rejection);
         if (value === null) continue; // never-closed effect: restoring worker intention is durable
         await save();
         if (invocation.sealPending) await archiveSeal();
@@ -7707,6 +8450,29 @@ Return structured_output after all owned journaled writes settle.`,
       if (!loop.replayedFinalReview) await reconcileAnalysis();
       progress();
       let reviewDispatchError, reviewDispatchBarrier;
+      let reviewValidationError;
+      const validation = {
+        current: logical => loop.reviewCorrections?.[logical],
+        replace: key => {
+          loop.analysisCalls = (loop.analysisCalls ?? []).filter(call => call.key !== key);
+          analysisResults.delete(key);
+        },
+        reject: rejection => publishReviewValidation(executeCursor(), rejection, {digest: rejection.digest})
+          .then(({head, rejected}) => {
+            if (!same(rejection.violations, rejected.violations) ||
+                (rejection.receipt ? !same(rejection.receipt, rejected.receipt) : rejected.digest !== rejection.digest))
+              throw new Error("Review rejection differs from its validated original.");
+            invocation.head = storeProjection.head = head;
+            loop.reviewRejection = rejected;
+          }).catch(error => { reviewValidationError = error; throw error; }),
+        exhausted: rejection => {
+          const rejected = loop.reviewRejection;
+          dispatchedAction = {kind: "launched", role: "reviewer", key: rejection.key, runId: rejection.runId};
+          loop.halt = validationHalt("Review", correction.renderViolations(rejected.violations),
+            invocation.head, executeCursor().action.input, rejected);
+          return save();
+        },
+      };
       // reviewPhase owns its fixed+risk angles mirrored over two slots, then synthesis.
       // Replay reconciles each retained call; repeating a key is not observation.
       // Normally dispatch the model-free access verifier directly. A renewed
@@ -7754,7 +8520,7 @@ No own writer is active. Do not run checks or repair. Only clear screening permi
           material: `Entire designated checkout ${config.root}, immutable full specs above and native work/check artifacts.
 Read the actual sources and full referenced reports, not previews. Candidate: ${JSON.stringify(loop.candidate)}.` },
       }, reviewRuns, { prefix: reviewPrefix(), mode: "execute",
-        enclosingLoop: loop, persist: save,
+        enclosingLoop: loop, persist: save, validation,
         models: invocation.reviewModels,
         decisionReference: { stateKey: key, loop: loop.number, plan: loop.plan.ref, candidate: loop.candidate,
           generation: loop.analysisGenerations?.["final-review"] ?? 1 },
@@ -7762,6 +8528,7 @@ Read the actual sources and full referenced reports, not previews. Candidate: ${
       });
       if (reviewDispatchError?.nativeBarrier) throw reviewDispatchError;
       if (reviewDispatchBarrier?.nativeDispatch) throw reviewDispatchBarrier;
+      if (reviewValidationError) throw reviewValidationError;
       if (persistenceFailed) throw new Error(persistenceReason);
       if (reviewDispatchError && loop.halt?.code !== "timeout") throw reviewDispatchError;
       if (reviewed.code === "store-busy")
@@ -7786,6 +8553,7 @@ Read the actual sources and full referenced reports, not previews. Candidate: ${
       if (reviewed.nativeBarrier) throw reviewDispatchBarrier?.nativeBarrier === reviewed.nativeBarrier
         ? reviewDispatchBarrier : nativeBarrier(reviewed.nativeBarrier);
       if (loop.halt?.code === "timeout") return finish(loop.halt.status, loop.halt.reason);
+      if (reviewed.validationExhausted) return finish(loop.halt.status, loop.halt.reason);
       if (reviewed.code) {
         // The native host key cannot be reissued within this root. Reuse the verified
         // admission binding and the checkout observed by the committed final gate.
@@ -7804,7 +8572,7 @@ Read the actual sources and full referenced reports, not previews. Candidate: ${
       await compactIntegratedReview();
       if (reviewed.screening.verdict !== "clear")
         await recordFinalGaps("review", [{ reason: loop.review.reason }],
-          [findingOutput(loop.review.references.find(ref => ref.key.endsWith(".director-synthesis")))]);
+          [findingOutput(loop.review.references.find(ref => reviewSlot(ref.key)?.logicalKey.endsWith(".director-synthesis")))]);
       loop.phase = reviewed.screening.verdict === "clear" ? "compliance" : "closing";
       await save();
     }
@@ -7816,9 +8584,10 @@ Read the actual sources and full referenced reports, not previews. Candidate: ${
         throw new Error("Final compliance requires current acceptance and clear review on the same candidate.");
       if (!loop.replayedFinalReview) await reconcileAnalysis();
       const completedReview = loop.integratedReview;
-      const complianceKey = `${generationKey(`${key}.l${loop.number}`, "compliance")}.compliance`;
-      const result = await collect(complianceKey, pitakoReviewerAgent(complianceKey),
-        { label: "Check whole-spec compliance", phase: "compliance" }, `${fullContext()}
+      const logicalKey = `${generationKey(`${key}.l${loop.number}`, "compliance")}.compliance`;
+      const { complianceKey, result, value, compliance } = await withAnalysisCorrection(logicalKey,
+        (childKey, resume, task) => collect(childKey, pitakoReviewerAgent(childKey),
+        { label: "Check whole-spec compliance", phase: "compliance" }, task ?? `${fullContext()}
 INDIVIDUAL READ-ONLY WHOLE-SPEC COMPLIANCE ANALYSIS. You are ONE fresh analyst, not a council,
 director checklist, implementation worker or final presentation agent. No delegation, writes or tests.
 Before examining the solution, load and apply verify-behavior. Reconstruct material outcomes
@@ -7854,25 +8623,21 @@ structural validation cannot prove them. Do not repeat correct work to improve p
 Read the actual full reports and sources via exact refs. Green/TODO/completed is not fulfillment.
 Return fulfilled ONLY with reasoned complete requirements coverage, current mandatory checks,
 no unresolved material gaps and this SAME candidate. Otherwise gaps or blocked. No post-review repair.`,
-        complianceSchema, false, analysisDispatch);
-      const value = result?.structuredOutput;
-      const complianceRef = loop.compliance?.ref;
-      if (barrier(result)) throw nativeBarrier(barrier(result), nativeReference(complianceKey, result), result);
-      if (!result?.ok || !value || pitakoAgentFamily(result.agent) !== "reviewer")
-        throw new Error(`Compliance lacks a meaningful source/reason/current-evidence requirements inventory. ${excerpt(result?.error ?? result?.output ?? "")}`);
-      // The judged candidate is workflow-known (it is in the prompt); never a model echo.
-      // Native SDK originals may cross VM realms; hash their JSON value, not their prototype.
-      loop.compliance = { ...projection(complianceKey, result), candidate: candidate(loop.candidate),
-        original: { key: complianceKey, runId: result.runId,
+        complianceSchema, false, analysisDispatch, resume), (complianceKey, result) => {
+        const value = result?.structuredOutput;
+        const cause = barrier(result);
+        if (cause) throw nativeBarrier(cause, nativeReference(complianceKey, result), result);
+        if (!result?.ok || !value || pitakoAgentFamily(result.agent) !== "reviewer")
+          throw new Error(`Compliance lacks a meaningful source/reason/current-evidence requirements inventory. ${excerpt(result?.error ?? result?.output ?? "")}`);
+        const original = { key: complianceKey, runId: result.runId,
           path: result.results?.[0]?.savedOutputPath ?? result.results?.[0]?.structuredOutputPath,
-          digest: canonicalDigest(clone(value)) },
-        reason: excerpt(value?.reason),
-        unresolved: Array.isArray(value?.requirements) ? value.requirements.filter(item => ["gap", "blocked"].includes(item?.status))
-          .map(item => ({ id: item.id, source: item.source, status: item.status, reason: item.reason })) : [] };
-      loop.compliance.ref = { ...complianceRef, ...loop.compliance.ref };
-      loop.compliance = closingCompliance(value, loop.compliance.original, result.agent, candidate(loop.candidate), cancelledScope());
+          digest: canonicalDigest(clone(value)) };
+        return { complianceKey, result, value,
+          compliance: closingCompliance(value, original, result.agent, candidate(loop.candidate), cancelledScope()) };
+      });
+      loop.compliance = compliance;
       loop.closingPublication.compliance = { key: complianceKey, runId: result.runId };
-      if (complianceKey !== loop.closingSeed.complianceKey)
+      if (executeAnalysisSlot(complianceKey).generation > 1)
         loop.closingSeed = { ...loop.closingSeed, complianceTimeoutMs: effectiveTimeouts().reviewerMs };
       loop.complianceUsage = result.results?.[0]?.usage;
       if (value.status === "blocked") {
@@ -7888,7 +8653,7 @@ no unresolved material gaps and this SAME candidate. Otherwise gaps or blocked. 
       if (invocation.intentions?.length) await groupedIO("closingDrain", { operation: "drain" });
       if (!loop.compliance && loop.review?.verdict === "material-gaps") {
         // Adversarial gaps close without a compliance child; synthesis anchors the replay.
-        const { key, runId } = loop.review.references.find(ref => ref.key.endsWith(".director-synthesis"));
+        const { key, runId } = loop.review.references.find(ref => reviewSlot(ref.key)?.logicalKey.endsWith(".director-synthesis"));
         dispatchedAction = { kind: "launched", role: "reviewer", key, runId };
       }
       progress();
@@ -8068,7 +8833,7 @@ no unresolved material gaps and this SAME candidate. Otherwise gaps or blocked. 
   // Child timeout is partial, NOT invocation cancellation. Native Stop is reported
   // only from an observed barrier, not inferred from an exception's task wording.
   const stopped = ["stopped", "interrupted"].includes(error?.nativeBarrier) ||
-    !!error?.nativeBarrier && /\.task-(reviewer|synthesis)$/.test(error.nativeReference?.key ?? "");
+    !!error?.nativeBarrier && executeAnalysisSlot(error.nativeReference?.key)?.role.startsWith("task-");
   if (stopped) reason = `Execution cancelled: ${reason}`;
   const status = stopped ? "cancelled" : error?.nativeBarrier ? "blocked" :
     loop?.halt ? loop.halt.status : error?.nativeFailure || persistenceFailed ? "partial" : "blocked";
@@ -8087,8 +8852,10 @@ no unresolved material gaps and this SAME candidate. Otherwise gaps or blocked. 
       loop.halt = noRunHalt(dispatchedAction, { stage, reason: excerpt(reason) });
     if (["stopped", "interrupted", "native permission denial"].includes(error.nativeBarrier) &&
         dispatchedAction?.kind === "pending" && pitakoAgentFamily(ref.agent) === "loop-io" && ref.runId &&
-        ref.key.replace(/\.r\d+$/, "") === dispatchedAction.opKey)
+        ref.key.replace(/\.r\d+$/, "") === dispatchedAction.opKey) {
       loop.halt = loopIOHalt(ref, error.nativeBarrier);
+      if (dispatchedAction.op === "verifySelection") retainHaltProducer(ref, "loop-io");
+    }
     if (["stopped", "interrupted", "native permission denial"].includes(error.nativeBarrier) &&
         dispatchedAction?.kind === "launched" && dispatchedAction.role === "worker" && dispatchedAction.runId &&
         ref.key === dispatchedAction.key && ref.runId === dispatchedAction.runId &&
@@ -8108,7 +8875,7 @@ no unresolved material gaps and this SAME candidate. Otherwise gaps or blocked. 
     }
     const witness = error.settlementHalt;
     const reviewedSealer = witness?.ref.agent === "pitako.checkpoint-sealer" &&
-      dispatchedAction?.kind === "launched" && /\.task-(reviewer|synthesis)$/.test(dispatchedAction.key) &&
+      dispatchedAction?.kind === "launched" && executeAnalysisSlot(dispatchedAction.key)?.role.startsWith("task-") &&
       ["stopped", "interrupted", "native permission denial"].includes(witness.cause);
     if (witness && !reviewedSealer && loop.halt === genericHalt) {
       retainSettledNativeHalt(witness);

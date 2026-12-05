@@ -19,19 +19,18 @@ import { pitakoAgentFamily } from "../skills/agent-names.mjs";
 import { resolveIntentSelection } from "../skills/execute/ledger.mjs";
 import { gitFakeBootstrap } from "./fixtures/git-fake-env.ts";
 
-const composition = realCheckoutCompositionFixture();
+// The packaged cases and public-root cases warm different runtimes.
+const composition = realCheckoutCompositionFixture({ warmRuntime: false });
 const { execFileSync } = composition;
 const deterministicScripts = composition.scripts;
-const { disposers, workflowSettlements, repository, checkpointLifecycle } = composition;
+const { disposers, workflowSettlements, repository } = composition;
 const native = composition.runtime;
 const nodeReplay = nativeCheckpointFixture(composition);
 beforeAll(() => nodeReplay.startNativeCheckpoint({ sdk: false, executable: "node" }));
-const { startNativeCheckpoint, nativeCheckpointCase } = native;
+const { nativeCheckpointCase } = native;
 
 describe("plan/execute packaged composition", () => {
-  // SDK/Node loader preparation is file-owned setup, not checkpoint-case work.
-  beforeAll(async () => { if (!native.nativeCheckpoint) await startNativeCheckpoint(); });
-
+  beforeAll(() => native.startNativeCheckpoint());
   // Wrong implementations rejected: prompt-only rollback, ignoring current writer
   // barriers, discarding a prior source on dispatch cuts, or restoring a foreign unit.
   test.each(["restored", "missing", "incomplete", "foreign", "conflict", "stop", "permission", "active", "unsettled", "unknown", "unavailable", "inconclusive", "current-stop", "observer-permission", "observer-capacity", "intention-cut", "result-cut", "missing-receipt", "stale-producer", "dispatch-intention-cut", "successor-capture-cut", "corrupt-successor", "retained-stop", "retained-permission", "retained-unknown"].map(mode => [mode.startsWith("retained-") ? "retained barrier replay" : "checkpoint fallback actually restores the pending unit", mode]))(
@@ -75,6 +74,10 @@ describe("plan/execute packaged composition", () => {
         const { readExecuteAdmission } = await import(input.progressModule);
         const { resolveRestoreIntents } = await import(new URL("../skills/execute/ledger.mjs", input.intentModule).href);
         const { pitakoAgentFamily } = await import(new URL("../skills/agent-names.mjs", input.intentModule).href);
+        const { PitakoStore } = await import(new URL("./pitako-store.ts", input.intentModule).href);
+        const { openSqliteSync } = await import(new URL("./board/sqlite.ts", input.intentModule).href);
+        const storeFile = new PitakoStore(input.root).file;
+        let walReader: ReturnType<typeof openSqliteSync> | undefined;
         const directors = new Map<string, any>();
         const legacyResponse = response;
         response = ((key: string, request: any, metadata: any, checkout: any) => {
@@ -161,7 +164,10 @@ describe("plan/execute packaged composition", () => {
                 return { key, agent: request.agent, ok: false, results: [{ exitCode: 1 }],
                   output: JSON.stringify({ error: "loop-io", reason: "Controlled integrity failure before successor baseline COMMIT" }) };
               }
-              return await response(key, request, input.metadata, operation === "gate" ? candidate() : undefined);
+              const result = await response(key, request, input.metadata, operation === "gate" ? candidate() : undefined);
+              // Keep the private WAL open across independently committed operations.
+              if (!walReader && io.existsSync(storeFile)) walReader = openSqliteSync(storeFile, { readOnly: true });
+              return result;
             }
             if (request.resume && key.includes(".t1.")) throw Error("Non-resumable producer must not be resumed");
             if (key.endsWith(".director")) return director(key);
@@ -267,8 +273,6 @@ describe("plan/execute packaged composition", () => {
           directors.set(key, structuredClone(result));
           return result;
         }
-        const first = await run(options as any);
-        const firstRetained = structuredClone(saved());
         const reenter = async () => {
           const { executionResource } = await import(input.resourceModule);
           const prior = process.env.PI_CODING_AGENT_DIR;
@@ -280,20 +284,26 @@ describe("plan/execute packaged composition", () => {
             else process.env.PI_CODING_AGENT_DIR = prior;
           }
         };
-        // Native keys cannot be reobserved inside one script. A disappeared
-        // restoration successor retains its operation until supported reentry.
-        if (["successor-capture-cut", "corrupt-successor"].includes(input.mode) && (first.value as { status: string }).status !== "partial")
-          throw Error("Lost restoration did not yield a bounded technical suspension");
-        const second = cut || retainedMode || ["successor-capture-cut", "corrupt-successor"].includes(input.mode) ? await reenter() : null;
-        const secondRetained = structuredClone(saved());
-        const third = retainedMode && (cut || input.mode.includes("-new-") || input.mode.startsWith("retained-stop-observer-permission")) ? await reenter() : null;
-        const retained = saved();
-        const admission = retained && readExecuteAdmission(input.root, retained);
-        if (admission) archives.push(...admission.records.filter((row: any) => row.kind === "ledger").flatMap((row: any) => row.body.entries));
-        const backlogPath = file(".pitako/backlog/assignment.json");
-        const backlog = io.existsSync(backlogPath) ? JSON.parse(io.readFileSync(backlogPath, "utf8")) : null;
-        return { archives, backlog, first: first.value, second: second?.value, third: third?.value, firstRetained, secondRetained, statusCalls, calls, restores, beforeRestore, observations, restoreAuthorities,
-          witnesses, retained, owned: io.readFileSync(file("owned"), "utf8"), earlier: io.readFileSync(file("earlier"), "utf8"), originalManifest };
+        try {
+          const first = await run(options as any);
+          const firstRetained = structuredClone(saved());
+          // Native keys cannot be reobserved inside one script. A disappeared
+          // restoration successor retains its operation until supported reentry.
+          if (["successor-capture-cut", "corrupt-successor"].includes(input.mode) && (first.value as { status: string }).status !== "partial")
+            throw Error("Lost restoration did not yield a bounded technical suspension");
+          const second = cut || retainedMode || ["successor-capture-cut", "corrupt-successor"].includes(input.mode) ? await reenter() : null;
+          const secondRetained = structuredClone(saved());
+          const third = retainedMode && (cut || input.mode.includes("-new-") || input.mode.startsWith("retained-stop-observer-permission")) ? await reenter() : null;
+          const retained = saved();
+          const admission = retained && readExecuteAdmission(input.root, retained);
+          if (admission) archives.push(...admission.records.filter((row: any) => row.kind === "ledger").flatMap((row: any) => row.body.entries));
+          const backlogPath = file(".pitako/backlog/assignment.json");
+          const backlog = io.existsSync(backlogPath) ? JSON.parse(io.readFileSync(backlogPath, "utf8")) : null;
+          return { archives, backlog, first: first.value, second: second?.value, third: third?.value, firstRetained, secondRetained, statusCalls, calls, restores, beforeRestore, observations, restoreAuthorities,
+            witnesses, retained, owned: io.readFileSync(file("owned"), "utf8"), earlier: io.readFileSync(file("earlier"), "utf8"), originalManifest };
+        } finally {
+          walReader?.close();
+        }
       };
       const observation = await nativeCheckpointCase(input, harness.toString());
       if (!observation) return;
@@ -755,7 +765,7 @@ describe("plan/execute packaged composition", () => {
           return response;
         },
         status: async ref => {
-          if (mode === "unresolved-plan") return { key: "director", ok: true, output: "", artifactPaths: [] };
+          if (mode === "unresolved-plan") return { ok: true, output: "", artifactPaths: [] };
           const original = children[ref] ?? Object.values(children).find(child => child.runId === ref);
           if (!original) throw Error("No exact producer " + ref);
           return structuredClone(original);
@@ -839,7 +849,7 @@ describe("plan/execute packaged composition", () => {
               },
               status: async ref => {
                 statuses.push(ref);
-              if (input.mode === "unresolved-plan" && !replay) return { key: "director", ok: true, output: "", artifactPaths: [] };
+              if (input.mode === "unresolved-plan" && !replay) return { ok: true, output: "", artifactPaths: [] };
               if (input.retainedTarget || ref.includes("director")) {
                   const result = Object.values(input.children).find(child => child.runId === ref || child.key === ref);
                   if (!result) throw Error("Missing exact producer " + ref);
@@ -935,6 +945,9 @@ describe("plan/execute packaged composition", () => {
           const { readExecuteAdmission } = await import(new URL("./execute-progress.ts", input.intentModule).href);
           const { EXECUTE_STATE_VERSION } = await import(new URL("./execute-state.ts", input.intentModule).href);
           const storage=new Map<string, any>(),calls: string[]=[],hosts: string[]=[],originals=new Map<string, any>(),closings=new Map<number, any>();let checkout=input.checkout;
+          const { PitakoStore } = await import(new URL("./pitako-store.ts", input.intentModule).href);
+          const storeFile = new PitakoStore(input.root).file;
+          let walReader: import("../extensions/board/sqlite.ts").SqlDatabase | undefined;
           if(input.mode==="legacy") storage.set("pitako-execute",{version:2,association:{...input.metadata,invocation:"human-1"},snapshot:{content:input.content},loops:[]});
           const options={script:input.script,state:{get:(key: string)=>structuredClone(storage.get(key)),set:(key: string,value: any)=>{storage.set(key,structuredClone(value));fs.writeFileSync(input.statePath,JSON.stringify(Object.fromEntries(storage)));}},
             status:async (key: string)=>originals.get(key),
@@ -944,8 +957,8 @@ describe("plan/execute packaged composition", () => {
               if(input.mode==="interrupted-admission")return {key,kind:"command",state:"failed",ok:false,exitCode:1,stdout:"",stderr:"Controlled admission read failed",durationMs:0};
               fs.writeFileSync(input.statePath,JSON.stringify(Object.fromEntries(storage)));
               let stdout;
-              if(input.mode==="reentry"){
-                // Fresh covers CLI transport. Reentry runs both exact reads in the owned runtime.
+              if(input.mode!=="fresh"){
+                // Fresh covers CLI transport. Run the same granted inspection in the owned runtime.
                 const argv = [...params.command.matchAll(/'((?:[^']|'\\'')*)'/g)].map(match => match[1].replaceAll("'\\''", "'"));
                 if(argv.map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" ") !== params.command)
                   throw Error("Unexpected inspection command: " + params.command);
@@ -967,20 +980,30 @@ describe("plan/execute packaged composition", () => {
               if(request.agent==="pitako.worker")io.captureCheckpoint(readExecuteIntentContext(input.root, storage.get("pitako-execute")).intent, ["owned"]);
               const completeLoop = ["fresh", "reentry"].includes(input.mode) ? 5 : 11;
               result=await respond(key,request,input.metadata,checkout,completeLoop);
+              // Avoid checkpointing the private WAL at every operation close.
+              // Each operation still opens its own writer and commits independently.
+              if (!walReader && fs.existsSync(storeFile)) {
+                const { openSqliteSync } = await import(new URL("./board/sqlite.ts", input.intentModule).href);
+                walReader = openSqliteSync(storeFile, { readOnly: true });
+              }
               if(request.agent==="pitako.checkout-observer") {
                 const observed=JSON.parse(result.output);
                 closings.set(loop,{number:loop,closing:{candidate:observed.checkout,ref:result}});
               }
               originals.set(key,result);originals.set(result.runId,result);return result;
             }};
-          const first=await runWorkflowScript(options);let second;
-          if(input.mode==="reentry"){
-            fs.writeFileSync(input.global+"/settings.json",'{"pitako":{"execute":{"maxCycles":false}}}');
-            second=await runWorkflowScript(options);
+          try {
+            const first=await runWorkflowScript(options);let second;
+            if(input.mode==="reentry"){
+              fs.writeFileSync(input.global+"/settings.json",'{"pitako":{"execute":{"maxCycles":false}}}');
+              second=await runWorkflowScript(options);
+            }
+            const cursor=storage.get("pitako-execute");
+            const saved=cursor?.version===EXECUTE_STATE_VERSION ? readExecuteAdmission(input.root,cursor).admission : null;
+            return {first:first.value,second:second?.value,calls,hosts,closings:[...closings.values()],saved};
+          } finally {
+            walReader?.close();
           }
-          const cursor=storage.get("pitako-execute");
-          const saved=cursor?.version===EXECUTE_STATE_VERSION ? readExecuteAdmission(input.root,cursor).admission : null;
-          return {first:first.value,second:second?.value,calls,hosts,closings:[...closings.values()],saved};
       };
       const identity = checkoutEvidence(root);
       await nativeCheckpointCase({ root, global, missionPath, statePath, content, mode,
@@ -1218,30 +1241,31 @@ test.each(["complete", "receipt-save-cut", "result-save-cut", "seal-save-cut", "
     });
   });
 
-// Use the original script digest and the actual saved mission cursor. Native
-// resume/relaunch and the registered resource stay real; child responses are controlled.
-test.each(["pending gate", "repair baseline", "standalone successor baseline", "restoration baseline ahead of a1"])(
-  "registered Node public root continuation from %s", async seam => {
-  const root = repository(), spec = assignmentSpec(root);
-  const maxCycles = seam === "standalone successor baseline" ? 2 : 1;
-  writeFileSync(path.join(root, ".git/info/exclude"), "private-agent/\nnative/\nsessions/\nartifacts/\n");
-  mkdirSync(path.join(root, ".pi"), { recursive: true });
-  writeFileSync(path.join(root, ".pi/settings.json"), JSON.stringify({ pitako: { execute: { maxCycles } } }));
-  const child = Bun.spawn(["node", "--disable-warning=ExperimentalWarning", "-e", `
-    const fs = require("node:fs"), path = require("node:path"), {pathToFileURL} = require("node:url");
-    const {registerHooks, stripTypeScriptTypes} = require("node:module");
-    const input = JSON.parse(fs.readFileSync(0, "utf8"));
-    const base = input.packageRoot + "/node_modules/pi-subagents/src/";
-    const workflowURL = pathToFileURL(fs.realpathSync(base + "workflows/scripted-workflow.js")).href;
-    registerHooks({load(url, context, next) {
-      if (url === workflowURL) return {format:"module", shortCircuit:true, source:
-        'export * from ' + JSON.stringify(url + '?original') + '; import {runWorkflowScript as run} from ' + JSON.stringify(url + '?original') +
-        '; export function runWorkflowScript(options) { return run({...options, ...globalThis.controlledBoundary(options)}); }'};
-      if (url.startsWith(pathToFileURL(input.packageRoot + "/extensions/").href) && url.endsWith(".ts"))
-        return {format:"module", shortCircuit:true, source:stripTypeScriptTypes(fs.readFileSync(new URL(url), "utf8"), {sourceUrl:url})};
-      return next(url, context);
-    }});
-    (async () => {
+const publicRootRuntime = nativeCheckpointFixture(composition);
+const publicRootHarness = `async (input, _run, response) => {
+      const fs = require("node:fs"), path = require("node:path"), {pathToFileURL} = require("node:url");
+      const base = input.packageRoot + "/node_modules/pi-subagents/src/";
+      const workflowURL = pathToFileURL(fs.realpathSync(base + "workflows/scripted-workflow.js")).href;
+      if (!globalThis.publicRootLoader) {
+        process.env.PI_SUBAGENTS_TEMP_ROOT = input.nativeRoot;
+        const {registerHooks, stripTypeScriptTypes} = require("node:module");
+        const sdkURL = pathToFileURL(fs.realpathSync(input.packageRoot + "/node_modules/@earendil-works/pi-coding-agent/dist/index.js")).href;
+        const extensionsURL = pathToFileURL(input.packageRoot + "/extensions/").href;
+        globalThis.publicRootLoader = registerHooks({load(url, context, next) {
+          // Keep the real host exports without loading the unrelated Pi UI and CLI.
+          if (url === sdkURL) return {format:"module", shortCircuit:true, source:
+            'export {getAgentDir} from ' + JSON.stringify(new URL("./config.js",sdkURL).href) +
+            '; export {SessionManager} from ' + JSON.stringify(new URL("./core/session-manager.js",sdkURL).href) +
+            '; export {convertToLlm} from ' + JSON.stringify(new URL("./core/messages.js",sdkURL).href) +
+            '; export {createReadOnlyTools} from ' + JSON.stringify(new URL("./core/tools/index.js",sdkURL).href) + ';'};
+          if (url === workflowURL) return {format:"module", shortCircuit:true, source:
+            'export * from ' + JSON.stringify(url + '?original') + '; import {runWorkflowScript as run} from ' + JSON.stringify(url + '?original') +
+            '; export function runWorkflowScript(options) { return run({...options, ...globalThis.controlledBoundary(options)}); }'};
+          if (url.startsWith(extensionsURL) && url.endsWith(".ts"))
+            return {format:"module", shortCircuit:true, source:stripTypeScriptTypes(fs.readFileSync(new URL(url), "utf8"), {sourceUrl:url})};
+          return next(url, context);
+        }});
+      }
       const {createSubagentExecutor} = await import(pathToFileURL(base + "runs/foreground/subagent-executor.js"));
       const {runWorkflowScript} = await import(workflowURL + '?original');
       const {prepareMissionLaunch} = await import(pathToFileURL(base + "missions/lifecycle.js"));
@@ -1258,18 +1282,31 @@ test.each(["pending gate", "repair baseline", "standalone successor baseline", "
       const {baselineHistory, executeStore, resolveRestoreIntents, resolveSealerIntents} = await import(pathToFileURL(input.packageRoot + "/skills/execute/ledger.mjs"));
       const {readRequestPage} = await import(pathToFileURL(input.packageRoot + "/skills/execute/observe.mjs"));
       const {canonicalDigest} = await import(pathToFileURL(input.packageRoot + "/extensions/canonical.mjs"));
+      const {applyCheckpoint, captureCheckpoint, restoreCheckpoint, sealCheckpointRequest} = await import(pathToFileURL(input.packageRoot + "/extensions/execute-checkpoint.ts"));
+      const {checkoutEvidence} = await import(pathToFileURL(input.packageRoot + "/extensions/spec-plans.ts"));
+      const {readExecuteIntentContext} = await import(pathToFileURL(input.packageRoot + "/extensions/execute-intent.ts"));
+      const {openSqliteSync} = await import(pathToFileURL(input.packageRoot + "/extensions/board/sqlite.ts"));
       const {equal,deepEqual,ok} = require("node:assert/strict");
+      if (!input.seam) return true;
+      // Native paths are fixed on import; use the runtime's private root only
+      // after the preceding case has settled and cleared it.
       const pendingGate = input.seam === "pending gate", repair = input.seam === "repair baseline";
       const successor = input.seam === "standalone successor baseline", restoration = !pendingGate && !repair && !successor;
       const a1 = "invoke-human-1.l1.t1.a1";
       const nextWorker = successor ? "invoke-human-1.l2.t1.a1" : "invoke-human-1.l1.t1.a2";
       const sessionId = require("node:crypto").randomUUID(), sourceId = require("node:crypto").randomUUID();
+      const nativeState = {asyncJobs:new Map(),foregroundRuns:new Map(),foregroundControls:new Map(),currentSessionId:sessionId};
+      let settle, walReader;
+      const settled = new Promise(resolve=>settle=resolve);
+      const hooks = new Map(), ctx = {cwd:input.root, sessionManager:{getSessionId:()=>sessionId, getSessionFile:()=>null}, hasUI:false};
+      fs.mkdirSync(input.nativeRoot);
+      try {
       const mission = prepareMissionLaunch({params:{mission:{title:"Controlled root resume"}}, projectRoot:input.root, ownerSessionId:sessionId});
       const missionPath = missionRecordPath(mission.location, mission.missionId);
       const statePath = missionStatePath(mission.location, mission.missionId);
       const saved = () => JSON.parse(fs.readFileSync(statePath,"utf8"))["pitako-execute"];
       const args = {root:input.root, id:"assignment", invocation:"human-1", missionId:mission.missionId, missionPath};
-      const hooks = new Map(), ctx = {cwd:input.root, sessionManager:{getSessionId:()=>sessionId, getSessionFile:()=>null}, hasUI:false};
+      const storeFile = executeStore(input.root,args.invocation).store.file;
       planExecute({on:(name, hook)=>hooks.set(name, hook), events:{emit:(_name, request)=>{request.result={ok:true,registration:{dispose(){}}};}}});
       hooks.get("session_start")({},ctx);
       const resolved = resolveWorkflowResource("pitako.execute", args, sessionId);
@@ -1281,10 +1318,6 @@ test.each(["pending gate", "repair baseline", "standalone successor baseline", "
         recordWorkflowChild:producer=>updateMission(mission.location,mission.missionId,{upsertWorkflowChildren:[{
           ...producer,status:"complete",completedAt:new Date().toISOString()}]}),
         selected:{source:path.join(input.root,".pitako/plans/assignment.md"), digest:input.digest, chunks:1}};
-      const response = eval('(' + input.response + ')');
-      const {applyCheckpoint, captureCheckpoint, restoreCheckpoint, sealCheckpointRequest} = await import(pathToFileURL(input.packageRoot + "/extensions/execute-checkpoint.ts"));
-      const {checkoutEvidence} = await import(pathToFileURL(input.packageRoot + "/extensions/spec-plans.ts"));
-      const {readExecuteIntentContext} = await import(pathToFileURL(input.packageRoot + "/extensions/execute-intent.ts"));
       Object.assign(metadata, { loopIO: input.packageRoot + "/skills/execute/loop-io.mjs" });
       const checkout = () => {
         // Only controlled responses that report checkout evidence need a real Git scan.
@@ -1295,12 +1328,10 @@ test.each(["pending gate", "repair baseline", "standalone successor baseline", "
       const originals = new Map(), deltaKey = "invoke-human-1.l1.t1.a1.delta";
       const gates = [], workers = [];
       metadata.gateReceipt = (request, receipt) => { gates.push(request.key); return receipt; };
+      // This seam owns public root resume; the sealer CLI has separate coverage.
+      metadata.sealCheckpointRequest = request => sealCheckpointRequest(resolveSealerIntents(request));
       if (restoration) metadata.nativeOutcome = key => key === a1 ? {interrupted:true} : undefined;
-      if (successor) {
-        metadata.readRequestPage = readRequestPage;
-        // The public resume seam owns the root runtime; the sealer CLI has separate coverage.
-        metadata.sealCheckpointRequest = request => sealCheckpointRequest(resolveSealerIntents(request));
-      }
+      if (successor) metadata.readRequestPage = readRequestPage;
       let restoreReceipt, reviewOriginal, baselineCommitted = false;
       let deltaFingerprint;
       const boundary = {
@@ -1362,6 +1393,8 @@ test.each(["pending gate", "repair baseline", "standalone successor baseline", "
                 reason:"Select remaining work",...(!exists?{acceptance:[{id:"full",command:"true",cwd:input.root}]}:{})};
             }
           }
+          // Keep the private WAL open; writers still commit independently.
+          if (!walReader && fs.existsSync(storeFile)) walReader = openSqliteSync(storeFile, {readOnly:true});
           if (key === nextWorker + ".baseline" && result.ok) baselineCommitted = true;
           for (const entry of result.results ?? []) entry.usage ??= {input:0,output:0,cacheRead:0,cacheWrite:0,cost:0,turns:0};
           originals.set(key,result); originals.set(result.runId,result);
@@ -1411,8 +1444,6 @@ test.each(["pending gate", "repair baseline", "standalone successor baseline", "
         workflow:{scriptDigest:workflowScriptDigest(script),stopCause:"owner-exited"}}));
       if (pendingGate) appendWorkflowChildJournal(sourceDir, {type:"settle",key:deltaKey,fingerprint:deltaFingerprint,result:originals.get(deltaKey)});
       writeWorkflowLaunchRecord(DIRS.async,sourceId,{version:2,source:"resource",params,scriptDigest:workflowScriptDigest(script),sessionId});
-      let settle;
-      const settled = new Promise(resolve=>settle=resolve);
       globalThis.controlledBoundary = native => {
         if (!pendingGate) {
           metadata.workflowRunId = native.workflowRunId;
@@ -1428,11 +1459,11 @@ test.each(["pending gate", "repair baseline", "standalone successor baseline", "
         };
       };
       // Observe settlement without replacing the executor's native state adapter.
-      const nativeState = {asyncJobs:new Map(),foregroundRuns:new Map(),foregroundControls:new Map(),currentSessionId:sessionId};
       const pi = {sendMessage:()=>{},events:{emit:()=>{}}};
       const executor = createSubagentExecutor({pi,state:nativeState,config:{defaultSessionDir:path.join(input.root,"sessions")},asyncByDefault:true,
         tempArtifactsDir:path.join(input.root,"artifacts"),getSubagentSessionRoot:()=>path.join(input.root,"sessions"),expandTilde:p=>p,
         discoverAgents:()=>({agents:[]}),refreshResultDelivery:()=>{
+          // Awaiters resume after the terminal callback and the executor's synchronous cleanup unwind.
           for (const runId of fs.readdirSync(DIRS.async).filter(id=>id !== sourceId)) {
             const file = path.join(DIRS.async,runId,"status.json");
             if (fs.existsSync(file) && ["complete","failed","stopped"].includes(JSON.parse(fs.readFileSync(file,"utf8")).state)) settle(runId);
@@ -1495,13 +1526,11 @@ test.each(["pending gate", "repair baseline", "standalone successor baseline", "
         const final = saved();
         const {records} = readExecuteAdmission(input.root,final);
         deepEqual(records.slice(0,tip.records.length),tip.records);
-        hooks.get("session_shutdown")({},ctx);
-        console.log(JSON.stringify({before,final,finished,gates,gatesBefore,
+        return {before,final,finished,gates,gatesBefore,
           workers,calls,reviewOriginal,restoreReceipt,
           restored:records.filter(row=>row.kind === "ledger").flatMap(row=>row.body.entries ?? [])
             .find(entry=>entry.body.result?.ref?.key === nextWorker)?.body.result?.restore?.receipt,
-          backlog:JSON.parse(fs.readFileSync(path.join(input.root,".pitako/backlog/assignment.json"),"utf8"))}));
-        return;
+          backlog:JSON.parse(fs.readFileSync(path.join(input.root,".pitako/backlog/assignment.json"),"utf8"))};
       }
       const resumed = await executor.executePublic("public-resume",{action:"resume",id:sourceId},new AbortController().signal,undefined,ctx);
       if (resumed.isError) throw Error(JSON.stringify(resumed));
@@ -1510,11 +1539,39 @@ test.each(["pending gate", "repair baseline", "standalone successor baseline", "
       const resumedRun = JSON.parse(fs.readFileSync(path.join(DIRS.async,claim.newRunId,"status.json"),"utf8"));
       const final = JSON.parse(fs.readFileSync(statePath,"utf8"))["pitako-execute"];
       const again = await executor.executePublic("public-resume-again",{action:"resume",id:sourceId},new AbortController().signal,undefined,ctx);
-      hooks.get("session_shutdown")({},ctx);
-      console.log(JSON.stringify({before,final,calls,resumed,again,sourceId,successor:resumedRun,claim,backlog:JSON.parse(fs.readFileSync(path.join(input.root,".pitako/backlog/assignment.json"),"utf8")),seeded:seeded.value}));
-    })().catch(error=>{console.error(error);process.exitCode=1;});
-  `], { cwd: root, env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root,"private-agent"), PI_SUBAGENTS_TEMP_ROOT:path.join(root,"native") }, stdin:"pipe",stdout:"pipe",stderr:"pipe" });
-  const lifecycle = checkpointLifecycle(child, ([exit, output, errors]) => {
+      return {before,final,calls,resumed,again,sourceId,successor:resumedRun,claim,backlog:JSON.parse(fs.readFileSync(path.join(input.root,".pitako/backlog/assignment.json"),"utf8")),seeded:seeded.value};
+      } finally {
+        if (nativeState.workflowControllers?.size) await settled;
+        walReader?.close();
+        hooks.get("session_shutdown")?.({},ctx);
+        delete globalThis.controlledBoundary;
+        fs.rmSync(input.nativeRoot,{recursive:true});
+      }
+}`;
+const publicRootInput = () => ({
+  ...publicRootRuntime.nativeCheckpointInput(), sdk: false, packageRoot: path.resolve("."),
+  nativeRoot: path.join(publicRootRuntime.nativeCheckpointRoot, "native"),
+});
+beforeAll(async () => {
+  // Node already caches these modules in memory for this file-owned process.
+  await publicRootRuntime.startNativeCheckpoint({ sdk: false, executable: "node", compileCache: false });
+  await publicRootRuntime.nativeCheckpointCase(publicRootInput(), publicRootHarness, ([exit, , errors]) => {
+    expect(exit, errors).toBe(0);
+  });
+});
+
+// Use the original script digest and the actual saved mission cursor. Native
+// resume/relaunch and the registered resource stay real; child responses are controlled.
+test.each(["pending gate", "repair baseline", "standalone successor baseline", "restoration baseline ahead of a1"])(
+  "registered Node public root continuation from %s", async seam => {
+  const root = repository(), spec = assignmentSpec(root);
+  const maxCycles = seam === "standalone successor baseline" ? 2 : 1;
+  writeFileSync(path.join(root, ".git/info/exclude"), "private-agent/\nnative/\nsessions/\nartifacts/\n");
+  mkdirSync(path.join(root, ".pi"), { recursive: true });
+  writeFileSync(path.join(root, ".pi/settings.json"), JSON.stringify({ pitako: { execute: { maxCycles } } }));
+  await publicRootRuntime.nativeCheckpointCase({
+    ...publicRootInput(), root, missionPath: path.join(root, "mission.json"), digest: digest(spec.content), seam,
+  }, publicRootHarness, ([exit, output, errors]) => {
     expect(exit,errors).toBe(0);
     expect(errors).not.toContain("unawaited runs.run launch(es)");
     const observed = JSON.parse(output);
@@ -1570,13 +1627,4 @@ test.each(["pending gate", "repair baseline", "standalone successor baseline", "
     expect(observed.again.isError).toBe(true);
     expect(JSON.stringify(observed.again.content)).toContain(observed.claim.newRunId);
   });
-  try {
-    child.stdin.write(JSON.stringify({packageRoot:path.resolve("."),root,response:childResponse.toString(),digest:digest(spec.content),seam}));
-    child.stdin.end();
-    await lifecycle.result;
-  } finally {
-    lifecycle.cancel();
-    await lifecycle.settled;
-  }
-  // Cold Node/SDK loading measured ~2.5s, plus ~2s for durable seed and public resume.
 }, 10000);

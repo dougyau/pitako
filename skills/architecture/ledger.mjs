@@ -4,10 +4,12 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { safePath, readRequest, validateExpected, validateMissionPath } from "../../extensions/hash-ledger.mjs";
 import { canonicalDigest, canonicalJSON, sha256 } from "../../extensions/canonical.mjs";
+import { correction } from "../correction.mjs";
 import { architectureNative } from "./native.mjs";
 
 const { PitakoStore, StoreError } = await import("../../extensions/pitako-store.ts");
-const { architectureOutputSchema, confirmNativeOriginal, observeSlotRefs, projectNativeOriginal } = architectureNative(canonicalDigest);
+const { architectureOutputSchema, confirmNativeOriginal, observeSlotRefs, projectNativeOriginal,
+  correctionKey, predecessorKey, nativeLineageDigest } = architectureNative(canonicalDigest, correction, sha256);
 
 const hash = value => /^[a-f0-9]{64}$/.test(value ?? "");
 const keys = (value, names) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).sort().join(",") === names;
@@ -19,7 +21,7 @@ const scopeFor = consultation => {
 const storeHead = expected => expected.count ? { seq: expected.count, hash: expected.head } : null;
 const anchor = head => ({ count: head?.seq ?? 0, head: head?.hash ?? null });
 const lostStore = error => ["store-replaced", "store-corrupt", "cursor-ahead"].includes(error.code);
-const contextFields = ["humanAnswers", "callerEvidence", "factualRetry"];
+const contextFields = ["humanAnswers", "callerEvidence", "factualRetry", "validationRetry"];
 const nativeVeto = value => value.error || value.stopped || value.interrupted || value.detached || value.timedOut ||
   value.exitCode !== undefined && value.exitCode !== 0 || value.processSignal || value.recovery || value.timeoutRecovery ||
   value.outputPartial || value.structuredOutputFailed || value.terminalOutcome || value.outputSaveError ||
@@ -56,10 +58,12 @@ function closedRoundProjection(records, identity) {
   if (!body.originals.some(item => item.id === dispatch.originalId))
     throw new StoreError("store-corrupt", "Closed architecture round has no next packet original.");
   const retired = new Set((body.cursor.retries ?? []).flatMap(retry => retry.originalIds));
-  const lastPrepare = body.originals.findLast(item => item.key === "director-prepare");
+  const isPrepare = item => (predecessorKey(item.key) ?? item.key) === "director-prepare";
+  const lastPrepare = body.originals.findLast(item => isPrepare(item) && item.status !== "rejected");
   const originals = body.originals.filter(item => item.round === body.rounds &&
+    item.status !== "rejected" &&
     (item.delivery !== "not-delivered" || !retired.has(item.id)) &&
-    (item.key !== "director-prepare" || item === lastPrepare)).map(item => {
+    (!isPrepare(item) || item === lastPrepare)).map(item => {
       // Closed siblings are verifiable references, not live native controls.
       const { id, relativePath, artifactRoot, digest } = item;
       const reference = id === dispatch.originalId ? item : { id, relativePath, artifactRoot, digest };
@@ -100,28 +104,40 @@ function humanAdoption(records, from, expectedAnswer, identity, consultation, mi
   const fail = () => new Error("Architecture ledger integrity failure: committed answers have an invalid cursor basis.");
   if (!keys(basis, "phase,slots,stage") || canonicalDigest(basis) !== basisDigest || basis.stage !== "awaiting-human" ||
       !["architecture-doubts", "architecture-factual"].includes(basis.phase) || !Array.isArray(basis.slots) ||
-      basis.slots.length > 16 || basis.slots.some(slot => !keys(slot, "attempt,digest,key,runId,terminal") || !slot.runId || !hash(slot.digest)))
+      basis.slots.length > 16 || basis.slots.some(slot => !keys(slot, slot.validationLimits === undefined
+        ? "attempt,digest,key,runId,terminal" : "attempt,digest,key,runId,terminal,validationLimits") ||
+        !validValidationLimits(slot.validationLimits) || !slot.runId || !hash(slot.digest)))
     throw fail();
   const round = row.body.round;
-  const decision = records.findLast(item => ["admission", "decision"].includes(item.kind))?.body.body.currentDecision;
+  const decisionRow = records.findLast(item => ["admission", "decision"].includes(item.kind));
+  const decision = decisionRow?.body.body.currentDecision;
   if (!decision || humanAnswers.consultation !== consultation || humanAnswers.round !== round ||
       humanAnswers.revision !== decision.revision) throw fail();
   const closedRound = closedRoundProjection(records, identity);
-  const unrounded = records.findLast(item => item.kind === "round")?.body.body;
-  const native = observeSlots(missionPath, identity.root, observeSlotRefs({consultation,
-    currentDecision: decision, rounds: round, cursor: {dispatches: basis.slots, control: {round, stage: basis.stage}}}));
-  if (native.length !== basis.slots.length || native.some(item => item.barrier || item.dispatch.boundary !== "confirmed"))
+  const lastRound = records.findLast(item => item.kind === "round");
+  const slots = observeSlotRefs({consultation, currentDecision: decision, rounds: round,
+    cursor: {dispatches: basis.slots, control: {round, stage: basis.stage}}});
+  const retryPredecessors = architectureRetryPredecessors(records);
+  const {context, correctionPredecessors, retry} = pinnedArchitectureContext(records, identity, undefined, slots, retryPredecessors);
+  // A prior round's authorization remains in context but cannot restrict this evaluation.
+  const retrySeq = context.factualRetry?.store.seq;
+  const activeRetry = retrySeq !== undefined && retrySeq > Math.max(decisionRow.seq, lastRound?.seq ?? 0);
+  if (activeRetry && (!retry || records[retrySeq - 1].body.round !== round)) throw fail();
+  const {native, pinnedDirectorLineage} = observeSlots(missionPath, identity.root, slots, retryPredecessors, pinnedDirectorRunId(records));
+  if (native.length !== basis.slots.length || native.some(item => item.barrier || !["confirmed", "rejected"].includes(item.dispatch.boundary)))
     throw fail();
-  const doubts = native.find(item => item.dispatch.key === `director-doubts-r${round}`);
+  const doubts = native.findLast(item => item.dispatch.phase === "architecture-doubts" &&
+    item.dispatch.round === round && item.dispatch.boundary === "confirmed");
   const frontier = doubts?.dispatch.controlOutput?.doubts.filter(item => ["human", "experiment"].includes(item.kind)).map(item => item.id).sort();
   if (!frontier?.length || canonicalJSON(frontier) !== canonicalJSON(humanAnswers.answers.map(item => item.id).sort()))
     throw fail();
-  const next = native.find(item => item.dispatch.key === "director-prepare")?.dispatch ?? closedRound?.dispatch;
+  const next = native.findLast(({dispatch}) => dispatch.phase === "architecture-prepare" &&
+    dispatch.boundary === "confirmed")?.dispatch ?? closedRound?.dispatch;
   if (next?.controlOutput?.action !== "discuss") throw fail();
   let observedSteering;
   if (round >= 2) {
-    const reports = native.filter(({entry}) => entry.phase === "architecture-perspective" && entry.round === round);
-    const refs = reports.map(({entry}) => ({key: entry.key, runId: entry.runId,
+    const reports = native.filter(({entry}) => entry.phase === "architecture-perspective" && entry.round === round && !predecessorKey(entry.key));
+    const refs = reports.filter(({entry}) => entry.relativePath && entry.digest).map(({entry}) => ({key: entry.key, runId: entry.runId,
       path: `${entry.artifactRoot}/${entry.relativePath}`, digest: entry.digest}));
     const saved = steering?.round === round ? steering.saved : [];
     const intentions = saved.map(({key, originalId}) => {
@@ -130,17 +146,23 @@ function humanAdoption(records, from, expectedAnswer, identity, consultation, mi
       return {key, original: original.key, digest: canonicalDigest({head: oldHead, round, key, original})};
     });
     if (refs.length) observedSteering = observeSteering(missionPath, identity.root, oldHead,
-      {round, keys: refs.map(ref => ref.key), refs, intentions});
+      {round, keys: reports.map(({entry}) => entry.key), refs, intentions});
     if (observedSteering?.some(item => item.state && !saved.some(intent => intent.key === item.key && intent.state !== "intended")))
       throw new Error("Architecture ledger integrity failure: committed answers have a native steering outcome without a saved sending stage.");
   }
-  return {count: row.seq, head: row.digest, decision, closedRound, native, context: activeContext(records, identity),
+  return {count: row.seq, head: row.digest, decision, closedRound, native, context,
+    ...(pinnedDirectorLineage ? {pinnedDirectorLineage} : {}),
+    ...(correctionPredecessors === undefined ? {} : {correctionPredecessors}),
+    ...(activeRetry ? {retry} : {}),
     steering: observedSteering,
-    adoption: {basis, round, validRounds: (unrounded?.validRounds ?? 0) + 1, next: next.originalId, directorRunId: doubts.entry.runId}};
+    adoption: {basis, round, validRounds: (lastRound?.body.body.validRounds ?? 0) + 1, next: next.originalId, directorRunId: doubts.entry.runId}};
 }
 
 function nativeJSON(file) {
   return JSON.parse(readFileSync(safePath(file), "utf8"));
+}
+function validValidationLimits(value) {
+  return value === undefined || Number.isInteger(value) && value >= 0 && value <= 3;
 }
 
 function archiveOriginals(body, prefix = []) {
@@ -169,16 +191,23 @@ function archiveOriginals(body, prefix = []) {
   return Object.keys(originals).length ? originals : undefined;
 }
 
-function observeSlots(missionPath, root, slots) {
+function pinnedDirectorRunId(records) {
+  const row = records.findLast(({kind}) => ["admission", "decision", "round"].includes(kind));
+  const body = row?.body.body;
+  return (row?.kind === "decision" ? body.prior : body)?.directorRunId;
+}
+
+function observeSlots(missionPath, root, slots, retryPredecessors, directorRunId) {
   const failure = key => new Error(`Architecture ledger integrity failure: native original does not prove slot ${key}.`);
   const read = (file, parse = nativeJSON) => {
     try { return parse(file); } catch (error) { if (error.code !== "ENOENT") throw failure("journal"); }
   };
-  if (!slots.length) return [];
+  const native = [];
+  if (!slots.length && !directorRunId) return {native};
   const mission = read(missionPath);
   if (mission?.id !== path.basename(missionPath, ".json") || mission.cwd !== root ||
       !Array.isArray(mission.runs) || !Array.isArray(mission.workflowChildren)) {
-    if (slots.every(slot => slot.runId === null)) return [];
+    if (slots.every(slot => slot.runId === null)) return {native};
     throw failure("mission");
   }
   const journals = new Map();
@@ -196,37 +225,90 @@ function observeSlots(missionPath, root, slots) {
     }
     return journals.get(runId);
   };
-  return slots.flatMap(({association, runId, terminal, digest}) => {
-    const { consultation, revision, key, attempt, phase, producer } = association;
+  function settlementFor(children, diagnosticKey, accept) {
+    const matches = [];
+    for (const {key, runId, workflowRunId, agent} of children) {
+      const entries = journalFor(workflowRunId);
+      const starts = entries.filter(item => item.type === "start" && item.key === key && item.runId === runId && hash(item.fingerprint));
+      for (const start of starts) for (const {result} of entries.filter(item => item.type === "settle" &&
+        item.key === key && item.fingerprint === start.fingerprint && item.result?.runId === runId)) {
+        if (accept && !accept(result)) continue;
+        const {reused, ...settlement} = result;
+        matches.push({key, result: settlement, agent});
+      }
+    }
+    if (matches.some(other => canonicalDigest(other) !== canonicalDigest(matches[0]))) throw failure(diagnosticKey);
+    return matches[0];
+  }
+  // Closed or inherited director slots need not be in the open cursor. Use
+  // only the terminal native settlement of the run ID pinned by the ledger.
+  const pinned = directorRunId && settlementFor(mission.workflowChildren.filter(item => item.runId === directorRunId &&
+    item.status === "completed" && item.agent === "pitako.architect" && item.key?.startsWith("director-")), "director predecessor");
+  const lineageDigest = pinned?.result.ok === true &&
+    [pinned.result, ...(pinned.result.results ?? [])].every(result => !nativeVeto(result) &&
+      (result.key === undefined || result.key === pinned.key) &&
+      (result.workflowKey === undefined || result.workflowKey === pinned.key) &&
+      (result.agent === undefined || result.agent === pinned.agent) &&
+      (result.runId === undefined || result.runId === directorRunId))
+    ? nativeLineageDigest(pinned.result) : undefined;
+  const pinnedDirectorLineage = lineageDigest ? {runId: directorRunId, lineageDigest} : undefined;
+  let directorResume = pinnedDirectorLineage ?? (directorRunId ? {runId: directorRunId} : undefined);
+  // Match the launch order: only a verified, usable director result advances
+  // the resume target. A rejection's lineage cannot supply its own predecessor.
+  for (const slot of slots) {
+    const observed = observeSlot(slot);
+    native.push(...observed);
+    const [reply] = observed;
+    if (reply?.dispatch.boundary === "confirmed" && reply.entry.sufficient && slot.association.key.startsWith("director-"))
+      directorResume = {runId: reply.entry.runId, lineageDigest: reply.lineageDigest};
+  }
+  return {native, ...(pinnedDirectorLineage ? {pinnedDirectorLineage} : {})};
+
+  function observeSlot({association, runId, terminal, digest, validationLimits}) {
+    const { consultation, revision, key, attempt, phase, producer, round } = association;
     const agents = phase === "architecture-factual"
       ? ["pitako.scout", "pitako.researcher", "pitako.evidence-auditor"] : ["pitako.architect"];
     const id = `${consultation}.v${revision}.${key}.a${attempt}`;
     const relative = `architecture/${consultation}/v${revision}/${key}-a${attempt}.json`;
     // A saved intention without a runId is ambiguous unless the native output
     // claim identifies the exact attempted publication, not just its reused key.
-    const matches = [];
-    for (const child of mission.workflowChildren.filter(item => item.key === key && agents.includes(item.agent) &&
-        (!runId || item.runId === runId) && ["completed", "failed", "stopped"].includes(item.status))) {
-      const entries = journalFor(child.workflowRunId);
-      const starts = entries.filter(item => item.type === "start" && item.key === key && item.runId === child.runId && hash(item.fingerprint));
-      for (const start of starts) for (const {result} of entries.filter(item => item.type === "settle" &&
-        item.key === key && item.fingerprint === start.fingerprint && item.result?.runId === child.runId)) {
-        const file = result.results?.find(row => row.savedOutputPath)?.savedOutputPath;
-        const mapping = result.outputPathMapping;
-        if (!runId && !(typeof file === "string" && (file.endsWith(`/${relative}`) ||
-            mapping?.savedPath === file && mapping.requestedPath === relative))) continue;
-        if (!runId && ["running", "queued", "pending", "starting"].includes(result.state)) continue;
-        const {reused, ...settlement} = result;
-        matches.push({result: settlement, agent: child.agent});
-      }
-    }
-    if (!matches.length && !runId) return [];
-    if (!matches.length || matches.some(other => canonicalDigest(other) !== canonicalDigest(matches[0]))) throw failure(key);
-    const {result, agent} = matches[0];
+    const settlement = settlementFor(mission.workflowChildren.filter(item => item.key === key && agents.includes(item.agent) &&
+        (!runId || item.runId === runId) && ["completed", "failed", "stopped"].includes(item.status)), key, result => {
+      if (runId) return true;
+      const file = result.results?.find(row => row.savedOutputPath)?.savedOutputPath;
+      const mapping = result.outputPathMapping;
+      return typeof file === "string" && (file.endsWith(`/${relative}`) ||
+        mapping?.savedPath === file && mapping.requestedPath === relative) &&
+        !["running", "queued", "pending", "starting"].includes(result.state);
+    });
+    if (!settlement && !runId) return [];
+    if (!settlement) throw failure(key);
+    const {result, agent} = settlement;
     const admitted = producer === null ? {...association, producer: agent.slice("pitako.".length)} : association;
-    const {entry, barrier} = projectNativeOriginal({id, association: admitted, agent, access: true,
-      schema: architectureOutputSchema(phase)}, result);
-    const dispatch = {...admitted, originalId: id, boundary: "intended"};
+    let resumeFrom;
+    const baseKey = predecessorKey(key);
+    if (baseKey) {
+      const prior = attempt > 1 && retryPredecessors.get(`${consultation}.v${revision}.${key}.a${attempt - 1}`);
+      let source;
+      if (prior?.kind === "validationRetry") {
+        const original = prior.original;
+        if (original.attempt !== attempt - 1 || original.producer !== admitted.producer ||
+            original.status !== "rejected" || !original.runId || !hash(original.digest)) throw failure(key);
+        source = observeSlot({association: {...admitted, attempt: original.attempt},
+          runId: original.runId, terminal: original.terminal, digest: original.digest, validationLimits})[0];
+        if (source?.dispatch.boundary !== "rejected" || source.barrier) throw failure(key);
+      } else if (attempt === 1 || prior?.kind === "factualRetry") {
+        source = native.findLast(({entry, dispatch}) => entry.key === baseKey && entry.revision === revision &&
+          entry.round === round && correctionKey(baseKey, entry.attempt) === key && dispatch.boundary === "rejected");
+      } else throw failure(key);
+      if (source?.dispatch.boundary === "rejected") resumeFrom = {runId: source.entry.runId, lineageDigest: source.lineageDigest};
+    } else if (key.startsWith("director-")) {
+      resumeFrom = directorResume;
+    }
+    const {entry, barrier} = projectNativeOriginal({id, association: admitted, agent, access: true, validationLimits,
+      schema: architectureOutputSchema(phase), resumeFrom}, result);
+    const dispatch = {...admitted, originalId: id, boundary: "intended",
+      ...(validationLimits === undefined ? {} : {validationLimits})};
     confirmNativeOriginal(entry, dispatch, result);
     if (runId && digest === null && entry.digest)
       throw new Error(`Architecture ledger integrity failure: slot ${key} has a missing-digest witness.`);
@@ -236,8 +318,10 @@ function observeSlots(missionPath, root, slots) {
       const original = read(file);
       if (original === undefined || canonicalDigest(original) !== entry.digest) throw failure(key);
     }
-    return [{entry, dispatch, ...(barrier ? {barrier} : {})}];
-  });
+    const lineageDigest = dispatch.boundary === "rejected" ||
+      dispatch.boundary === "confirmed" && entry.sufficient && key.startsWith("director-") ? nativeLineageDigest(result) : undefined;
+    return [{entry, dispatch, ...(barrier ? {barrier} : {}), ...(lineageDigest ? {lineageDigest} : {})}];
+  }
 }
 
 function observeSteering(missionPath, root, head, {round, keys: peers, refs, intentions}) {
@@ -533,18 +617,39 @@ export function verifyLedger(missionPath, consultation, expected, cwd = process.
   return records.map(row => ({ seq: row.seq, prev: row.prev, kind: row.kind, round: row.body.round, body: row.body.body }));
 }
 
+function architectureRetryPredecessors(prefix) {
+  const predecessors = new Map();
+  for (const row of prefix) {
+    if (row.kind !== "context") continue;
+    const body = row.body.body;
+    const kind = body.validationRetry ? "validationRetry" : "factualRetry";
+    for (const original of body.superseded ?? []) {
+      if (!body[kind]?.originalIds.includes(original.id)) continue;
+      if (predecessors.has(original.id))
+        throw new Error(`Architecture ledger integrity failure: conflicting retries for ${original.id}.`);
+      predecessors.set(original.id, {kind, original});
+    }
+  }
+  return predecessors;
+}
+
 /** Project context from a verified, pinned prefix; never read or publish ledger rows here. */
-export function pinnedArchitectureContext(prefix, identity, decisionDigest) {
+export function pinnedArchitectureContext(prefix, identity, decisionDigest, slots = [], retryPredecessors = architectureRetryPredecessors(prefix)) {
   const context = activeContext(prefix, identity);
   const closedRound = decisionDigest === undefined ? undefined : closedRoundProjection(prefix, identity);
   const decisionRecord = prefix.findLast(row => ["admission", "decision"].includes(row.kind));
   const carried = decisionRecord?.kind === "decision" && !prefix.slice(decisionRecord.seq).some(row => row.kind === "round")
     ? decisionRecord.body.body.prior?.originals?.filter(item => item.round === decisionRecord.body.round) : undefined;
   const retry = prefix.findLast(row => row.kind === "context" && row.body.body.factualRetry)?.body.body.factualRetry;
+  const predecessorIds = new Set(slots.flatMap(({association: {consultation, revision, key, attempt}}) =>
+    predecessorKey(key) && attempt > 1 ? [`${consultation}.v${revision}.${key}.a${attempt - 1}`] : []));
+  // Only immediate predecessors belong in the bounded observer receipt.
+  const correctionPredecessors = [...predecessorIds].map(id => retryPredecessors.get(id)).filter(Boolean);
   return { ...(Object.keys(context).length ? { context } : {}),
     ...(decisionDigest !== undefined ? { decision: decisionAt(prefix, decisionDigest) } : {}),
     ...(closedRound === undefined ? {} : { closedRound }),
     ...(carried === undefined ? {} : { carried }),
+    ...(correctionPredecessors.length ? { correctionPredecessors } : {}),
     ...(retry === undefined ? {} : { retry: {consultation: retry.consultation, revision: retry.revision, originalIds: retry.originalIds, authorization: true} }) };
 }
 
@@ -573,7 +678,8 @@ export function appendLedger(request, cwd = process.cwd()) {
       steering.saved.some(item => !keys(item, "key,originalId,state"))))
     throw new Error("Invalid architecture steering observation.");
   if (slots !== undefined && (!decisionDigest || !Array.isArray(slots) || slots.length > 16 || slots.some(slot =>
-      !keys(slot, "association,digest,runId,terminal") ||
+      !keys(slot, slot.validationLimits === undefined ? "association,digest,runId,terminal" : "association,digest,runId,terminal,validationLimits") ||
+      !validValidationLimits(slot.validationLimits) ||
       !keys(slot.association, "attempt,consultation,key,phase,producer,revision,round") ||
       slot.association.consultation !== consultation || !Number.isSafeInteger(slot.association.revision) ||
       !Number.isSafeInteger(slot.association.attempt) || !/^[\w-]{1,36}$/.test(slot.association.key) ||
@@ -594,10 +700,15 @@ export function appendLedger(request, cwd = process.cwd()) {
     // store even on replacement, including a possible committed admission.
     store = new PitakoStore(cwd);
   }
-  try {
+  const verifyAndApply = () => {
     current = store.verifyForWrite(validateRecords, fresh ? undefined : pinned);
+    return applyLedgerRequest(request, store, pinned, current, fresh, priorScope, false, cwd);
+  };
+  try {
+    // Use the verified chains again for this call's tip read and commit, not across native calls.
+    return priorScope ? verifyAndApply() : store.withSessionSync(verifyAndApply);
   } catch (error) {
-    if (!lostStore(error)) throw error;
+    if (current || !lostStore(error)) throw error;
     if (priorScope && error.recovery) current = error.recovery;
     else {
       if (!observe || memo || !identity) throw error;
@@ -608,6 +719,13 @@ export function appendLedger(request, cwd = process.cwd()) {
       recovered = true;
     }
   }
+  return applyLedgerRequest(request, store, pinned, current, fresh, priorScope, recovered, cwd);
+}
+
+function applyLedgerRequest(request, store, pinned, current, fresh, priorScope, recovered, cwd) {
+  const { missionPath, consultation, expected, record, observe, memo, identity, decisionDigest, slots, steering, adoptHuman } = request;
+  const { scope } = pinned;
+  const prior = record?.body?.priorDecision;
   if (priorScope) store = new PitakoStore(cwd, () => null, current);
   const tip = store.readRecords(scope, undefined, !fresh);
   boundMission(tip.records, missionPath);
@@ -619,11 +737,14 @@ export function appendLedger(request, cwd = process.cwd()) {
       const adopted = humanAdoption(tip.records, expected.count, adoptHuman, current, consultation, missionPath, steering, expected.head);
       if (adopted) return {...adopted, identity: current, ...(recovered ? {recovered: true} : {})};
     }
-    const native = slots === undefined ? undefined : observeSlots(missionPath, current.root, slots);
+    const retryPredecessors = architectureRetryPredecessors(prefix);
+    const context = pinnedArchitectureContext(prefix, current, decisionDigest, slots, retryPredecessors);
+    const observation = slots === undefined ? undefined : observeSlots(missionPath, current.root, slots, retryPredecessors, pinnedDirectorRunId(prefix));
     let steeringResult, inferredSteering;
     if (steering !== undefined) {
-      const peers = slots.filter(slot => slot.association.phase === "architecture-perspective" && slot.association.round === steering.round);
-      const reports = peers.flatMap(slot => native.filter(({entry}) => entry.key === slot.association.key && entry.round === steering.round && entry.runId && entry.digest && entry.relativePath));
+      const peers = slots.filter(slot => slot.association.phase === "architecture-perspective" &&
+        slot.association.round === steering.round && !predecessorKey(slot.association.key));
+      const reports = peers.flatMap(slot => observation.native.filter(({entry}) => entry.key === slot.association.key && entry.round === steering.round && entry.runId && entry.digest && entry.relativePath));
       const refs = reports.map(({entry}) => ({key: entry.key, runId: entry.runId,
         path: `${entry.artifactRoot}/${entry.relativePath}`, digest: entry.digest}));
       const confirmed = reports.filter(({entry}) => peers.some(slot => slot.runId === entry.runId));
@@ -648,8 +769,8 @@ export function appendLedger(request, cwd = process.cwd()) {
       excerpt = value.memo.slice(0, 240);
     }
     return { ...anchor(pinned.head), identity: current, ...(recovered ? { recovered: true } : {}),
-      ...pinnedArchitectureContext(prefix, current, decisionDigest),
-      ...(native === undefined ? {} : { native }),
+      ...context,
+      ...observation,
       ...(inferredSteering === undefined ? {} : {inferredSteering}),
       ...(steeringResult === undefined ? {} : { steering: steeringResult }),
       ...(pendingKind ? { pendingKind } : {}), ...(excerpt !== undefined ? { excerpt } : {}) };
@@ -683,6 +804,8 @@ export function appendLedger(request, cwd = process.cwd()) {
       throw new Error("A continuation cannot reset the same decision.");
   }
   const opKey = `${kind}:${expected.count + 1}`;
+  const {pinnedDirectorLineage} = priorScope && body.directorRunId
+    ? observeSlots(missionPath, current.root, [], undefined, body.directorRunId) : {};
   const originals = kind === "round" && !tip.records.some(row => row.seq === expected.count + 1)
     ? archiveOriginals(body, tip.records) : undefined;
   const committed = store.commit(scope, pinned.head, opKey, canonicalDigest({ missionPath, kind, round, body }),
@@ -709,6 +832,7 @@ export function appendLedger(request, cwd = process.cwd()) {
       ...(answered ? { answered: {round: answered.round, revision: answered.revision} } : {}),
       contextRound: Math.max(0, ...changes.map(row => row.body.round)),
       callerEvidence: changes.some(row => row.body.body.callerEvidence),
+      validationRetry: changes.some(row => row.body.body.validationRetry),
       ...(retry ? { retry: retry.superseded.map(({key, attempt}) => ({key, attempt})) } : {}),
     } };
   }
@@ -716,6 +840,7 @@ export function appendLedger(request, cwd = process.cwd()) {
     kind, body: committed.result, scope, seq: committed.head.seq, digest: committed.head.hash,
   }], committed.identity) : undefined;
   return { ...anchor(committed.head), identity: committed.identity,
+    ...(pinnedDirectorLineage ? {pinnedDirectorLineage} : {}),
     ...(closedRound === undefined ? {} : { closedRound }) };
 }
 

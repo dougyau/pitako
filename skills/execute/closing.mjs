@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { canonicalDigest, sha256 } from "../../extensions/canonical.mjs";
 import { safePath } from "../../extensions/hash-ledger.mjs";
 import { executeStore } from "./ledger.mjs";
+import { executeAnalysisSlot } from "../agent-names.mjs";
 // The ledger installs the owned Node TypeScript loader before this source closure.
 const { readNativeOriginal, readReviewOriginal } = await import("./loop.ts");
 const { verifyComplianceRenewal } = await import("../../extensions/execute-retained.ts");
@@ -9,18 +10,35 @@ const { assertClosingComplianceBudget, isContinuationBudgetCode } = await import
 
 // Shared with the sandbox root: publication never depends on a root-only result body.
 export function closingCompliance(value, original, agent, candidate, cancelledScope = []) {
-  if (!["fulfilled", "gaps", "blocked"].includes(value?.status) ||
-      typeof value.reason !== "string" || !value.reason.trim() ||
-      !Array.isArray(value.requirements) || !value.requirements.length ||
-      new Set(value.requirements.map(item => item?.id)).size !== value.requirements.length ||
-      value.requirements.some(item => !item || ["id", "source", "reason"].some(key =>
-        typeof item[key] !== "string" || !item[key].trim()) ||
-        !["fulfilled", "gap", "blocked", "not-applicable"].includes(item.status) ||
-        !Array.isArray(item.evidence) || !item.evidence.length || !Array.isArray(item.checks) ||
-        ![...item.evidence, ...item.checks].every(text => typeof text === "string" && text.trim())) ||
-      value.status === "fulfilled" && (!value.requirements.some(item => item.status === "fulfilled") ||
-        value.requirements.some(item => !["fulfilled", "not-applicable"].includes(item.status))))
-    throw new Error("Compliance lacks a meaningful source/reason/current-evidence requirements inventory.");
+  const invalid = [];
+  const text = value => typeof value === "string" && value.trim();
+  if (!["fulfilled", "gaps", "blocked"].includes(value?.status)) invalid.push("status");
+  if (!text(value?.reason)) invalid.push("reason");
+  const requirements = value?.requirements;
+  if (!Array.isArray(requirements) || !requirements.length) invalid.push("requirements");
+  else {
+    const seen = new Set();
+    for (const [index, item] of requirements.entries()) {
+      const path = `requirements.${index}`;
+      for (const field of ["id", "source", "reason"])
+        if (!text(item?.[field])) invalid.push(`${path}.${field}`);
+      if (text(item?.id) && seen.has(item.id)) invalid.push(`${path}.id`);
+      seen.add(item?.id);
+      if (!["fulfilled", "gap", "blocked", "not-applicable"].includes(item?.status) ||
+          value.status === "fulfilled" && !["fulfilled", "not-applicable"].includes(item?.status))
+        invalid.push(`${path}.status`);
+      if (!Array.isArray(item?.evidence) || !item.evidence.length || !item.evidence.every(text))
+        invalid.push(`${path}.evidence`);
+      if (!Array.isArray(item?.checks) || !item.checks.every(text)) invalid.push(`${path}.checks`);
+      if (invalid.length >= 7) break;
+    }
+    if (value.status === "fulfilled" && !requirements.some(item => item?.status === "fulfilled"))
+      invalid.push("requirements");
+  }
+  if (invalid.length)
+    throw Object.assign(new Error("Compliance lacks a meaningful source/reason/current-evidence requirements inventory."), {
+      violations: [{ rule: "compliance-inventory", ids: [original.key, ...new Set(invalid.slice(0, 7))] }],
+    });
   let reason = "", remaining = 1080;
   for (const point of value.reason.toWellFormed()) {
     const size = encodeURIComponent(JSON.stringify(point)).replace(/%[0-9A-F]{2}|[^%]/g, "x").length - 2;
@@ -68,22 +86,38 @@ export function resolveClosingPublication(root, request) {
   const { store, scope } = executeStore(root, request.invocation);
   const saved = store.readRecords(scope);
   const input = saved.records.find(row => row.seq === request.input.seq && row.digest === request.input.digest);
+  const slot = executeAnalysisSlot(request.compliance?.key);
   const seedRow = saved.records.findLast(row => row.kind === "review-originals" &&
     row.body.archiveSeed?.input.seq === request.input.seq &&
     row.body.archiveSeed.input.digest === request.input.digest &&
-    (request.compliance === null || ["", ".g2", ".g3"].some(generation =>
-      row.body.archiveSeed.complianceKey.replace(/\.compliance$/, `${generation}.compliance`) === request.compliance.key)));
+    (request.compliance === null || slot?.role === "compliance" &&
+      `${slot.base}.compliance` === row.body.archiveSeed.complianceKey));
   if (saved.identity.storeId !== request.storeId || !input || !seedRow)
     throw new Error("Closing publication integrity: missing archive seed");
   let seed = seedRow.body.archiveSeed;
   const admission = saved.records.find(row => row.kind === "root-admission")?.body;
   if (!admission) throw new Error("Closing publication integrity: missing admission");
+  function lineage(key, correction) {
+    const marker = saved.records.find(row => row.opKey === (correction === 1
+      ? `analysis-rejection:${key}` : `validation-retry:${key}`));
+    if (marker && (marker.kind !== "marker" || marker.seq <= seedRow.seq ||
+        marker.requestDigest !== canonicalDigest(marker.body) ||
+        canonicalDigest(marker.body.input) !== canonicalDigest(request.input) ||
+        (correction === 1 ? marker.body.rejected?.rejectedRef.key !== key :
+          marker.body.successor !== `${key}.c2`)))
+      throw new Error("changed compliance correction lineage");
+    return marker;
+  }
   try {
     for (const original of seedRow.body.originals) readReviewOriginal(original);
     let compliance, usage;
     if (request.compliance) {
-      if (request.compliance.key !== seed.complianceKey) {
-        const deadline = verifyComplianceRenewal(root, admission.association, seed.complianceKey, request.compliance);
+      if (slot.correction && (!lineage(slot.logicalKey, 1) || slot.correction === 2 && !lineage(slot.logicalKey, 2)))
+        throw new Error("missing compliance correction lineage");
+      if (slot.generation > 1) {
+        const deadline = verifyComplianceRenewal(root, admission.association, seed.complianceKey,
+          request.compliance, slot.logicalKey, key =>
+            lineage(key, 2) ? `${key}.c2` : lineage(key, 1) ? `${key}.c1` : key);
         seed = { ...seed, complianceTimeoutMs: deadline };
       }
       const verified = readNativeOriginal(root, { association: admission.association }, request.compliance, "pitako.reviewer");

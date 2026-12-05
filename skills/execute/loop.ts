@@ -8,8 +8,11 @@ import { readContextPeak, type CheckpointIntent } from "../../extensions/execute
 import { checkoutEvidence } from "../../extensions/spec-plans.ts";
 import { repositoryIdentity } from "../../extensions/board/workspace.ts";
 import { EXECUTE_TASK_GATES_MAX } from "../../extensions/execute-cursor.ts";
-import { MAX_GATE_LOG_BYTES, PitakoStore, StoreError } from "../../extensions/pitako-store.ts";
+import { executionStatePath } from "../../extensions/execute-state.ts";
+import { readNativeSettlement, workerResumeFromBaseline } from "../../extensions/execute-retained.ts";
+import { MAX_GATE_LOG_BYTES, PitakoStore, StoreError, type VerifiedStoreRecord } from "../../extensions/pitako-store.ts";
 import { pitakoAgentFamily } from "../agent-names.mjs";
+import { workerResumeConflict } from "./halt-evidence.mjs";
 import { openBoard, viewEntry, viewBudget, GATE_RESERVE, BINDING_BAND_BYTES, BOARD_VIEW_AUTHORITY, type Board, type Post } from "../../extensions/board/store.ts";
 import { ACCEPTANCE_HISTORY_ENTRIES_MAX, ACCEPTANCE_HISTORY_MAX, CANCELLED_SCOPE_MAX, COMPLETED_TASKS_MAX, GATE_TASK_MAX, GROUPED_BOARD_VIEW_MAX,
   SELECTED_TASK_MAX, W_MAX, assertFinalAcceptanceBudget, assertFinalAcceptanceSelectionBudget, decodeExecuteColumn, isContinuationBudgetCode, packTaskProgress, readPackedTaskProgress, selectedTaskBudgetBytes, throwContinuationBudget } from "./budget.ts";
@@ -52,13 +55,14 @@ export type Change = { kind: "add"; task: Task; reason: string } |
 export type Selection = { select: string | null; changes: Change[]; reason: string; acceptance?: Backlog["acceptance"] };
 export type BoardView = { topicId: number; authority: string; posts: (Pick<Post, "id" | "type" | "content" | "metadata"> & Partial<Pick<Post, "author" | "createdAt">>)[]; omitted: number };
 export type GateResult = { id: string; status: "pass" | "fail" | "timeout" | "error"; exit: number | null; ms: number; tail: string; logRef: string };
+type WorkerProducer = { key: string; runId: string; lineage?: { key: string; runId: string; observation: { seq: number; digest: string } } };
 type AcceptanceGateRef = { loop: number; gateKey: string };
 export type FinalAcceptance = AcceptanceGateRef & { candidate: { head: string; fingerprint: string };
   exec: Command[]; results: GateResult[] };
 export type GateReceipt = { before: Pick<ReturnType<typeof checkoutEvidence>, "head" | "fingerprint">; after: Pick<ReturnType<typeof checkoutEvidence>, "head" | "fingerprint">;
   mutated: boolean; gates: GateResult[]; metric: { value: number | null; error: string | null; logRef: string } | null;
   progress: Progress; stalled: boolean; contextPeak?: number | null; view: BoardView; reused?: AcceptanceGateRef; rerunOf?: AcceptanceGateRef;
-  workerOriginal?: { key: string; runId: string; path: string; sha256: string } };
+  workerOriginal?: WorkerProducer & { path: string; sha256: string } };
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 // The reserve is what remains after the full binding band and its Board envelope.
@@ -645,7 +649,7 @@ export async function runCommand(root: string, cmd: Command, store: PitakoStore<
 }
 export type GateInput = { root: string; specId: string; invocation: string; loop: number; attempt: number; key: string;
   task: Pick<Task, "id" | "gates" | "metric" | "progress">; workerStatus: string; writerSettled: true;
-  checkpoint?: CheckpointIntent; worker?: { key: string; runId: string }; revival?: { decision: string };
+  checkpoint?: CheckpointIntent; worker?: WorkerProducer; revival?: { decision: string };
   dbPath?: string; metricTimeoutMs?: number; reuse?: FinalAcceptance };
 type GateIdentity = { attemptKey: string; commandsDigest: string; workerStatus: string; progressInputDigest: string;
   workerOriginalDigest?: string; after: GateReceipt["after"] };
@@ -657,13 +661,67 @@ export function nativeSettlementMatchesAgent(settlement: Record<string, unknown>
       record(result) && result.agent !== undefined && result.agent !== agent));
 }
 
+function workerCorrectionProof(records: readonly VerifiedStoreRecord[], worker: WorkerProducer,
+  checkpoint: CheckpointIntent, children: readonly Record<string, unknown>[]) {
+  const base = worker.lineage ?? worker, op = `worker-correction:${base.key}`;
+  const start = records.find(row => row.opKey === op);
+  if (!start && !worker.lineage) return;
+  const before = records.find(row => row.opKey === `${op}:o1`), after = records.find(row => row.opKey === `${op}:o2`);
+  assert(start && before && after, "Incomplete worker correction observation");
+  const valid = (row: VerifiedStoreRecord) => record(row.body) && row.kind === "marker" &&
+    row.requestDigest === canonicalDigest(row.body) && row.prev === row.body.prev;
+  const matches = (row: VerifiedStoreRecord, next: Record<string, unknown>) =>
+    isDeepStrictEqual(next.predecessor, { seq: row.seq, digest: row.digest });
+  assert(valid(start) && valid(before) && valid(after) && record(start.body) && record(before.body) && record(after.body) &&
+    start.seq < before.seq && before.seq < after.seq &&
+    matches(start, before.body) && matches(before, after.body) && record(start.body.rejected) &&
+    start.body.rejected.key === base.key && start.body.rejected.runId === base.runId &&
+    record(after.body.correction) && after.body.correction.key === `${base.key}.c1` &&
+    text(after.body.correction.runId) && digest(after.body.correction.digest) &&
+    record(after.body.candidate) && isDeepStrictEqual(before.body.candidate, after.body.candidate),
+  "Worker correction observation integrity mismatch");
+  const { intent, anchor } = start.body;
+  assert(record(intent) && typeof intent.seq === "number" && record(anchor) && typeof anchor.seq === "number" &&
+    anchor.seq < start.seq && intent.seq < start.seq && records[anchor.seq - 1]?.digest === anchor.digest &&
+    records[intent.seq - 1]?.digest === intent.digest &&
+    isDeepStrictEqual(records[intent.seq - 1]?.body, checkpoint), "Worker correction checkpoint provenance mismatch");
+  for (const [stage, witness] of [["intent", start.body], ["o1", before.body], ["o2", after.body]] as const) {
+    const publisher = witness.publisher, key = `${base.key}.report-${stage}`;
+    const matches = children.filter(child => child.key === key);
+    assert(record(publisher) && publisher.key === key && matches.length === 1 &&
+      matches[0]!.agent === "pitako.loop-verify-selection" && matches[0]!.workflowRunId === publisher.workflowRunId &&
+      text(matches[0]!.runId), "Worker correction publisher integrity mismatch");
+    const child = matches[0]!, runId = child.runId as string, workflowRunId = child.workflowRunId;
+    const dirs = Array.isArray(child.artifactPaths) ? child.artifactPaths.filter((file: unknown): file is string =>
+      text(file) && path.isAbsolute(file) && path.basename(file) === runId) : [];
+    assert(dirs.length === 1 && text(workflowRunId) && path.basename(workflowRunId) === workflowRunId,
+      "Missing worker correction publisher provenance");
+    const published = readNativeSettlement(path.join(path.dirname(dirs[0]!), workflowRunId, "workflow-children.jsonl"),
+      key, runId, "pitako.loop-verify-selection");
+    assert(published.ok === true && text(published.output) && Array.isArray(published.results) &&
+      published.results.length === 1 && published.results[0].exitCode === 0,
+    "Worker correction publisher lacks a terminal receipt");
+    const receipt = JSON.parse(published.output.trim().split("\n").at(-1)!);
+    const row = stage === "intent" ? start : stage === "o1" ? before : after;
+    assert(isDeepStrictEqual(receipt.witness, witness) && isDeepStrictEqual(receipt.head, {seq: row.seq, hash: row.digest}),
+      "Worker correction publisher receipt differs from its committed observation");
+  }
+  const correction: WorkerProducer = { key: after.body.correction.key, runId: after.body.correction.runId,
+    lineage: { key: base.key, runId: base.runId, observation: { seq: after.seq, digest: after.digest } } };
+  assert(!worker.lineage || isDeepStrictEqual(worker, correction), "Worker correction lineage conflicts with its observation");
+  const { head, fingerprint } = after.body.candidate;
+  assert(text(head) && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(head) && digest(fingerprint), "Invalid worker correction candidate");
+  return { worker: correction, settlementDigest: after.body.correction.digest, candidate: { head, fingerprint } };
+}
+
 /** Resolve only the exact native producer, never a key-only lookup or an inline root copy. */
-export function readWorkerOriginal(input: Pick<GateInput, "root" | "checkpoint" | "worker">, accounting = true) {
-  const { agent, ...original } = readNativeOriginal(input.root, input.checkpoint!, input.worker!, "pitako.worker", accounting);
+export function readWorkerOriginal(input: Pick<GateInput, "root" | "checkpoint" | "worker">, accounting = true,
+  recoveryRecords?: readonly VerifiedStoreRecord[]) {
+  const { agent, ...original } = readNativeOriginal(input.root, input.checkpoint!, input.worker!, "pitako.worker", accounting, recoveryRecords);
   return original;
 }
-export function admitWorkerOriginal(input: Parameters<typeof readWorkerOriginal>[0]) {
-  const original = readWorkerOriginal(input);
+export function admitWorkerOriginal(input: Parameters<typeof readWorkerOriginal>[0], recoveryRecords?: readonly VerifiedStoreRecord[]) {
+  const original = readWorkerOriginal(input, true, recoveryRecords);
   const size = bytes(original);
   if (size > W_MAX)
     throwContinuationBudget("worker", `Worker original uses ${size} UTF-8 bytes; limit is ${W_MAX}.`);
@@ -671,11 +729,29 @@ export function admitWorkerOriginal(input: Parameters<typeof readWorkerOriginal>
 }
 
 export function readNativeOriginal(root: string, checkpoint: CheckpointIntent,
-  worker: { key: string; runId: string }, agent: "pitako.worker" | "pitako.reviewer", accounting: boolean | "settlement" = true) {
-  assert(worker && checkpoint && (agent === "pitako.reviewer" || worker.key === checkpoint.key) && text(worker.runId), "Missing gate worker producer");
+  worker: WorkerProducer, agent: "pitako.worker" | "pitako.reviewer", accounting: boolean | "settlement" = true,
+  recoveryRecords?: readonly VerifiedStoreRecord[]) {
+  assert(worker && checkpoint && (agent === "pitako.reviewer" ||
+    (worker.lineage ? worker.lineage.key === checkpoint.key && worker.key === `${checkpoint.key}.c1` &&
+      text(worker.lineage.runId) && worker.lineage.runId !== worker.runId : worker.key === checkpoint.key)) &&
+    text(worker.runId), "Missing gate worker producer");
   key(worker.key);
   const mission = JSON.parse(readFileSync(safePath(checkpoint.association.missionPath), "utf8"));
   assert(mission.id === checkpoint.association.missionId && Array.isArray(mission.workflowChildren), "Worker mission identity mismatch");
+  let correction;
+  if (agent === "pitako.worker" && (worker.lineage ||
+      mission.workflowChildren.some((child: {key?: string}) => child.key === `${checkpoint.key}.c1`))) {
+    const { invocation } = checkpoint.association;
+    const epoch = checkpoint.key.slice(`invoke-${invocation}`.length).match(/^\.e([1-9]\d*)\./)?.[1] ?? "0";
+    const cursor = JSON.parse(readFileSync(safePath(executionStatePath(checkpoint.association)), "utf8"))["pitako-execute"];
+    assert(cursor.invocation === invocation && cursor.root === root && cursor.epoch === Number(epoch) &&
+      cursor.associationDigest === canonicalDigest(checkpoint.association), "Worker correction cursor identity mismatch");
+    const { records } = new PitakoStore(root, () => null, { root, storeId: cursor.storeId })
+      .readRecords(`exec:${invocation}.e${epoch}`, cursor.head, true);
+    correction = workerCorrectionProof(records, worker, checkpoint, mission.workflowChildren);
+    assert(correction, "Missing worker correction observation");
+    worker = correction.worker;
+  }
   const children = mission.workflowChildren.filter((child: any) => child.key === worker.key && child.runId === worker.runId);
   const family = pitakoAgentFamily(agent);
   assert(children.length === 1 && pitakoAgentFamily(children[0].agent) === family, "Worker native producer identity mismatch");
@@ -699,9 +775,11 @@ export function readNativeOriginal(root: string, checkpoint: CheckpointIntent,
   assert(record(value) && record(step.structuredOutput) &&
     digest === canonicalDigest(step.structuredOutput), "Worker native original digest mismatch");
   // Status steps omit usage; the native workflow settlement retains the aggregate SingleResult.
+  const resume = agent === "pitako.worker" && recoveryRecords && !worker.lineage
+    ? workerResumeFromBaseline(recoveryRecords, worker.key) : undefined;
   let usage, settled;
-  if (accounting && (accounting === "settlement" || agent === "pitako.reviewer" && worker.key.endsWith(".compliance") ||
-      text(native.parentWorkflowRunId))) {
+  if (correction || accounting && (accounting === "settlement" || agent === "pitako.reviewer" && /\.compliance(?:\.c[12])?$/.test(worker.key) ||
+      resume || text(native.parentWorkflowRunId))) {
     assert(text(native.parentWorkflowRunId) && path.basename(native.parentWorkflowRunId) === native.parentWorkflowRunId,
       "Reviewer native workflow identity unavailable");
     const journal = safePath(path.join(path.dirname(directories[0]!), native.parentWorkflowRunId, "workflow-children.jsonl"));
@@ -718,17 +796,25 @@ export function readNativeOriginal(root: string, checkpoint: CheckpointIntent,
         settled ??= entry.result;
       }
     }
-    if (settled) {
-      if (agent === "pitako.worker" && typeof settled.output === "string" && /^\s*\{/.test(settled.output)) {
-        let binding;
-        try { binding = JSON.parse(settled.output); } catch { throw new Error("Invalid complete worker binding JSON."); }
-        assert(canonicalDigest(binding) === digest, "Changed/conflicting worker binding.");
-      }
-      usage = settled.results[0].usage;
-    }
   }
+  const conflict = workerResumeConflict(settled, resume, isDeepStrictEqual);
+  if (conflict) throw new StoreError("execute-continuation-integrity", conflict);
+  if (settled) {
+    if (worker.lineage)
+      assert(isDeepStrictEqual(settled.continuation?.runIds?.slice(-2), [worker.lineage.runId, worker.runId]),
+        "Worker correction native predecessor mismatch");
+    if (agent === "pitako.worker" && typeof settled.output === "string" && /^\s*\{/.test(settled.output)) {
+      let binding;
+      try { binding = JSON.parse(settled.output); } catch { throw new Error("Invalid complete worker binding JSON."); }
+      assert(canonicalDigest(binding) === digest, "Changed/conflicting worker binding.");
+    }
+    usage = settled.results[0].usage;
+  }
+  if (correction)
+    assert(settled && canonicalDigest(settled) === correction.settlementDigest, "Worker correction settlement differs from its observation");
   if (accounting === "settlement") assert(settled, "Native analysis settlement unavailable");
   return { value, agent: producerAgent, ...(usage ? { usage } : {}), ...(accounting === "settlement" ? { settlement: settled } : {}),
+    ...(correction ? { observedCorrection: correction.candidate } : {}),
     reference: { ...worker, path: file, sha256: createHash("sha256").update(bytes).digest("hex") } };
 }
 
@@ -777,6 +863,9 @@ export async function gate(input: GateInput, finalRequest?: { digest: string; pr
     directory = safePath(path.join(parent, `${attemptKey}.gate${retry ? `.r${retry}` : ""}`));
     const saved = retained.find(row => row.opKey === `gate:${path.basename(directory)}`)?.body as SavedGateReceipt | undefined;
     if (!saved) {
+      if (original?.observedCorrection)
+        assert(current.head === original.observedCorrection.head && current.fingerprint === original.observedCorrection.fingerprint,
+          "Candidate changed after worker correction; no gates authorized");
       if (finalAcceptance) {
         // Use the committed definitions before execution fills in or raises timeouts.
         // Cached gate evidence does not enter the fresh branch.

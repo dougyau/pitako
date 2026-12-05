@@ -315,7 +315,9 @@ async function selectionBoard(root: string, dbPath: string, bytes: number, many:
 }
 
 test.each(["live", "cut"])("production close refuses an over-budget a3 after a maximal failing a2 (%s)", mode => composition.ownWorkflow(async () => {
-  const host = fixture(selectionSpec, { realCheckout: true, rootPrefixBytes: 83 });
+  // Keep the registered script and real grouped producers; the SDK worker is
+  // not needed to prove launch sizing or replay of the saved a2 baseline.
+  const host = fixture(selectionSpec, { realCheckout: true, rootPrefixBytes: 83, controlledRegisteredWorkflow: true });
   host.setLimit(1);
   const invocation = "human-1", prefix = `invoke-${invocation}.l1.t1`;
   const a1 = `${prefix}.a1`, a2 = `${prefix}.a2`, a3 = `${prefix}.a3`, closeKey = `${a2}.close`;
@@ -581,7 +583,7 @@ test.each([
         afterStep: async step => {
           if (cut !== "baseline") return;
           if (step === key + ".apply") {
-            const {appendExecuteTodoRecords} = await import(${JSON.stringify(new URL("../extensions/execute-todo-projection.ts", import.meta.url).href)});
+            const {appendExecuteTodoRecords} = await import(${JSON.stringify(new URL("../extensions/pitako-store.ts", import.meta.url).href)});
             appendExecuteTodoRecords(metadata.root, invocation, "request", [{v:1, invocation,
               requestId:"late-cancel", taskId:"change1", kind:"cancel", origin:"main", at:1}]);
           }

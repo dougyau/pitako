@@ -4,6 +4,7 @@ import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { pathToFileURL } from "node:url";
 import { canonicalDigest, canonicalJSON, sha256 as digest } from "../../extensions/canonical.mjs";
+import { workerAttemptProducer } from "./halt-evidence.mjs";
 const { PitakoStore, StoreError } = await import("../../extensions/pitako-store.ts");
 const { baselineHistoryFacts, closingArchiveFields, copyPlanReferencePaths, copyWorkerKnowledge, copyWorkerKnowledgePosts, normalizedWorkerKnowledge, readContinuation, summarizeRequestPage, workerKnowledgeReference } =
   await import("../../extensions/execute-state.ts");
@@ -119,7 +120,7 @@ function projectionRows(rows) {
   const operationName = row => {
     const key = row.opKey.slice("operation:".length);
     if (/\.a[1-9]\d*\.(close|baseline|gate)$/.test(key)) return key.split(".").at(-1);
-    if (/\.selectionIO(?:\.d1)*$/.test(key)) return "selection";
+    if (/\.selectionIO(?:\.d1|\.c2)?$/.test(key)) return "selection";
     if (/\.(?:advance|nextAdvance)(?:\.v[1-9]\d*)?$/.test(key)) return "advance";
     return row.body.operation;
   };
@@ -249,7 +250,7 @@ export function compactBacklogStep(operation, name, result) {
 export function finalGateSelectionRow(rows, gateKey) {
   const key = gateKey.replace(/\.r\d+$/, "").replace(/\.acceptance\.g[23]\.gate$/, ".acceptance.gate");
   return rows.findLast(row => row.kind === "operation" && row.body.operation === "selection" &&
-    row.body.request.apply?.key?.replace(/\.selection(?:\.d1)?$/, ".acceptance.gate") === key);
+    row.body.request.apply?.key?.replace(/\.selection(?:\.d1|\.c2)?$/, ".acceptance.gate") === key);
 }
 
 export function finalGateSelectionResult(rows, row, before = Infinity) {
@@ -374,9 +375,11 @@ export function taskReviewWorkerHistory(input, records) {
     records.findLast(row => row.kind === "marker" && row.body.operation === "gate" &&
       row.body.request?.key === request?.key);
   const original = gate?.body.workerOriginal;
+  const producer = workerAttemptProducer(original?.reference);
+  const requested = workerAttemptProducer(request?.worker);
   if (operation?.kind !== "operation" || operation.body.operation !== "gate" || gate?.kind !== "marker" ||
-      gate.seq <= operation.seq || !original?.value || !request.worker || original.reference?.key !== request.worker.key ||
-      original.reference.runId !== request.worker.runId ||
+      gate.seq <= operation.seq || !original?.value || !requested || producer?.key !== requested.key ||
+      producer.runId !== requested.runId ||
       canonicalDigest({ operation: "gate", ...request }) !== operation.requestDigest)
     throw new StoreError("execute-continuation-integrity", "Task review recovery lacks its committed gate worker original.");
   return { ref: { seq: gate.seq, digest: gate.digest, contentDigest: canonicalDigest(original.value) },
@@ -627,7 +630,7 @@ function foldExecuteProjection(rows, sources) {
       const priorKey = checkpoint.key.replace(/\.a([2-9]|[1-9]\d+)$/, (_, attempt) => `.a${Number(attempt) - 1}`);
       const foldedContinuation = closeReceipt && (closeReceipt.body.key === `${checkpoint.key}.close` ||
         !continuation && next?.captured && priorKey !== checkpoint.key && closeReceipt.body.key === `${priorKey}.close`)
-        ? foldCloseContinuation(closeReceipt, sources, prompt.selectedTask?.gates, workerOriginal?.reference.key) : null;
+        ? foldCloseContinuation(closeReceipt, sources, prompt.selectedTask?.gates, workerAttemptProducer(workerOriginal?.reference)?.key) : null;
       prompt.execution = { plan: selection.plan, backlogPath, checkpoint: workerCheckpoint ?? selectionIntent, worker: workerOriginal,
         ...(control.operation.operation === "selection" && selection.recoveries ? { recoveries: selection.recoveries } : {}),
         ...(taskReviewRecovery?.gate.seq === control.operation.input.seq ? { taskReviewRecovery } : {}),
@@ -774,7 +777,7 @@ export function closedWorkerHistory(row, sources) {
   const packet = readContinuation(row.body.continuation);
   if (!packet?.next) return undefined;
   const original = closeSource(row, sources, packet.gate, "marker").workerOriginal;
-  if (!original?.value || `${original.reference?.key}.close` !== row.body.key)
+  if (!original?.value || `${workerAttemptProducer(original.reference)?.key}.close` !== row.body.key)
     throw new StoreError("store-corrupt", "Close continuation worker source integrity mismatch");
   const value = closedWorkerDecision(original);
   return { ref: closedWorkerDecisionRef({ seq: row.seq, digest: row.digest }, value), reference: original.reference, value };
@@ -800,10 +803,11 @@ function foldCloseContinuation(row, sources, definitions, activeWorkerKey) {
   const seal = resolve(packet.seal, "seal");
   const intent = resolve(packet.attempt, "intent");
   const original = gate.workerOriginal;
+  const producer = workerAttemptProducer(original?.reference);
   if (!continuation || request.gate.checkpoint.key !== continuation.attempt.key ||
       intent.key !== (packet.next ? request.nextBaseline[seal.result.receipt.outcome]?.key :
-        request.gate.checkpoint.key) || original?.reference?.key !== continuation.attempt.key ||
-      !original.reference.runId || original.reference.runId !== continuation.attempt.launch?.runId)
+        request.gate.checkpoint.key) || producer?.key !== continuation.attempt.key ||
+      !producer.runId || producer.runId !== continuation.attempt.launch?.runId)
     throw new StoreError("store-corrupt", "Close continuation source integrity mismatch");
   const { key: workerKey, taskId } = continuation.attempt;
   const prior = sources.slice(0, packet.input.seq - 1);
@@ -1148,11 +1152,12 @@ function resolveKnowledge(key, value, rows) {
   if (!isKnowledgeReference(value)) return value;
   const { original, digest, handoff } = value;
   const source = rows.findLast(row => row.kind === "marker" &&
-    row.body.workerOriginal?.reference?.key === key &&
+    workerAttemptProducer(row.body.workerOriginal?.reference)?.key === key &&
+    row.body.workerOriginal.reference.key === original?.key &&
     row.body.workerOriginal.reference.runId === original?.runId &&
     row.body.workerOriginal.reference.sha256 === original.sha256)?.body.workerOriginal;
   const normalized = normalizedWorkerKnowledge(source?.value.knowledge);
-  if (original?.key !== key || !source || canonicalDigest(normalized) !== digest || normalized.handoff !== handoff)
+  if (!source || canonicalDigest(normalized) !== digest || normalized.handoff !== handoff)
     throw new StoreError("execute-continuation-integrity", "Committed worker knowledge reference integrity mismatch");
   return normalized;
 }
@@ -1177,7 +1182,7 @@ export function resolveUnitIntents(record, rows) {
   const intents = resolveFrameIntents(frame, rows);
   const last = Object.values(intents).at(-1);
   if (last.loop !== record.loop || last.attempt !== record.body.attempt ||
-      last.taskId !== record.body.taskId || last.key !== record.body.result.ref.key)
+      last.taskId !== record.body.taskId || last.key !== workerAttemptProducer(record.body.result.ref).key)
     throw new StoreError("execute-continuation-integrity", "Unit intent reference integrity mismatch");
   // Source-only interrupted attempts never had an admitted worker result.
   const reviewed = new Set([last.attempt, ...record.body.results.map(result => result.attempt)]);
@@ -1220,7 +1225,7 @@ export function loopSummaries(root, invocation, expected) {
 }
 
 export function closingFinishKey(invocation, loop, complianceKey, epoch = invocationStore.getStore()?.epoch ?? 0) {
-  const base = complianceKey?.replace(/\.compliance$/, "") ??
+  const base = complianceKey?.replace(/\.compliance(?:\.c[12])?$/, "") ??
     `invoke-${invocation}${epoch ? `.e${epoch}` : ""}.l${loop}`;
   return `${base}.finishDrain.drain`;
 }

@@ -7,10 +7,10 @@ import { processBudget, expectProcessBudget, type Processes } from "./process-bu
 import type { createGitFake } from "./git-fake.ts";
 import { gitFakeBootstrap } from "./git-fake-env.ts";
 import { gitFakeFixture } from "./git-fake-fixture.ts";
-import { childResponse } from "./plan-execute-composition.ts";
+import { childResponse, controlledWorkflow } from "./plan-execute-composition.ts";
 const { admitExecuteRoot, appendLedger, verifyLedger, loopSummaries, ledgerProjection, summarizeLoops, committedIntent, commitExecute, executeEpoch, executeScope, executeStore, resolveSealerIntents, withExecuteStore } =
   await import(path.resolve("skills/execute/ledger.mjs"));
-const { resolveStoredGroupedInput, recoverStoredWorker, receiptTransport, receiptData, transportOutput, commitStoredGate, commitFinalGate, publishFinalReview, commitTaskReviewContext, taskDeltaIntents, recordBaselineInput, closeContinuation, groupedBaselineBudget, recordFinalDrainInput, retainSelectionRejection, replaySelectionRejection } = await import("../../skills/execute/loop-io.mjs");
+const { runOperation, resolveStoredGroupedInput, verifyRetainedDirectorRejections, recoverStoredWorker, receiptTransport, receiptData, transportOutput, commitStoredGate, commitFinalGate, publishFinalReview, commitTaskReviewContext, taskDeltaIntents, recordBaselineInput, closeContinuation, groupedBaselineBudget, recordFinalDrainInput, retainSelectionRejection, replaySelectionRejection } = await import("../../skills/execute/loop-io.mjs");
 const { commitRequestObservation } = await import(path.resolve("skills/execute/observe.mjs"));
 import { canonicalDigest, canonicalJSON as canonicalViewJSON } from "../../extensions/canonical.mjs";
 import { BOARD_VIEW_AUTHORITY, viewBudget } from "../../extensions/board/store.ts";
@@ -23,12 +23,14 @@ import { A_max, CONTINUATION_BUDGET_CODE_PATTERN, CONTINUATION_BUDGET_PREFIX, GA
   selectedTaskProjection } from "../../skills/execute/budget.ts";
 import { boundClosingArchiveSource, boundEpochAdvanceReplay, boundExecuteBaselineHistory, boundExecuteHostHalt, readExecuteAdmission, readExecuteSelectionReplay, readExecuteTimeoutProjection, readInitialAdvanceReplay } from "../../extensions/execute-progress.ts";
 import { StoreError, type VerifiedStoreRecord } from "../../extensions/pitako-store.ts";
-import { boundRetainedAnalyses, earlyAnalysisReplayGap, earlyAnalysisReplayRole, retainedExecuteHalt } from "../../extensions/execute-retained.ts";
+import { boundRetainedAnalyses, earlyAnalysisReplayGap, earlyAnalysisReplayRole, retainedExecuteHalt, verifyIntegratedReviewChain } from "../../extensions/execute-retained.ts";
 import { checkoutEvidence, digest, inspectionSnapshot, specBinding, specChunks } from "../../extensions/spec-plans.ts";
 import { updateProgress, apply, backlogPath, reviewOriginals, readReviewOriginal, readWorkerOriginal, cancelledScope, readBacklog, taskGateWireReader, type GateResult, type Selection } from "../../skills/execute/loop.ts";
 import { closingCompliance, closingArchive, resolveClosingPublication } from "../../skills/execute/closing.mjs";
+import { correctionSource } from "../../skills/correction.mjs";
 import { reviewSynthesisScript } from "../../skills/review/synthesis.mjs";
-import { planConflictReason, checkpointMismatchReason, settledBarrier, inspectorConflictReason, viewOverflowReason, checkpointWitnessIssue, nativeReference } from "../../skills/execute/halt-evidence.mjs";
+import { directorValidationSource, planConflictReason, checkpointMismatchReason, settledBarrier, inspectorConflictReason,
+  viewOverflowReason, checkpointWitnessIssue, nativeReference } from "../../skills/execute/halt-evidence.mjs";
 import { reviewModels } from "../../extensions/review-settings.ts";
 import { closeSuccessorRefusal, EXECUTE_STATE_VERSION, executeContinuationScript, executionStatePath } from "../../extensions/execute-state.ts";
 import { executionResource } from "../../extensions/plan-execute.ts";
@@ -37,7 +39,7 @@ import { DEFAULT_TASK_REVIEWER, DEFAULT_TASK_SYNTHESIS } from "../../extensions/
 import { verifyGate } from "../../extensions/access-receipts.mjs";
 import { MISSION_STATE_MAX_BYTES } from "../../node_modules/pi-subagents/src/missions/workflow-state.js";
 import { runWorkflowScript, type WorkflowScriptChildResult } from "../../node_modules/pi-subagents/src/workflows/scripted-workflow.js";
-import { pitakoAgentFamily, pitakoReviewerAgent } from "../../skills/agent-names.mjs";
+import { executeAnalysisSlot, pitakoAgentFamily, pitakoReviewerAgent, reviewSlot } from "../../skills/agent-names.mjs";
 
 const executeSource = readFileSync(new URL("../../skills/execute/workflow.js", import.meta.url), "utf8");
 const canonicalSource = readFileSync(new URL("../../skills/workflow-canonical.js", import.meta.url), "utf8");
@@ -46,6 +48,7 @@ const reviewSource = canonicalSource + "\n" + reviewSynthesisScript +
 
 export function continuationCodec(script = executeContinuationScript(), sources: NonNullable<ReturnType<typeof boundExecuteBaselineHistory>>["sources"] = []) {
   return new Function("sources", `${canonicalSource}
+${directorValidationSource}
 ${script}
 const config = { stateVersion: ${EXECUTE_STATE_VERSION} };
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -58,7 +61,7 @@ return { encodeContinuation, decodeLoopIOOutput, admitTaskReviewProjection, Stor
 // Shared by tests/execute-workflow-*.test.ts. Mutable state lives in the per-file
 // factory below: each test file owns its roots and settlements, even when Bun
 // loads several files in one process.
-export const source = `${closingCompliance.toString()}\n${closingArchive.toString()}\nconst readTaskGateWire = (${taskGateWireReader})(decodeExecuteColumn, readPackedTaskProgress);\n${planConflictReason.toString()}\n${checkpointMismatchReason.toString()}\n${settledBarrier.toString()}\n${inspectorConflictReason.toString()}\n${viewOverflowReason.toString()}\n${checkpointWitnessIssue.toString()}\n${nativeReference.toString()}\n${executeCursorValidationScript()}\n${executeContinuationScript()}\nconst pitakoReviewLibraryMode = true;\n${reviewSource}\n${executeSource}`;
+export const source = `${correctionSource}${directorValidationSource}${closingCompliance.toString()}\n${closingArchive.toString()}\nconst readTaskGateWire = (${taskGateWireReader})(decodeExecuteColumn, readPackedTaskProgress);\n${planConflictReason.toString()}\n${checkpointMismatchReason.toString()}\n${settledBarrier.toString()}\n${inspectorConflictReason.toString()}\n${viewOverflowReason.toString()}\n${checkpointWitnessIssue.toString()}\n${nativeReference.toString()}\n${executeCursorValidationScript()}\n${executeContinuationScript()}\nconst pitakoReviewLibraryMode = true;\n${reviewSource}\n${executeSource}`;
 const globalConfig = {
   root: "/owned/designated", id: "spec", invocation: "human-1", missionId: "native.mission-1", missionPath: "/native/exact-mission",
   inspections: ["initial", "loop-1", "loop-2", "loop-3", "loop-4", "initial.r1", "initial.r2"].map(phase => ({ key: `inspect-${phase}`, command: "READ" })),
@@ -147,7 +150,7 @@ const task = (id: string, kind = "implementation") => ({ id, kind, goal: `Goal $
   checks: [{ id: `${id}-check`, requirement: "spec:criterion-1", command: `bun test ${id}`, cwd: config.root }] });
 type FixtureOptions = { humanPosts?: any[]; metadataPadding?: number; taskCount?: number; findings?: boolean; readOnly?: boolean;
   realCheckout?: boolean; retainSnapshots?: boolean; rawWorkerReceipts?: boolean;
-  keepWalOpen?: boolean;
+  keepWalOpen?: boolean; controlledRegisteredWorkflow?: boolean;
   rootPrefixBytes?: number;
   gateTail?: (key: string, id: string) => string | undefined;
   boardAuthority?: string;
@@ -287,7 +290,9 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
   let failSave: ((value: any) => boolean) | undefined;
   let status: (ref: string) => Result | Promise<Result> = ref =>
     copy(native.has(ref) ? { ...native.get(ref)!,
-      output: `Run: ${native.get(ref)!.runId}\nState: complete\n` } : { ok: true, output: "", results: [] });
+      output: `Run: ${native.get(ref)!.runId}\nState: complete\n` } : /\.c[12]$/.test(ref)
+      ? { ok: false, output: `Status target: run ${ref}\nSpawn budget: 2/64 used\nActive async capacity: 1/4 used\nAsync run not found. Provide id or dir.`, results: [] }
+      : { ok: true, output: "", results: [] });
   let responder: ((request: Request, normal: () => Result) => Result | Promise<Result>) | undefined;
   let taskGatePass: ((key: string, id: string) => boolean) | undefined;
   let launchResponder: ((request: Request, normal: () => Promise<Result>) => Result | Promise<Result>) | undefined;
@@ -324,7 +329,9 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
       remaining: [], knowledge: { findings: [], handoff: "Current assigned source has no pending defects." } };
   };
   function result(request: Request, value: any): Result {
-    if (request.resume && /\.t\d+\.a\d+$/.test(request.key)) request = { ...request, agent: "pitako.worker" };
+    if (request.resume && /\.t\d+\.a\d+(?:\.c1)?$/.test(request.key)) request = { ...request, agent: "pitako.worker" };
+    if (request.resume && /\.director\.c[12]$/.test(request.key))
+      request = { ...request, agent: native.get(request.resume)?.agent };
     let savedOutputPath: string | undefined;
     if (request.phase?.startsWith("review-")) {
       const required = JSON.parse(request.task.split("ESSENTIAL ORIGINALS (data): ")[1]!.split("\n")[0]!);
@@ -341,12 +348,16 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
       writeFileSync(savedOutputPath, JSON.stringify(value));
     }
     let structuredOutputPath = `/native/witness/${request.key}.json`;
-    if (request.key.endsWith(".compliance")) {
+    if (/\.compliance(?:\.c[12])?$/.test(request.key)) {
       structuredOutputPath = path.join(root, ".pi/subagents/compliance-originals", request.key + ".json");
       mkdirSync(path.dirname(structuredOutputPath), { recursive: true });
       writeFileSync(structuredOutputPath, JSON.stringify(value));
+      savedOutputPath = structuredOutputPath;
     }
     return { ok: true, agent: request.agent ?? pitakoReviewerAgent(request.key) ?? "pitako.reviewer", runId: nativeRunId(request.key), output: "Output saved to: /not-the-binding/preview.md",
+      ...(request.phase?.startsWith("review-") ? {key: request.key} : {}),
+      ...(request.resume && /\.t\d+\.a\d+$/.test(request.key)
+        ? {continuation: {runIds: [request.resume, nativeRunId(request.key)]}} : {}),
       ...(request.model ? { model: request.model } : {}),
       outputReference: `/native/output/${request.key}.json`, outputArtifactPath: `/native/binding/${request.key}.json`,
       outputPathMapping: { requestedPath: String(request.output), savedPath: `/native/remapped/${request.key}.json` },
@@ -357,11 +368,15 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
   function normal(request: Request, grouped = false): Result {
     const loop = Number(request.key.match(/\.l(\d+)\./)?.[1] ?? 1);
     let value: any;
-    if (/\.task-(reviewer|synthesis)$/.test(request.key)) {
+    if (/\.task-(reviewer|synthesis)(?:\.c[12])?$/.test(request.key)) {
       const answer = { verdict: "Satisfied", score: 10, findings: [] };
       return result(request, { completeness: answer, correctness: answer, scope: answer, conflict: false });
     }
     if (request.resume && /\.t\d+\.a\d+$/.test(request.key)) return result(request, worker(request));
+    if (request.resume && /\.t\d+\.a\d+\.c1$/.test(request.key)) return {
+      ...result(request, {status: "complete", work: "Corrected worker report", remaining: []}),
+      key: request.key, continuation: {runIds: [request.resume, nativeRunId(request.key)]},
+    };
     if (request.agent === "pitako.request-observer") {
       const input = JSON.parse(request.task);
       const page = { version: 1, ok: true, invocation: input.invocation, requests: [], next: null };
@@ -590,20 +605,20 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
       results: [{ index: 0, agent: request.agent, task: request.task, exitCode: 0,
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 } }] } satisfies WorkflowScriptChildResult;
     }
-    if (/\.director(?:\.d1)?$/.test(request.key)) value = plan(loop);
+    if (/\.director(?:\.c[12]|\.d1)?$/.test(request.key)) value = plan(loop);
     else if (request.agent === "pitako.worker") value = worker(request);
     else if (request.key.includes(".recover")) {
       const original = [...native.values()].find(entry => entry.runId === nativeRunId(`invoke-human-1.l${loop}.director`))?.structuredOutput ?? null;
       value = { status: original ? "recovered" : "lost", reason: "Exact full original native value observed using retained refs", original,
         workerResult: null, originalAvailable: !!original, binding: original ? "identical" : "absent",
         comparison: original ? "equal-full-json" : "neither", provenance: [`/native/binding/invoke-human-1.l${loop}.director.json`] };
-    } else if (request.key.endsWith(".compliance")) value = { status: "fulfilled", reason: "Full source inventory matches current requirements and checks",
+    } else if (/\.compliance(?:\.c[12])?$/.test(request.key)) value = { status: "fulfilled", reason: "Full source inventory matches current requirements and checks",
       requirements: Array.from({ length: 17 }, (_, index) => ({ id: `criterion-${index + 1}`, source: `spec:Acceptance criteria:${index + 1}`,
         reason: `Reachable requirement ${index + 1} implemented in actual source`, status: "fulfilled", evidence: ["src/entry.ts:1", "/native/work-result.json"], checks: ["/native/check.log"] })) };
     else if (request.key.endsWith(".demand-observation")) value = { memo: "Advisory only", evidenceLimits: ["Controlled summaries"], observations: [] };
-    else if (request.key.endsWith("director-prepare")) value = { status: "ready", reason: "Distinct whole-result risks", angles: [{ id: "angle1", focus: "Whole-result angle 1", skills: [] }] };
+    else if (reviewSlot(request.key)?.logicalKey.endsWith("director-prepare")) value = { status: "ready", reason: "Distinct whole-result risks", angles: [{ id: "angle1", focus: "Whole-result angle 1", skills: [] }] };
     else if (request.key.includes("independent-")) value = { status: "ready", reason: "Source checked", coverage: "Whole target", findings: options.findings ? [{ title: "Reachable issue", location: "src/a.ts:1", scenario: "Caller invokes path", evidence: "source protection missing", impact: "current scoped behavior lost", classification: "scoped-defect", requirement: "spec:criterion-1" }] : [] };
-    else if (request.key.endsWith("director-synthesis")) {
+    else if (reviewSlot(request.key)?.logicalKey.endsWith("director-synthesis")) {
       const findings = JSON.parse(request.task.split("FINDINGS WITH SCRIPT-ASSIGNED IDS (index only; full arguments in independent originals):\n")[1]!.split("\nRead essential originals")[0]!);
       value = { status: "ready", reason: "Reasoned screening", memo: "Full-result review; include is not material by itself",
         dispositions: findings.map((entry: any) => ({ findingId: entry.id, decision: "include", reason: "Supported but bounded", classification: "scoped-defect", requirement: "spec:criterion-1" })),
@@ -900,7 +915,7 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
   }
   // Controlled admission boundary mirrors separate inert data and native digest;
   // the registered Node recovery cases independently exercise the real producer.
-  function admissionValue(key = "inspect-initial") {
+  function admissionSnapshot(key = "inspect-initial") {
     const saved = storage.get("pitako-execute");
     const cursor = saved?.invocation === config.invocation ? saved : undefined;
     const sealerHalt = cursor?.action?.kind === "launched" && cursor.action.role === "reviewer" &&
@@ -909,18 +924,20 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
     const gateHalt = cursor?.action?.kind === "pending" && cursor.action.op === "gate" &&
       /^(?:timeout|gate-renewal-(?:stop|interrupt|permission))$/.test(cursor.halt?.stage ?? "");
     const finalReviewTimeout = cursor?.action?.kind === "launched" && cursor.action.role === "reviewer" &&
-      (cursor.action.key.includes(".review.") || cursor.action.key.endsWith(".compliance")) && cursor.halt?.stage === "timeout";
+      (cursor.action.key.includes(".review.") || executeAnalysisSlot(cursor.action.key)?.role === "compliance") &&
+      cursor.halt?.stage === "timeout";
     const closingInterruption = cursor?.action?.kind === "launched" && cursor.action.role === "reviewer" &&
       ["review", "compliance"].includes(cursor.loop?.phase) && cursor.halt?.stage === "native-barrier";
     const retainedInspector = cursor?.action?.kind === "launched" && cursor.action.role === "execution-inspector" &&
       cursor.action.runId;
-    const taskReviewIntention = cursor?.action?.kind === "launched" && cursor.action.role === "reviewer" &&
-      cursor.action.runId === null && /\.task-(reviewer|synthesis)$/.test(cursor.action.key) &&
-      !cursor.halt && !cursor.hostHalt;
+    const analysisValidationReplay = cursor?.action?.kind === "launched" && cursor.action.role === "reviewer" &&
+      executeAnalysisSlot(cursor.action.key) && (!cursor.halt || cursor.halt.stage === "validation-exhausted") && !cursor.hostHalt;
+    const workerReportReplay = cursor?.action?.kind === "launched" && cursor.action.role === "worker" &&
+      !cursor.action.runId && !cursor.halt && !cursor.hostHalt;
     let timeoutProjection, selectionRecovery, retained, storeFailure, haltOriginal, initialAdvance;
     try {
-      const gap = cursor && earlyAnalysisReplayGap(cursor, config.missionPath, config.missionId);
-      if (gap) return { version: 1, error: gap };
+      if (cursor) verifyRetainedDirectorRejections(root, cursor);
+      if (cursor) verifyIntegratedReviewChain(root, cursor, config.missionPath);
       initialAdvance = cursor ? boundEpochAdvanceReplay(root, config, config.preliminary, cursor)
         : readInitialAdvanceReplay(root, config, config.preliminary);
       if (cursor?.action?.kind === "terminal" ||
@@ -929,16 +946,21 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
       timeoutProjection = cursor ? readExecuteTimeoutProjection(root, cursor) : undefined;
       selectionRecovery = cursor ? readExecuteSelectionReplay(root, cursor) : undefined;
       const synthesisHalt = cursor?.halt?.stage === "semantic-block" && cursor.action.key?.endsWith(".review.director-synthesis");
-      retained = sealerHalt || gateHalt || finalReviewTimeout || retainedInspector || taskReviewIntention || timeoutProjection || synthesisHalt ||
+      retained = sealerHalt || gateHalt || finalReviewTimeout || retainedInspector || analysisValidationReplay || workerReportReplay || timeoutProjection || synthesisHalt ||
+        cursor?.loop?.phase === "director" && cursor.action.kind === "launched" &&
+          ["execution-director", "execution-inspector"].includes(cursor.action.role) ||
         cursor?.halt?.stage === "task-review-model" && cursor.action.runId ||
         closingInterruption || ["native-barrier", "native-permission"].includes(cursor?.halt?.stage) ||
+        cursor?.action?.kind === "launched" && cursor.action.key.includes(".review.") ||
         cursor && earlyAnalysisReplayRole(cursor) === "review"
         ? boundRetainedAnalyses(root, metadata.commonDir, selected.source, selected.digest,
         config.preliminary.binding, { missionId: config.missionId, missionPath: config.missionPath,
           invocation: config.invocation, sourceRefs: [] }) : undefined;
+      const gap = cursor && !retained?.reviewValidation && earlyAnalysisReplayGap(cursor, config.missionPath, config.missionId);
+      if (gap) return { value: { version: 1, error: gap } };
       if (cursor) haltOriginal = retainedExecuteHalt(root, cursor);
     } catch (error) {
-      if (!(error instanceof StoreError)) return { version: 1, error: String((error as Error).message) };
+      if (!(error instanceof StoreError)) return { value: { version: 1, error: String((error as Error).message) } };
       storeFailure = { code: error.code, reason: error.message };
     }
     const base = { version: 1, binding: config.preliminary.binding, checkout: copy(checkout),
@@ -946,22 +968,23 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
       ...(timeoutProjection ? { timeoutDigest: canonicalDigest(timeoutProjection) } : {}),
       ...(selectionRecovery ? { selectionRecovery } : {}),
       ...(initialAdvance ? { initialAdvance } : {}),
-      ...(retained ? { retainedAnalyses: retained.originals, retainedReferences: retained.references } : {}),
+      ...(retained ? { retainedAnalyses: retained.originals, retainedReferences: retained.references,
+        validationPublishers: retained.validationPublishers, reviewValidation: retained.reviewValidation, workerReport: retained.workerReport } : {}),
       ...(!storeFailure && !initialAdvance && !cursor ? { admission: { maxCycles: admittedLimit,
         reviewModels: reviewModels(root, path.join(root, "private-agent")),
         taskReviewer: DEFAULT_TASK_REVIEWER, taskSynthesis: DEFAULT_TASK_SYNTHESIS } } : {}) };
     const value = hostResponse ? hostResponse(key, base) : base;
-    return Array.isArray(value.retainedAnalyses)
+    return { timeoutProjection, value: Array.isArray(value.retainedAnalyses)
       ? { ...value, recoveryDigest: value.retainedAnalyses === retained?.originals &&
         value.retainedReferences === retained?.references ? retained!.digest :
-        digest(JSON.stringify([value.retainedAnalyses, value.retainedReferences])) } : value;
+        digest(JSON.stringify([value.retainedAnalyses, value.retainedReferences])) } : value };
   }
   function workflowConfig(override: object) {
-    let observed, baselineHistory, closingArchiveSource;
+    let observed, timeoutProjection, baselineHistory, closingArchiveSource;
     try {
       const verifiedHostHalt = boundExecuteHostHalt(root, { ...config, amendments: [] });
       if (verifiedHostHalt) return { ...config, verifiedHostHalt, ...override };
-      observed = admissionValue();
+      ({ value: observed, timeoutProjection } = admissionSnapshot());
       if (!observed.initialAdvance) {
         baselineHistory = boundExecuteBaselineHistory(root, config, storage.get("pitako-execute"));
         closingArchiveSource = boundClosingArchiveSource(root, config, storage.get("pitako-execute"));
@@ -976,8 +999,11 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
       ...(observed.recoveryDigest ? { recovery: {
       originals: observed.retainedAnalyses, digest: observed.recoveryDigest,
       references: observed.retainedReferences,
+      validationPublishers: observed.validationPublishers,
+      reviewValidation: observed.reviewValidation,
+      workerReport: observed.workerReport,
     } } : {}), ...(observed.timeoutDigest ? { timeoutRecovery: {
-      packet: readExecuteTimeoutProjection(root, storage.get("pitako-execute")), digest: observed.timeoutDigest,
+      packet: timeoutProjection, digest: observed.timeoutDigest,
     } } : {}), ...override };
   }
   let workflowAttempt = 0;
@@ -989,14 +1015,37 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
   const runs = {
     all: async (requests: Request[]) => Promise.all(requests.map(async request => {
       launches.push(copy(request)); clock += 10;
+      const validation = request.agent === "pitako.loop-verify-selection" ? JSON.parse(request.task).validation : undefined;
+      if (validation?.review || validation?.worker) {
+        const mission = JSON.parse(readFileSync(config.missionPath, "utf8"));
+        mission.workflowChildren.push({key: request.key, agent: request.agent, workflowRunId: parentWorkflowRunId});
+        writeFileSync(config.missionPath, JSON.stringify(mission));
+      }
       const grouped = pitakoAgentFamily(request.agent) === "loop-io" && ["advance", "selection", "close", "drain"].includes(JSON.parse(request.task).operation);
       const run = () => {
         const prior = admittedCloses.get(request.key);
         if (prior && prior !== JSON.stringify(request)) throw new Error("Native close key/params mismatch");
-        return ["loop-io", "request-observer", "checkout-observer", "checkpoint-sealer"].includes(pitakoAgentFamily(request.agent) ?? "")
-          ? withExecuteStore(root, config.invocation, () => grouped ? compound(request) : operation(request),
-            executeEpoch(config.invocation, request.key))
-          : operation(request);
+        if (validation?.worker && validation.stage === "o1") {
+          const response = spawnSync(process.execPath, ["--eval", `
+            await import(${JSON.stringify(gitFakeBootstrap)});
+            process.argv[1] = ${JSON.stringify(path.resolve("skills/execute/loop-io.mjs"))};
+            await import(process.argv[1]);
+          `], { cwd: root, env: process.env, input: request.task, encoding: "utf8" });
+          if (response.status === null || !response.stdout) throw new Error(String(response.error ?? response.stderr));
+          return { ...normalExternal(request), ok: response.status === 0, output: response.stdout, results: [{ exitCode: response.status }] };
+        }
+        return validation
+            ? withExecuteStore(root, config.invocation, async () => {
+              try {
+                return { ...normalExternal(request), output: JSON.stringify(await runOperation("verifySelection", JSON.parse(request.task))) };
+              } catch (error) {
+                return { ...normalExternal(request), ok: false, results: [{ exitCode: 1 }],
+                  output: JSON.stringify({ error: "loop-io", reason: (error as Error).message }) };
+              }
+            }, executeEpoch(config.invocation, request.key))
+            : ["loop-io", "request-observer", "checkout-observer", "checkpoint-sealer"].includes(pitakoAgentFamily(request.agent) ?? "")
+              ? withExecuteStore(root, config.invocation, () => grouped ? compound(request) : operation(request),
+                executeEpoch(config.invocation, request.key)) : operation(request);
       };
       const response: Result = launchResponder ? await launchResponder(request, run) : await run();
       if (request.agent === "pitako.originals-verifier" && response.reused) return response;
@@ -1011,47 +1060,50 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
       for (const entry of response.results ?? []) for (const file of [entry.savedOutputPath, entry.structuredOutputPath])
         if (file?.startsWith(root + "/") && existsSync(file) && response.structuredOutput)
           writeFileSync(file, JSON.stringify(response.structuredOutput));
-      if ((request.agent === "pitako.worker" || request.resume && /\.t\d+\.a\d+$/.test(request.key)) &&
+      const worker = request.agent === "pitako.worker" || request.resume && /\.t\d+\.a\d+(?:\.c1)?$/.test(request.key);
+      if (worker &&
           response.ok && response.structuredOutput && response.runId === nativeRunId(request.key)) {
         const resumedBinding = request.resume ? { "pitako.checkpoint/1": {
           association: readExecuteIntentContext(root, storage.get("pitako-execute")).intent.association,
         } } : undefined;
-        childResponse(request.key, { ...request, agent: request.agent ?? "pitako.worker",
+        const published = childResponse(request.key, { ...request, agent: request.agent ?? "pitako.worker",
           ...(resumedBinding ? { extensionBindings: resumedBinding } : {}) },
           { root, workerRunId: response.runId, workflowRunId: parentWorkflowRunId }, undefined, 1, response.structuredOutput);
+        if (response.key === request.key && published.results?.[0]?.savedOutputPath && response.results?.[0])
+          response.results[0].savedOutputPath = published.results[0].savedOutputPath;
       }
-      if (/\.task-(reviewer|synthesis)$/.test(request.key) && response.runId ||
+      if (/\.task-(reviewer|synthesis)(?:\.c[12])?$/.test(request.key) && response.runId ||
           request.key.includes(".review.") && response.runId ||
-          request.agent === "pitako.execution-director" && response.runId &&
-          (response.stopped || response.interrupted ||
-            response.ok && (response.structuredOutput || response.results?.some(result => result.savedOutputPath))) ||
+          response.agent === "pitako.execution-director" && response.runId ||
           request.agent === "pitako.execution-inspector" && response.runId ||
           request.key.endsWith(".demand-observation") && response.runId ||
-          request.key.endsWith(".compliance") && response.runId ||
+          /\.compliance(?:\.c[12])?$/.test(request.key) && response.runId ||
           request.agent === "pitako.checkpoint-sealer" && response.runId ||
           request.agent === "pitako.checkout-observer" && response.runId ||
-          request.agent === "pitako.worker" && response.runId &&
+          worker && response.runId &&
           (response.ok && response.structuredOutput || response.stopped ||
+            response.key === request.key ||
             response.results?.some(result => result.timedOut) || response.terminalOutcome?.reason === "timeout" ||
             /^Blocked by pi-subagents permission rule:/.test(response.error ?? "")) ||
           pitakoAgentFamily(request.agent) === "loop-io" && response.runId) {
-        const asyncDir = path.join(root, request.agent === "pitako.worker" ? ".pi/native-originals" : ".pi/native-review", response.runId!);
+        const asyncDir = path.join(root, worker ? ".pi/native-originals" : ".pi/native-review", response.runId!);
         mkdirSync(asyncDir, { recursive: true });
         const file = response.results?.[0]?.savedOutputPath ?? response.results?.[0]?.structuredOutputPath;
         const workflowDir = path.join(path.dirname(asyncDir), parentWorkflowRunId);
-        const producerAgent = request.agent ?? (request.key.includes(".review.") ? pitakoReviewerAgent(request.key) ?? "pitako.reviewer" : undefined);
+        const producerAgent = request.agent ?? (worker ? "pitako.worker" : /\.director\.c[12]$/.test(request.key) ? response.agent :
+          pitakoReviewerAgent(request.key) ?? (request.key.includes(".review.") ? "pitako.reviewer" : undefined));
         mkdirSync(workflowDir, { recursive: true });
         appendFileSync(path.join(workflowDir, "workflow-children.jsonl"),
           JSON.stringify({ type: "settle", key: request.key, fingerprint: canonicalDigest(request),
             result: pitakoAgentFamily(request.agent) === "loop-io" && /\.finishDrain(?:\.v\d+)?(?:\.r\d+)?$/.test(request.key) ? { ...response,
               results: response.results?.map((result: NonNullable<Result["results"]>[number]) =>
                 ({ ...result, task: request.task })) } : response }) + "\n");
-        if (request.agent !== "pitako.worker" || !response.ok) {
+        if (!worker || !response.ok || !response.structuredOutput) {
           const checkoutStdout = request.agent === "pitako.checkout-observer" && typeof response.output === "string"
             ? path.join(asyncDir, "external-0.stdout.log") : undefined;
           if (checkoutStdout) writeFileSync(checkoutStdout, response.output!);
           writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify({
-            runId: response.runId, parentWorkflowRunId, cwd: root, workflowKey: request.key, state: "complete",
+            runId: response.runId, parentWorkflowRunId, cwd: root, workflowKey: request.key, state: response.state ?? "complete",
             timeoutMs: request.timeoutMs,
             steps: [{ agent: producerAgent, exitCode: response.results?.[0]?.exitCode ?? 0,
               structuredOutput: response.structuredOutput, ...(checkoutStdout ? {
@@ -1063,6 +1115,8 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
           }));
           const mission = existsSync(config.missionPath) ? JSON.parse(readFileSync(config.missionPath, "utf8"))
             : { id: config.missionId, workflowChildren: [] };
+          if (validation?.review || validation?.worker)
+            mission.workflowChildren = mission.workflowChildren.filter((child: {key: string}) => child.key !== request.key);
           mission.workflowChildren.push({ key: request.key, runId: response.runId, agent: producerAgent,
             workflowRunId: parentWorkflowRunId, artifactPaths: [asyncDir, file].filter(Boolean) });
           writeFileSync(config.missionPath, JSON.stringify(mission));
@@ -1075,7 +1129,7 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
     host: async (key: string, params: any, command = key === "execute-settings" ? "SETTINGS" : key.startsWith("inspect-") ? "READ" : "CHUNK") => {
       hostCalls.push(key); expect(params).toEqual({ kind: "command", command, timeoutMs: 86400000 });
       let value: any;
-      if (["inspect-initial", "inspect-initial.r1", "inspect-initial.r2"].includes(key)) value = admissionValue(key);
+      if (["inspect-initial", "inspect-initial.r1", "inspect-initial.r2"].includes(key)) value = admissionSnapshot(key).value;
       else if (key === "execute-settings") value = { maxCycles: admittedLimit,
         taskReviewer: DEFAULT_TASK_REVIEWER, taskSynthesis: DEFAULT_TASK_SYNTHESIS };
       else if (key.startsWith("inspect-")) value = transported ? { selected: { digest: selected.digest }, transport: transported.transport, checkout: copy(checkout) } : { ...metadata, checkout: copy(checkout) };
@@ -1114,20 +1168,26 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
       count: entries.length, head: entries.length ? digest(canonicalViewJSON(entries.at(-1))) : null,
     }, cursor.epoch);
   }
-  function executeNative(script: string, hostCommands?: ReturnType<ReturnType<typeof executionResource>["resolve"]>["hostCommands"]): Promise<Outcome> {
+  const controllerStatus = async (ref: string): Promise<WorkflowScriptChildResult> =>
+    ({ key: ref, output: "", artifactPaths: [], ...await runs.status(ref) } as WorkflowScriptChildResult);
+  function executeWorkflow(script: string, hostCommands?: ReturnType<ReturnType<typeof executionResource>["resolve"]>["hostCommands"],
+    run: typeof runWorkflowScript | typeof controlledWorkflow = runWorkflowScript): Promise<Outcome> {
     return track((async () => {
       startWorkflow();
-      const observed = await runWorkflowScript({ script, state,
+      const runtime: Parameters<typeof runWorkflowScript>[0] = { script, state,
         admit: calls => admission?.(calls),
         launch: async (key, params) => ({ key, artifactPaths: [], ...(await runs.all([{ ...params, key } as Request]))[0] } as WorkflowScriptChildResult),
-        status: async ref => ({ key: ref, output: "", artifactPaths: [], ...await runs.status(ref) } as WorkflowScriptChildResult),
+        status: controllerStatus,
         host: async (key, params) => ({ ...await runs.host(key, params, hostCommands?.find(command => command.key === key)?.command),
           key, kind: "command", state: "passed", exitCode: 0, stderr: "", durationMs: 0 }),
         onEmit: values => { emits.splice(0, emits.length, ...values); },
-      });
+      };
+      const observed = await run(runtime);
       return observed.value as Outcome;
     })());
   }
+  const controllerScript = (override = {}, script = source) =>
+    `const config = ${JSON.stringify(workflowConfig(override))};\n${script}`;
   return { root, processes: budget.processes, expectProcessBudget: (maximum: number) => expectProcessBudget(budget.processes(), maximum),
     observedCandidate, verifications, calls, launches, hostCalls, statusCalls, emits, storage, snapshots, native, plan, worker, result, state,
     gateExecutions: () => gateExecutions,
@@ -1159,11 +1219,22 @@ function ownedFixture({ roots, settlements, controlledProcesses, walReaders }: O
       return track(new AsyncFunction("config", "runs", "state", "emit", "Date", script)(workflowConfig(override), runs, state, (value: any) => emits.push(copy(value)), controlledDate));
     },
     executeNative: (override = {}, script = source): Promise<Outcome> =>
-      executeNative(`const config = ${JSON.stringify(workflowConfig(override))};\n${script}`),
+      executeWorkflow(controllerScript(override, script)),
+    executeControlledReplay: (override = {}): Promise<Outcome> =>
+      executeWorkflow(controllerScript(override), undefined, (runtime: Parameters<typeof runWorkflowScript>[0]) => controlledWorkflow({
+        ...runtime,
+        // Preserve the SDK's script-visible status failure, including on a key-only lookup.
+        status: async (ref: string) => {
+          const observed = await controllerStatus(ref);
+          if (!observed.ok) throw new Error(`Status '${ref}' failed: ${observed.output}`);
+          return observed;
+        },
+      })),
     executeRegistered: (transform?: (script: string) => string): Promise<Outcome> => {
       const { id, invocation, missionId, missionPath } = config;
       const { script, hostCommands } = executionResource().resolve({ id, root, invocation, missionId, missionPath });
-      return executeNative(transform ? transform(script) : script, hostCommands);
+      return executeWorkflow(transform ? transform(script) : script, hostCommands,
+        options.controlledRegisteredWorkflow ? controlledWorkflow : runWorkflowScript);
     },
   };
 }

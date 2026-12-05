@@ -10,6 +10,7 @@ import { gitFakeBootstrap } from "./fixtures/git-fake-env.ts";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
 
 const { fixture } = executeControllerFixture();
+const demandObservation = { step: "demand-observation", target: "invoke-human-1.l2.demand-observation", taskCount: 0 };
 const phases = [
   { step: "task-reviewer", target: "invoke-human-1.l1.t1.a1.task-reviewer", taskCount: 1 },
   { step: "task-synthesis", target: "invoke-human-1.l1.t1.a1.task-synthesis", taskCount: 1 },
@@ -17,7 +18,7 @@ const phases = [
   { step: "final-review", target: "invoke-human-1.l1.review.independent-angle1-r1", taskCount: 0 },
   { step: "final-review", target: "invoke-human-1.l1.review.director-synthesis", taskCount: 0 },
   { step: "compliance", target: "invoke-human-1.l1.compliance", taskCount: 0 },
-  { step: "demand-observation", target: "invoke-human-1.l2.demand-observation", taskCount: 0 },
+  demandObservation,
 ];
 function timedOut(result: Result): Result {
   const value = { ...result, ok: false, state: "complete", error: "Native deadline",
@@ -91,9 +92,18 @@ function recoverSibling(host: ReturnType<typeof setup>, sibling: string, mode = 
 }
 
 test.each([
-  ...phases.map(phase => ({ ...phase, renewal: "completes" })),
-  { ...phases[0]!, renewal: "stops" },
-])("$target: timeout freezes launch, strict raise renews only its step ($renewal)", async phase => {
+  ...phases.filter(phase => phase !== demandObservation).map(phase => ({
+    ...phase, checkUnchanged: true, renewal: "completes",
+    scenario: "timeout freezes launch, strict raise renews only its step (completes)",
+  })),
+  { ...phases[0]!, checkUnchanged: true, renewal: "stops",
+    scenario: "timeout freezes launch, strict raise renews only its step (stops)" },
+  // Each case starts from its own timed-out loop; don't stack four native workflow runs under one deadline.
+  { ...demandObservation, checkUnchanged: true, renewal: null,
+    scenario: "timeout freezes launch at equal or lower deadlines" },
+  { ...demandObservation, checkUnchanged: false, renewal: "completes",
+    scenario: "strict raise renews only the timed-out step (completes)" },
+])("$target: $scenario", async phase => {
   const host = setup(phase);
   const first = await host.executeNative();
   expect(first.status, first.reason).toBe("partial");
@@ -105,16 +115,22 @@ test.each([
   expect(first.action.operation).toContain("args.timeouts.reviewerMs strictly greater than 14400000");
   expect(first.loopReport.action).toEqual(first.action);
   const count = host.calls.length;
-  const writes = host.snapshots.length;
-  const saved = JSON.stringify(host.current(), null, 2);
-  for (const reviewerMs of [14400000, 1]) {
-    const unchanged = await host.executeNative({ timeouts: { reviewerMs } });
-    expect(unchanged.status, unchanged.reason).toBe("partial");
-    expect(unchanged.loopReport.halt).toEqual(first.loopReport.halt);
-    expect(JSON.stringify(host.current(), null, 2)).toBe(saved);
-    expect(host.snapshots).toHaveLength(writes);
-    expect(host.calls).toHaveLength(count);
+  // Keep the timeout and renewal launches in the SDK; no-progress replays
+  // check the same script and persisted state without restarting the sandbox.
+  const replay = phase.step === "task-reviewer" ? host.executeControlledReplay : host.executeNative;
+  if (phase.checkUnchanged) {
+    const writes = host.snapshots.length;
+    const saved = JSON.stringify(host.current(), null, 2);
+    for (const reviewerMs of [14400000, 1]) {
+      const unchanged = await replay({ timeouts: { reviewerMs } });
+      expect(unchanged.status, unchanged.reason).toBe("partial");
+      expect(unchanged.loopReport.halt).toEqual(first.loopReport.halt);
+      expect(JSON.stringify(host.current(), null, 2)).toBe(saved);
+      expect(host.snapshots).toHaveLength(writes);
+      expect(host.calls).toHaveLength(count);
+    }
   }
+  if (phase.renewal === null) return;
   const fresh = generation(phase.target, 2);
   if (phase.renewal === "stops") {
     const admissions = host.launches.length;
@@ -133,7 +149,7 @@ test.each([
     expect(held.halt.digest).toBe(canonicalDigest(stopped.loopReport.halt));
     expect(host.launches.slice(admissions).map(call => call.key)).toEqual([fresh]);
     const launches = host.launches.length, calls = host.calls.length, writes = host.snapshots.length;
-    const relaunched = await host.executeNative();
+    const relaunched = await replay();
     expect(relaunched.status, relaunched.reason).toBe("cancelled");
     expect(relaunched.loopReport.halt).toEqual(stopped.loopReport.halt);
     expect(host.current()).toEqual(held);
@@ -599,9 +615,16 @@ test.each(["stopped", "cancelled", "budget_exhausted"] as const)(
     expect(host.calls).toHaveLength(count);
   });
 
-test("integrated review resumes past exhausted verifier keys on the final authorized loop", async () => {
+test.each(["ordinary", "after prepare correction"] as const)(
+  "integrated review resumes past exhausted verifier keys on the final authorized loop (%s)", async mode => {
   const host = fixture(undefined, { taskCount: 0 });
   host.setLimit(1);
+  const prepare = "invoke-human-1.l1.review.director-prepare";
+  if (mode === "after prepare correction") host.setRespond((request, normal) => {
+    const result = normal();
+    if (request.key === prepare) result.structuredOutput.reason = "";
+    return result;
+  });
   let busy = true;
   const cached = new Map<string, { task: string; response: Result }>();
   host.setLaunchRespond((request, normal) => {
@@ -629,7 +652,40 @@ test("integrated review resumes past exhausted verifier keys on the final author
   const resumed = await host.executeNative();
   expect(resumed.status, resumed.reason).toBe("complete");
   expect(host.verifications.map(call => call.key)).toEqual([`${key}.store.r3`]);
+  expect(host.launches.filter(call => call.key.startsWith(prepare)).map(call => call.key))
+    .toEqual(mode === "after prepare correction" ? [prepare, `${prepare}.c1`] : [prepare]);
+  expect(host.gateExecutions()).toBe(1);
   expect(host.launches.some(call => call.agent === "pitako.review-store")).toBe(false);
+});
+
+test("integrated synthesis validation retry reuses the verifier that settled after store-busy", async () => {
+  const host = fixture(undefined, { taskCount: 0, findings: true });
+  host.setLimit(1);
+  const prefix = "invoke-human-1.l1.review.";
+  const verifier = `${prefix}verify-synthesis`, synthesis = `${prefix}director-synthesis`;
+  host.setRespond((request, normal) => {
+    if (request.key === verifier)
+      return { ok: true, key: verifier, agent: request.agent, runId: nativeRunId(verifier),
+        output: JSON.stringify({ v: 1, code: "store-busy" }), results: [{ exitCode: 0 }] } as Result;
+    const result = normal();
+    if ([synthesis, `${synthesis}.c1`].includes(request.key))
+      result.structuredOutput.dispositions[0].classification = "uncertain";
+    return result;
+  });
+
+  const blocked = await host.executeNative();
+  expect(blocked).toMatchObject({ status: "blocked", code: "validation-exhausted",
+    validationRetry: { haltDigest: host.current().halt.digest } });
+  expect(blocked.reason).toContain("review-disposition");
+  expect(host.verifications.map(call => call.key)).toEqual([`${verifier}.store.r1`]);
+
+  const continued = await host.executeNative({ validationRetry: blocked.validationRetry });
+  expect(continued.status, continued.reason).toBe("complete");
+  expect(host.launches.filter(call => call.key.startsWith(synthesis)).map(call => call.key))
+    .toEqual([synthesis, `${synthesis}.c1`, `${synthesis}.c2`]);
+  expect(host.launches.find(call => call.key === `${synthesis}.c2`)?.resume).toBe(nativeRunId(`${synthesis}.c1`));
+  expect(host.verifications.map(call => call.key)).toEqual([`${verifier}.store.r1`]);
+  expect(host.gateExecutions()).toBe(1);
 });
 
 test("after final-review replay, execute enters a new epoch when a later access verifier quarantines the store", async () => {

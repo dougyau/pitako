@@ -2138,6 +2138,8 @@ describe("workflow-owned execute controller", () => {
       let observedKey: string;
       host.setRespond((request, normal) => {
         const result = normal();
+        if (mode === "unknown-completeness" && request.key.endsWith("review.director-prepare.c1"))
+          delete result.structuredOutput.angles;
         if (mode === "inaccessible-essential" ? request.phase === "review-independent" && !observed : request.key.endsWith("review.director-prepare")) {
           if (mode === "optional-artifact") result.metadataSaveError = "Optional debug artifact unavailable";
           if (["mandatory-publication", "partial-failed", "inaccessible-essential"].includes(mode)) {
@@ -2197,12 +2199,30 @@ describe("workflow-owned execute controller", () => {
       expectOpenHalt(host, output);
       const { runId, structuredOutput } = observed!;
       const key = observedKey!;
+      const admitted = storedRows(host);
+      expect(admitted.some(row => row.kind === "review-originals")).toBe(false);
+      if (mode === "unknown-completeness") {
+        const corrected = `${key}.c1`;
+        expect(host.calls.filter(call => call.key === corrected)).toHaveLength(1);
+        expect(output.reason).toContain("Review validation exhausted");
+        expect(output.reason).toContain(corrected);
+        for (const rejectedKey of [key, corrected]) {
+          const native = host.native.get(rejectedKey)!;
+          expect(native.structuredOutput).toBeDefined();
+          expect(native.structuredOutput).not.toHaveProperty("angles");
+          expect(admitted.find(row => row.opKey === `review-rejection:${rejectedKey}`)?.body)
+            .toMatchObject({ rejected: { key: rejectedKey, runId: native.runId,
+              digest: canonicalDigest(native.structuredOutput) } });
+        }
+        expect(host.native.get(runId!)!.structuredOutput).toEqual(structuredOutput);
+        expect(host.current().review.slots.filter((slot: { key: string }) => slot.key.startsWith(key)))
+          .toEqual([expect.objectContaining({ key: corrected, runId: host.native.get(corrected)!.runId })]);
+        return;
+      }
       const slots = host.current().review.slots.filter((slot: { key: string }) => slot.key === key);
       const digest = ["mandatory-publication", "partial-failed", "inaccessible-essential"].includes(mode)
         ? canonicalDigest(structuredOutput) : null;
       expect(slots).toEqual([expect.objectContaining({ key, runId, digest })]);
-      const admitted = storedRows(host);
-      expect(admitted.some(row => row.kind === "review-originals")).toBe(false);
       const native = host.native.get(runId!)!;
       expect(host.native.get(key)).toEqual(native);
       expect(native.structuredOutput).toEqual(structuredOutput);
@@ -2217,10 +2237,6 @@ describe("workflow-owned execute controller", () => {
       if (mode === "non-delivery") {
         expect(native.structuredOutput).toBeUndefined();
         expect(output.reason).toContain("No usable structured result");
-      }
-      if (mode === "unknown-completeness") {
-        expect(native.structuredOutput).toBeDefined();
-        expect(output.reason).toContain("Original completeness/schema/association not demonstrated");
       }
       if (mode === "inaccessible-essential") {
         expect(host.calls.some(request => ["review-critique", "review-defense", "review-synthesis"].includes(request.phase!))).toBe(false);
@@ -2462,7 +2478,7 @@ describe("workflow-owned execute controller", () => {
 
   test.each(["empty", "all-not-applicable", "duplicate", "missing-source", "reasonless", "green-only"])("%s compliance never completes", async mode => {
     const host = fixture(); host.setRespond((request, normal) => {
-      const result = normal(); if (request.key.endsWith(".compliance")) {
+      const result = normal(); if (/\.compliance(?:\.c1)?$/.test(request.key)) {
         const value = result.structuredOutput;
         if (mode === "empty") value.requirements = [];
         if (mode === "all-not-applicable") value.requirements.forEach((item: any) => { item.status = "not-applicable"; });
@@ -2472,7 +2488,10 @@ describe("workflow-owned execute controller", () => {
         if (mode === "green-only") value.requirements[0].evidence = [];
       } return result;
     });
-    expect((await host.execute()).status).toBe("blocked");
+    const output = await host.execute();
+    expect(output.status).toBe("blocked");
+    expect(output.reason).toContain("compliance validation exhausted");
+    expect(host.calls.filter(call => call.key.endsWith(".compliance.c1"))).toHaveLength(1);
   });
 
   test("a stray compliance candidate echo is ignored; the workflow attaches the judged candidate", async () => {

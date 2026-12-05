@@ -2,6 +2,6 @@
 import { readFileSync } from "node:fs";
 
 const source = readFileSync(new URL("./workflow-canonical.js", import.meta.url), "utf8");
-export const { PITAKO_REVIEWER_AGENTS, PITAKO_LOOP_OPERATIONS, pitakoReviewerAgent, pitakoLoopAgent, pitakoAgentFamily } =
+export const { executeAnalysisSlot, reviewSlot, reviewValidationPublisher, reviewLaunchPrefix, PITAKO_REVIEWER_AGENTS, PITAKO_LOOP_OPERATIONS, pitakoReviewerAgent, pitakoLoopAgent, pitakoAgentFamily } =
   new Function(`${source}
-  return { PITAKO_REVIEWER_AGENTS, PITAKO_LOOP_OPERATIONS, pitakoReviewerAgent, pitakoLoopAgent, pitakoAgentFamily };`)();
+  return { executeAnalysisSlot, reviewSlot, reviewValidationPublisher, reviewLaunchPrefix, PITAKO_REVIEWER_AGENTS, PITAKO_LOOP_OPERATIONS, pitakoReviewerAgent, pitakoLoopAgent, pitakoAgentFamily };`)();

@@ -246,10 +246,10 @@ test("store items verify through the runtime and tool, and missing or corrupt ro
     const { digest } = store.readRecords(scope).records[0]!;
 
     const item = { id: "director", key: "director", store: { storeId, scope, seq: 1 }, digest };
-    const verify = (gate: string, original = item) => {
+    const verify = (gate: string, original = item, ...others: (typeof item)[]) => {
       const request = f.request(gate);
       const run = spawnSync("node", [script, "--verify-stdin"], { cwd: f.root,
-        input: JSON.stringify({ ...request, items: [...request.items, original] }), encoding: "utf8" });
+        input: JSON.stringify({ ...request, items: [...request.items, original, ...others] }), encoding: "utf8" });
       expect(run.status, run.stderr).toBe(0);
       return JSON.parse(run.stdout);
     };
@@ -273,8 +273,10 @@ test("store items verify through the runtime and tool, and missing or corrupt ro
     store.commit(scope, null, "original", canonicalDigest(f.admitted), () => ({ kind: "original", body: f.admitted }));
     const wrongStore = verify("store-wrong-id", { ...absent, store: { ...absent.store, storeId: "wrong-store" } });
     expect(wrongStore.items[1]).toMatchObject({ state: "unavailable", code: "store-corrupt" });
-    const wrongDigest = verify("store-wrong-digest", { ...item, digest: canonicalDigest(f.admitted) });
+    const wrongDigest = verify("store-wrong-digest", { ...item, digest: canonicalDigest(f.admitted) }, { ...item, id: "valid-pin" });
     expect(wrongDigest.items[1]).toMatchObject({ state: "unavailable", code: "store-corrupt" });
+    expect(wrongDigest.items[2]).toMatchObject({ state: "accessible", digest });
+    expect(wrongDigest.receipt).toBeNull();
 
     const snapshot = () => ({ bytes: readFileSync(store.file), files: readdirSync(path.dirname(store.file)),
       receipt: f.stored("store-valid") });

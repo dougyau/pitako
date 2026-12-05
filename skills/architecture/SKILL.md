@@ -363,6 +363,40 @@ counters, and starts no new comparison round. Ambiguous dispatch blocks again;
 a further failed attempt needs new authorization targeting that latest attempt.
 Do not resend retained full reports in arguments.
 
+### Output validation and re-entry
+
+A director, perspective or factual provider gets one corrective resume in a
+separate `-c1` slot when its published output fails Pitako validation. The
+published original keeps its digest and is never relaunched. A positively
+identified native structured-output rejection can also qualify. It has no
+published value: history keeps the key, run ID, agent, rule, bounded error
+excerpt and SHA-256 of the full native error. Stop, permission or resume refusal,
+unconfirmed settlement, conflicting identity, and save failures still block.
+
+If the correction is also invalid, `blocked` names the rule, affected IDs and
+rejected correction original ID. The same continuation alone returns the same
+block without model dispatch. After an actual human authorizes a retry, pass
+the continuation (preserving `planning` if it was set) with:
+
+```js
+const validationRetry = {
+	consultation: "stream-parser",
+	revision: confirmedRevision,
+	originalIds: ["<rejected -c1 original ID from the diagnostic>"],
+	authorization: { content: "<actual human retry instruction>", provenance: "<human message reference>" }
+};
+```
+
+Submit this by itself, not with other caller input. It resumes the current
+rejected `-c1` original once at the next attempt of that same slot, without
+spending a round or limiting the next evaluation to finish or blocked. If the
+context was committed but the retry intention was not saved, resubmit the
+identical authorization to reconcile it. Ambiguous settlement remains a
+barrier. The bounded cursor also reserves slots for the remaining normal phase
+work. If there is no room for the initial correction, the same continuation
+returns `correction-capacity`; there is no automatic eviction or retry of the
+rejected original.
+
 ### Planning pause and human re-entry
 
 With `planning: true`, all factual providers launch in one awaited wave. Only
@@ -438,7 +472,7 @@ or final confirmation.
 Reject without state/counter changes or child calls: answers outside the paused
 stage (including sequential duplicate submissions), wrong identity/revision/round,
 missing/extra/duplicate IDs, answers combined with `replacement`, and `evidence`
-or `factualRetry` while paused. Replacement alone resets to `prepare`, discards
+or either kind of retry while paused. Replacement alone resets to `prepare`, discards
 pending and preserves consumed counters; retain prior human decisions with their
 provenance in `snapshot.humanDecisions`.
 

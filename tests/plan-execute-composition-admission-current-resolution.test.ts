@@ -1,7 +1,7 @@
 import * as loopOperations from "../skills/execute/loop.ts";
 import { beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { loadSkills, formatSkillsForPrompt, parseFrontmatter, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -9,7 +9,8 @@ import { registerAgent } from "pi-subagents/agents";
 import { loadPromptTemplates, expandPromptTemplate } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/prompt-templates.js";
 import { resolveWorkflowResource } from "../node_modules/pi-subagents/src/workflows/workflow-resources.js";
 import { consumeWorkflowResourcePermit } from "../node_modules/pi-subagents/src/shared/workflow-child-permit.js";
-import { runWorkflowScript, validateWorkflowScript } from "../node_modules/pi-subagents/src/workflows/scripted-workflow.js";
+import { runWorkflowScript, validateWorkflowScript, type WorkflowScriptChildResult } from "../node_modules/pi-subagents/src/workflows/scripted-workflow.js";
+import { validateStructuredOutputValue } from "../node_modules/pi-subagents/src/runs/shared/structured-output.js";
 import { buildExternalCliPrompt } from "../node_modules/pi-subagents/src/runs/shared/external-cli-runner.js";
 import { formatAcceptancePrompt, resolveEffectiveAcceptance } from "../node_modules/pi-subagents/src/runs/shared/acceptance.js";
 import { resolvePiLaunchToolPlan } from "../node_modules/pi-subagents/src/runs/shared/child-tool-plan.js";
@@ -32,6 +33,7 @@ import { profileNote } from "../extensions/profile.ts";
 import { DEFAULT_SKILL_NAMES } from "../extensions/catalog.ts";
 import { checkoutEvidence, digest, MAX_SPEC_BYTES, preliminarySpec, SPEC_SECTIONS, validateSpec } from "../extensions/spec-plans.ts";
 import { controlledWorkflow, planExecute, checkout, synchronousHostRelease, read, assignmentSpec, missionFiles, resourceWithAgentDir, childResponse, realCheckoutCompositionFixture, nativeCheckpointFixture } from "./fixtures/plan-execute-composition.ts";
+import { intercomStructuredOutputRejection, structuredOutputLane, structuredOutputReceiptCases, structuredOutputRejection } from "./fixtures/structured-output-receipts.ts";
 import { PITAKO_LOOP_OPERATIONS, pitakoAgentFamily, pitakoLoopAgent } from "../skills/agent-names.mjs";
 
 const composition = realCheckoutCompositionFixture();
@@ -1572,6 +1574,8 @@ describe("plan/execute packaged composition", () => {
             sources: ["src/parser.ts:10; library 1.2"], essentialReasons: ["Sizing requires exact measurements in this original, then host evidence"] } };
         if (["capacity", "permission-capacity"].includes(mode)) original.report += "é".repeat(2048);
         if (mode === "partial-failed") { original.status = "blocked"; original.briefing.facts = []; }
+        if (["blocked", "missing-publication", "native-run-mismatch", "wrong-producer", "published-contradictory-stop"].includes(mode))
+          original.briefing.facts = [];
         if (mode === "incomplete") delete (original as any).delivery;
         if (mode === "wrong-producer") original.association.producer = "pitako.other";
         originals.set(key, original);
@@ -1684,6 +1688,168 @@ describe("plan/execute packaged composition", () => {
       launch: async () => { launches++; throw Error("Unexpected launch"); }, status: async () => { throw Error("Unexpected status"); },
     })).rejects.toThrow("workDescription");
     expect(launches).toBe(0);
+  });
+
+  describe("initial plan context validation correction", () => {
+    const args = { brief: "Find the cause of high parser memory use.", workDescription: "Parser memory use" };
+    const noHost = async () => { throw Error("Plan context must not use host commands or status previews"); };
+    const noState = { get: () => undefined, set: () => { throw Error("Plan context must not write mission state"); } };
+    const associations = (request: Record<string, unknown>) => Object.fromEntries(Object.entries(
+      (request.outputSchema as {properties: {association: {properties: Record<string, {const: unknown}>}}}).properties.association.properties
+    ).map(([field, schema]) => [field, schema.const]));
+    function readyBriefing(key: string, request: Record<string, unknown>, savedOutputPath = `/native/${key}.json`) {
+      const association = associations(request), agent = String(association.producer), runId = `native-${key}`;
+      return { key, agent, runId, ok: true, output: "", artifactPaths: [], results: [{ agent, runId, workflowKey: key, exitCode: 0, savedOutputPath }],
+        structuredOutput: { association, delivery: "complete", status: "ready", report: "Full provider evidence",
+          briefing: { facts: ["Parser buffers whole input"], reasons: ["Memory grows with input"], contradictions: [],
+            limits: [], questions: [], sources: ["src/parser.ts:10"], essentialReasons: [] } } };
+    }
+
+    test.each(structuredOutputReceiptCases)("plan-context Q41 receipt: $name is $expected", async ({ receipt, expected }) => {
+      const {key} = structuredOutputLane;
+      const calls: string[] = [];
+      const {value} = await runWorkflowScript({
+        script: read("skills/plan/context.js"), args, state: noState, host: noHost, status: noHost,
+        resolveResume: id => ({ runId: String(id), runIds: [String(id)] }),
+        launch: async (lane, request) => {
+          calls.push(lane);
+          return (lane === key ? { artifactPaths: [], ...receipt } : readyBriefing(lane, request)) as unknown as WorkflowScriptChildResult;
+        },
+      });
+      expect(calls.slice(0, 2).sort()).toEqual(["initial-researcher", key]);
+      expect(calls.slice(2)).toEqual(expected === "correct" ? [`${key}-c1`] : []);
+      expect(value).toMatchObject({ status: expected === "correct" ? "ready" : "blocked" });
+    });
+
+    test.each([
+      { provider: "scout", outcome: "blank-briefing-corrected" },
+      { provider: "scout", outcome: "empty-briefing-corrected" },
+      { provider: "researcher", outcome: "empty-briefing-repeated" },
+      { provider: "researcher", outcome: "awaited-validation-diagnostic" },
+      { provider: "scout", outcome: "sibling-stop" },
+      { provider: "scout", outcome: "unconfirmed-resume" },
+    ])("plan context keeps correction in one invocation without state: $provider / $outcome", async ({ provider, outcome }) => {
+      const root = mkdtempSync(path.join(tmpdir(), "pitako-plan-correction-"));
+      roots.push(root);
+      const missionPath = path.join(root, "state.json"), prior = '{"unrelated":"retained state"}\n';
+      writeFileSync(missionPath, prior);
+      const key = `initial-${provider}`, agent = `pitako.${provider}`, correctionKey = `${key}-c1`;
+      const semantic = outcome.startsWith("empty-briefing");
+      const missingFields = provider === "scout" ? ["facts", "sources"] as const : ["reasons"] as const;
+      let first = intercomStructuredOutputRejection(key, agent, `Structured output validation failed: ${"é😀".repeat(256)}`);
+      const second = structuredOutputRejection(correctionKey, agent);
+      const calls = new Map<string, Record<string, unknown>>(), resolved: unknown[] = [];
+      const nativeFiles: string[] = [];
+      let stateWrites = 0;
+      const {value} = await runWorkflowScript({
+        script: read("skills/plan/context.js"), args, processCwd: root, host: noHost, status: noHost,
+        state: { ...noState, set: () => { stateWrites++; throw Error("Unexpected state write"); } },
+        resolveResume: id => {
+          resolved.push(id);
+          return { runId: String(id), runIds: [String(id)] };
+        },
+        launch: async (lane, request) => {
+          expect(calls.has(lane)).toBe(false);
+          calls.set(lane, request);
+          if (lane === key && !semantic) {
+            if (outcome === "blank-briefing-corrected") {
+              const valid = readyBriefing(lane, request).structuredOutput;
+              const schema = request.outputSchema as Record<string, unknown>;
+              const blank = " \t\n\u00a0";
+              const validation = await validateStructuredOutputValue(schema, { ...valid, report: blank,
+                briefing: { ...valid.briefing, facts: [blank] } });
+              expect(validation.status).toBe("invalid");
+              if (validation.status !== "invalid") throw Error("The native validator accepted a blank briefing");
+              expect(validation.message).toContain("report:");
+              expect(validation.message).toContain("briefing.facts.0:");
+              first = intercomStructuredOutputRejection(key, agent, `Structured output validation failed: ${validation.message}`);
+            }
+            return { artifactPaths: [], ...first } as unknown as WorkflowScriptChildResult;
+          }
+          if (lane === correctionKey && ["awaited-validation-diagnostic", "unconfirmed-resume"].includes(outcome)) {
+            const { error, structuredOutputPath, structuredOutputSchemaPath } = second.results[0]!;
+            // Both an imported result and a status-only fallback can carry this diagnostic without the Q41 marker.
+            return { key: lane, ok: false, error, output: "", artifactPaths: [], asyncDir: path.join(root, second.runId),
+              runId: second.runId, agent, results: [{ agent, exitCode: 1,
+                ...(outcome === "awaited-validation-diagnostic" ? { error, structuredOutputPath, structuredOutputSchemaPath } : {}) }] } as unknown as WorkflowScriptChildResult;
+          }
+          if (lane === "initial-researcher" && outcome === "sibling-stop")
+            return { key: lane, ok: false, stopped: true, output: "", artifactPaths: [] };
+          if (lane === "initial-researcher" && outcome === "unconfirmed-resume")
+            return { artifactPaths: [], ...structuredOutputRejection(lane, "pitako.researcher") } as unknown as WorkflowScriptChildResult;
+          const file = `${lane}.json`, reply = readyBriefing(lane, request, path.join(root, file));
+          if (lane === key && semantic)
+            for (const field of missingFields) reply.structuredOutput.briefing[field] = [];
+          if (lane === correctionKey && outcome === "empty-briefing-repeated")
+            reply.structuredOutput.briefing.sources = [];
+          if (lane === correctionKey || lane === key && semantic)
+            expect(await validateStructuredOutputValue(request.outputSchema as Record<string, unknown>, reply.structuredOutput)).toEqual({ status: "valid" });
+          nativeFiles.push(file);
+          writeFileSync(reply.results[0]!.savedOutputPath, JSON.stringify(reply.structuredOutput));
+          return reply as unknown as WorkflowScriptChildResult;
+        },
+      });
+      expect(stateWrites).toBe(0);
+      expect(readFileSync(missionPath, "utf8")).toBe(prior);
+      expect(readdirSync(root).sort()).toEqual(["state.json", ...nativeFiles].sort());
+      const observed = value as any;
+      const activeKey = outcome === "sibling-stop" ? key : correctionKey;
+      expect(observed.status).toBe(outcome.endsWith("-corrected") ? "ready" : "blocked");
+      expect([...calls.keys()].sort()).toEqual(["initial-researcher", "initial-scout", ...(activeKey === key ? [] : [activeKey])].sort());
+      expect(resolved).toEqual(activeKey === key ? [] : [first.runId]);
+      expect(calls.get(key)).toMatchObject({ agent, outputMode: "file-only" });
+      expect(calls.get(key)).not.toHaveProperty("async");
+      let correctionDetail: string;
+      const rule = semantic ? "briefing-required" : "structured-output";
+      if (semantic) {
+        const savedOutputPath = path.join(root, `${key}.json`);
+        correctionDetail = `Ready briefing requires nonempty fields: ${missingFields.join(", ")}.`;
+        expect(observed.rejections).toBeUndefined();
+        expect(observed.rejectedOriginals).toMatchObject([{ key, runId: first.runId, published: true,
+          sufficient: false, results: [{ savedOutputPath }], digest: canonicalDigest(JSON.parse(readFileSync(savedOutputPath, "utf8"))) }]);
+      } else {
+        const error = first.results[0]!.error;
+        const rejection = observed.rejections.find((item: any) => item.key === key);
+        expect(rejection).toEqual({ key, agent, runId: first.runId, rule, excerpt: expect.any(String),
+          sha256: createHash("sha256").update(error).digest("hex") });
+        expect(error.startsWith(rejection.excerpt)).toBe(true);
+        expect(Buffer.byteLength(rejection.excerpt)).toBeLessThanOrEqual(512);
+        correctionDetail = rejection.excerpt;
+      }
+      const active = observed.evidence.find((item: any) => item.provider === provider);
+      expect(active.originalId).toBe(activeKey);
+      if (activeKey !== key) {
+        const request = calls.get(correctionKey)!;
+        expect(request).toMatchObject({ resume: first.runId, output: `plan/${correctionKey}.json`, outputMode: "file-only" });
+        expect(request.agent).toBeUndefined();
+        expect(request.task).toContain(`[["${rule}","${key}"]]`);
+        expect(request.task).toContain(correctionDetail);
+        expect(associations(request)).toMatchObject({ key: correctionKey, attempt: 2, producer: agent });
+      }
+      if (outcome.endsWith("-corrected")) {
+        expect(active).toMatchObject({ status: "ready", diagnostic: null, briefing: { facts: ["Parser buffers whole input"] } });
+        expect(observed.originals.find((item: any) => item.id === correctionKey)).toMatchObject({
+          published: true, results: [{ savedOutputPath: path.join(root, `${correctionKey}.json`) }],
+        });
+      } else if (outcome === "empty-briefing-repeated") {
+        const savedOutputPath = path.join(root, `${correctionKey}.json`);
+        expect(active).toMatchObject({ status: "blocked", briefing: null,
+          diagnostic: `Invalid initial-context briefing: [["briefing-required","${correctionKey}"]]. Ready briefing requires nonempty fields: sources.` });
+        expect(observed.originals.find((item: any) => item.id === correctionKey)).toMatchObject({
+          published: true, results: [{ savedOutputPath }], digest: canonicalDigest(JSON.parse(readFileSync(savedOutputPath, "utf8"))),
+        });
+      } else {
+        expect(active).toMatchObject({ status: "blocked", briefing: null });
+        if (outcome === "awaited-validation-diagnostic") {
+          expect(active.diagnostic).toBe(`Correction did not yield a confirmed original. Reported native validation diagnostic (unverified): [["structured-output","${correctionKey}"]]. ${second.results[0]!.error}`);
+          expect(observed.originals.find((item: any) => item.id === correctionKey)).toMatchObject({ published: false });
+          expect(JSON.stringify(observed)).not.toContain(second.results[0]!.structuredOutputPath);
+        } else if (outcome === "unconfirmed-resume") {
+          expect(active.diagnostic).not.toContain("structured-output");
+        }
+        expect(observed.rejections.some((item: any) => item.key === correctionKey)).toBe(false);
+      }
+    });
   });
 
   test("worker preserves upstream implementation core, explicit providers, Ponytail FULL and no delegation; all packaged children stay nondelegating", () => {
@@ -1864,8 +2030,8 @@ describe("packaged workflow caller examples", () => {
               const publication = publications.get(entry.path);
               expect(publication?.digest).toBe(entry.digest);
               expect(Number(revision.slice(1))).toBe(cursor().currentDecision.revision);
-              expect(cursor().cursor.dispatches).toContainEqual({ key: originalKey, attempt: Number(attempt.slice(1)),
-                runId: publication?.runId, terminal: "succeeded", digest: entry.digest });
+              expect(cursor().cursor.dispatches).toContainEqual(expect.objectContaining({ key: originalKey, attempt: Number(attempt.slice(1)),
+                runId: publication?.runId, terminal: "succeeded", digest: entry.digest }));
               continue;
             }
             expect(Object.keys(entry).sort()).toEqual(["digest", "id", "store"]);
@@ -2282,10 +2448,9 @@ describe("deterministic observer", () => {
     }
   });
 
-  test("deterministic observer binds cwd, publishes last, accepts identical retries and rejects changed observations", async () => {
+  test("deterministic observer binds cwd, publishes last, accepts identical retries and rejects changed observations", () => composition.ownWorkflow(async () => {
     const root = repository({ paths: ["wip"] });
-    let request: any = initialObservation;
-    const run = () => runCheckoutObserver(root, request);
+    const run = () => runCheckoutObserver(root, initialObservation);
     const initial = await run();
     expect(initial.ok, JSON.stringify(initial)).toBe(true);
     expect(initial).toMatchObject({ version: 1, ok: true, root, commonDir: path.join(root, ".git"),
@@ -2293,19 +2458,26 @@ describe("deterministic observer", () => {
     expect(await run()).toEqual(initial); // Crash after COMMIT, before the root admits stdout.
     writeFileSync(path.join(root, "wip"), "fresh WIP");
     expect(await run()).toMatchObject({ ok: false, error: "ledger-integrity", reason: "Ledger publication conflict: replay-differs" });
-    request = { expected: { invocation: "observer-test", ...initial.ledger },
-      body: { record: { kind: "loop", loop: 2, body: { review: "gaps" } } } };
-    const dirty = await run(); expect(dirty.ok, JSON.stringify(dirty)).toBe(true);
+  }));
+
+  test("deterministic observer publishes dirty and committed checkout observations", () => composition.ownWorkflow(async () => {
+    const root = repository({ paths: ["wip"] });
+    const initial = await runCheckoutObserver(root, initialObservation);
+    expect(initial.ok, JSON.stringify(initial)).toBe(true);
+    writeFileSync(path.join(root, "wip"), "fresh WIP");
+    const dirty = await runCheckoutObserver(root, { expected: { invocation: "observer-test", ...initial.ledger },
+      body: { record: { kind: "loop", loop: 2, body: { review: "gaps" } } } });
+    expect(dirty.ok, JSON.stringify(dirty)).toBe(true);
     expect(dirty.checkout.fingerprint).not.toBe(initial.checkout.fingerprint);
     expect(dirty.checkout.head).toBe(initial.checkout.head);
     composition.fake.set(root, ["rev-parse", "HEAD", "--abbrev-ref", "HEAD"], {
       stdout: `${"2".repeat(40)}\nmain\n`, stderr: "", status: 0,
     });
-    request = { expected: { invocation: "observer-test", ...dirty.ledger },
-      body: { record: { kind: "loop", loop: 3, body: {} } } };
-    const committed = await run(); expect(committed.checkout.head).not.toBe(initial.checkout.head);
+    const committed = await runCheckoutObserver(root, { expected: { invocation: "observer-test", ...dirty.ledger },
+      body: { record: { kind: "loop", loop: 3, body: {} } } });
+    expect(committed.checkout.head).not.toBe(initial.checkout.head);
     expect(committed.checkout).toEqual({ head: checkoutEvidence(root).head, fingerprint: checkoutEvidence(root).fingerprint });
-  });
+  }));
 
   test("deterministic observer returns complete bounded failure for invalid checkout and oversized output", async () => {
     const root = repository(), nested = path.join(root, "nested"); mkdirSync(nested);

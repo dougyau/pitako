@@ -3,15 +3,21 @@ import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createRequire } from "node:module";
-import { executionStatePath } from "./execute-state.ts";
-import { EXECUTE_CURSOR_KEY, type ExecuteCursor } from "./execute-cursor.ts";
-import { readExecuteAdmission, readExecuteProgress } from "./execute-progress.ts";
-import { canonicalDigest } from "./canonical.mjs";
-import { pitakoAgentFamily } from "../skills/agent-names.mjs";
-import { StoreError } from "./pitako-store.ts";
+import { executionStatePath, readContinuation } from "./execute-state.ts";
+import { EXECUTE_CURSOR_KEY, validateExecuteCursor, type ExecuteCursor } from "./execute-cursor.ts";
+import { executeAdmissionEvidence, readExecuteAdmission, readExecuteProgress, readExecuteReviewGate } from "./execute-progress.ts";
+import { canonicalDigest, sha256 } from "./canonical.mjs";
+import { executeAnalysisSlot, pitakoAgentFamily, pitakoReviewerAgent, reviewSlot, reviewLaunchPrefix, reviewValidationPublisher } from "../skills/agent-names.mjs";
+import { correction } from "../skills/correction.mjs";
+import { PitakoStore, StoreError, type VerifiedStoreRecord } from "./pitako-store.ts";
 import { EXECUTE_TRANSPORT_MAX, FOLDED_GATE_TAIL_MAX } from "../skills/execute/budget.ts";
-import { nativeSettlementMatchesAgent, readWorkerOriginal } from "../skills/execute/loop.ts";
-import { planConflictReason, checkpointMismatchReason, settledBarrier, inspectorConflictReason, viewOverflowReason, checkpointWitnessIssue } from "../skills/execute/halt-evidence.mjs";
+import { nativeSettlementMatchesAgent, readNativeOriginal, readWorkerOriginal } from "../skills/execute/loop.ts";
+import { planConflictReason, checkpointMismatchReason, settledBarrier, inspectorConflictReason, viewOverflowReason, checkpointWitnessIssue, directorValidationPublisherAgent,
+	validationHalt, workerReportViolations, workerResumeConflict } from "../skills/execute/halt-evidence.mjs";
+import { normalizeReviewResumeLineage, reviewAnalysisContract, reviewPredecessorKeys, reviewValidationSuccess,
+	reviewStructuredRejection, reviewVerifierStoreFailure } from "../skills/review/synthesis.mjs";
+import { checkReceipt } from "./access-receipts.mjs";
+import type { CheckpointIntent } from "./execute-checkpoint.ts";
 import type { ExecuteIntentBody } from "./execute-intent.ts";
 const { safePath } = createRequire(import.meta.url)("./hash-ledger.mjs") as { safePath(file: string): string };
 
@@ -126,17 +132,340 @@ function readHaltSettlement(...args: Parameters<typeof readBoundSettlement>) {
 	return readBoundSettlement(...args).result;
 }
 
+function workerBaselineRequest(row: VerifiedStoreRecord, operation: "baseline" | "close",
+	intent: VerifiedStoreRecord) {
+	const body = row.body, request = record(body) && body.request;
+	if (row.kind !== "operation" || !record(body) || body.operation !== operation || !record(request) ||
+		row.opKey !== `operation:${request.key}` || row.seq >= intent.seq ||
+		row.requestDigest !== canonicalDigest({operation, ...request}))
+		throw new StoreError("execute-continuation-integrity", "Worker resume lacks its committed baseline operation.");
+	return request;
+}
+
+export function workerFoldedResumeBinding(records: readonly VerifiedStoreRecord[], key: string) {
+	const intent = records.find(row => row.opKey === `intent:${key}`);
+	const saved = intent?.body;
+	if (intent?.kind !== "intent" || !record(saved) || saved.key !== key ||
+		typeof saved.attempt !== "number" || saved.attempt < 2) return;
+	const priorKey = key.replace(/\.a\d+$/, `.a${saved.attempt - 1}`);
+	const close = records.find(row => row.opKey === `operation:${priorKey}.close`);
+	if (!close) return;
+	const {gate, nextBaseline} = workerBaselineRequest(close, "close", intent);
+	// The close records the raw report status; a verified pause can admit it as "continue".
+	if (!record(nextBaseline) || !Object.values(nextBaseline).some(next =>
+		record(next) && next.key === key && isDeepStrictEqual({...next, baseline: saved.baseline}, saved)) ||
+		!record(gate) || (gate.workerStatus !== "continue" && gate.workerStatus !== "complete" && gate.workerStatus !== "gaps") ||
+		!record(gate.checkpoint) || gate.checkpoint.key !== priorKey ||
+		!record(gate.worker) || ![priorKey, `${priorKey}.c1`].includes(String(gate.worker.key)) ||
+		typeof gate.worker.runId !== "string" || !gate.worker.runId)
+		return;
+	return { key, intent: {seq: intent.seq, digest: intent.digest},
+		close: {seq: close.seq, digest: close.digest}, resumeRunId: gate.worker.runId };
+}
+
+export function workerResumeFromBaseline(records: readonly VerifiedStoreRecord[], key: string): string | undefined {
+	const intent = records.find(row => row.opKey === `intent:${key}`);
+	const saved = intent?.body;
+	if (intent?.kind !== "intent" || !record(saved) || saved.key !== key) return;
+	const baseline = records.find(row => row.opKey === `operation:${key}.baseline`);
+	if (baseline) {
+		const request = workerBaselineRequest(baseline, "baseline", intent);
+		const packet = readContinuation(request.continuation);
+		const attempt = record(packet) && packet.attempt;
+		if (record(attempt) && attempt.key === key && typeof attempt.resume === "string" &&
+			attempt.resume && isDeepStrictEqual(attempt.resumeAfter, saved.baseline))
+			return attempt.resume;
+		return;
+	}
+	// The speculative grouped baseline precedes revival; only the launch marker can bind a resume.
+	const marker = records.find(row => row.opKey === `worker-resume:${key}`);
+	if (!marker) return;
+	const binding = workerFoldedResumeBinding(records, key);
+	if (!binding || marker.kind !== "marker" || marker.seq <= intent.seq ||
+		marker.requestDigest !== canonicalDigest(binding) || !isDeepStrictEqual(marker.body, binding))
+		throw new StoreError("execute-continuation-integrity", "Worker resume marker differs from its committed baseline.");
+	return binding.resumeRunId;
+}
+
+const reviewIntegrity = (reason: string) => new Error(`Integrated review validation integrity failure: ${reason}.`);
+const rejectionKey = (key: string) => `review-rejection:${key}`;
+const reviewRetryKey = (key: string) => `review-validation-retry:${key}`;
+
+export function verifyIntegratedReviewChain(root: string, cursor: ExecuteCursor, missionPath: string) {
+	const {action, loop} = cursor;
+	if (!loop || loop.taskId || !["review", "compliance", "closing"].includes(loop.phase) ||
+		action.kind !== "launched" || action.role !== "reviewer") return;
+	const base = `invoke-${cursor.invocation}${cursor.epoch ? `.e${cursor.epoch}` : ""}.l${loop.number}`;
+	const mission = readJson(missionPath);
+	const trace = reviewSlot(action.key)?.correction || cursor.review?.slots.some(ref => reviewSlot(ref.key)?.correction) ||
+		record(mission) && Array.isArray(mission.workflowChildren) &&
+		mission.workflowChildren.some(child => typeof child.key === "string" && child.key.startsWith(`${base}.rv-`));
+	if (!trace) return;
+	try {
+		const store = new PitakoStore(root, undefined, {root: cursor.root, storeId: cursor.storeId});
+		const {records} = store.readRecords(`exec:${cursor.invocation}.e${cursor.epoch}`);
+		if (records[cursor.head.seq - 1]?.digest !== cursor.head.hash)
+			throw reviewIntegrity("saved review head is missing");
+	} catch (error) {
+		throw reviewIntegrity(error instanceof Error ? error.message : String(error));
+	}
+}
+
+export function integratedReviewEvidence(root: string, association: CheckpointIntent["association"],
+	records: readonly VerifiedStoreRecord[], base: string, prefix: string, input: { seq: number; digest: string }) {
+	const gate = records.filter(row => ["", ".g2", ".g3"].some(generation =>
+		row.opKey === `final-gate:${base}.acceptance${generation}.gate`)).at(-1);
+	const selection = records[input.seq - 1];
+	const mission = readJson(association.missionPath);
+	if (!gate || gate.kind !== "final-gate" || selection?.digest !== input.digest ||
+		selection.kind !== "operation" || (selection.body as { operation: string }).operation !== "selection" ||
+		!record(mission) || mission.id !== association.missionId || !Array.isArray(mission.workflowChildren))
+		throw reviewIntegrity("unbound review operation");
+	const gateHead = { seq: gate.seq, hash: gate.digest };
+	const isKey = (key: unknown): key is string => typeof key === "string" && key.startsWith(prefix) &&
+		/^(?:director-prepare|director-synthesis|independent-[A-Za-z0-9][A-Za-z0-9_-]{0,28}-r[12])(?:\.c[12])?$/.test(key.slice(prefix.length));
+	const inventory = mission.workflowChildren;
+	const children = inventory.filter(child => isKey(child.key));
+	if (new Set(children.map(child => child.key)).size !== children.length)
+		throw reviewIntegrity("ambiguous review producer");
+	const rejected = new Map<string, { key: string; runId: string; digest: string; violations: ReturnType<typeof correction.boundViolations> }>();
+	const retries = new Set<string>();
+	const publishers = new Map<string, { key: string; runId: string; agent: string }>();
+	const sources = new Map<string, Record<string, any>>();
+	const exact = (key: string, runId: string, agent: string) => {
+		const child = inventory.find(item => item.key === key && item.runId === runId);
+		const status = readBoundStatus(root, association, { key, runId }, agent);
+		if (!child || child.agent !== agent || status.status.parentWorkflowRunId !== child.workflowRunId ||
+			!Array.isArray(status.status.steps) || status.status.steps.length !== 1)
+			throw reviewIntegrity(`wrong native producer for ${key}`);
+		const result = readNativeSettlement(status.journal, key, runId, agent);
+		const step = status.status.steps[0];
+		if (!Array.isArray(result.results) || result.results.length !== 1 || !record(step) ||
+			![result, result.results[0], step].every(row => !row.agent || row.agent === agent))
+			throw reviewIntegrity(`native settlement identity differs for ${key}`);
+		return { result: result as Record<string, any> & { results: Record<string, any>[] }, status: status.status, step, child };
+	};
+	function read(key: string, runId: string) {
+		const cached = sources.get(key);
+		if (cached?.runId === runId) return cached;
+		const agent = pitakoReviewerAgent(key);
+		if (!agent) throw reviewIntegrity(`unknown reviewer for ${key}`);
+		const {result, status, step} = exact(key, runId, agent);
+		const lane = {key, agent};
+		const slot = reviewSlot(key)!;
+		let lineage: string[] | undefined;
+		if (!result.ok && (!slot.correction || slot.correction === 1 || retries.has(slot.logicalKey))) {
+			const preparation = slot.logicalKey === `${prefix}director-synthesis` ? children.filter(child =>
+				reviewSlot(child.key)!.logicalKey === `${prefix}director-prepare` && !rejected.has(child.key)) : [];
+			const prepared = preparation.length === 1 ? preparation[0] : undefined;
+			const value = prepared && read(prepared.key, prepared.runId).structuredOutput;
+			if (prepared && (value?.status !== "ready" ||
+				reviewAnalysisContract("execute", "evidence-contract").violations(value, "prepare", prepared.key).length))
+				throw reviewIntegrity("unproved preparation predecessor for synthesis");
+			const ids = reviewPredecessorKeys(key, prefix, prepared?.key)?.map(predecessor =>
+				predecessor === prepared?.key ? prepared.runId : rejected.get(predecessor)?.runId);
+			if (ids?.every((id): id is string => typeof id === "string" && !!id)) lineage = ids;
+		}
+		const normalized = normalizeReviewResumeLineage(result, lineage, correction);
+		const structured = ![result, ...result.results, step].some(row => row.nativeBarrier || row.nativeFailure) &&
+			correction.isStructuredOutputRejection(normalized, lane);
+		if (structured) {
+			if (status.state !== "failed" || settledBarrier(status) || status.nativeBarrier || status.nativeFailure ||
+				!correction.isStructuredOutputRejection({
+					...normalized, ...status, error: result.error, results: [{...result.results[0], ...step}],
+				}, lane)) throw reviewIntegrity(`structured-output status differs for ${key}`);
+		} else {
+			if (status.state !== "complete" || step.exitCode !== 0 || !reviewValidationSuccess(result, key, agent) ||
+				!reviewValidationSuccess({...result, results: [{...result.results[0], ...step}]}, key, agent))
+				throw reviewIntegrity(`unconfirmed, blocked or unpublished native settlement for ${key}`);
+			const file = safePath(result.results[0].savedOutputPath);
+			const body = readJson(file);
+			if (body === undefined || canonicalDigest(body) !== canonicalDigest(result.structuredOutput) ||
+				canonicalDigest(body) !== canonicalDigest(step.structuredOutput) ||
+				!children.some(child => child.key === key && child.runId === runId && child.artifactPaths?.includes(file)))
+				throw reviewIntegrity(`changed or missing publication for ${key}`);
+		}
+		sources.set(key, result);
+		return result;
+	}
+	function evidence(key: string, runId: string) {
+		const result = read(key, runId);
+		const ref = {key, runId};
+		if (!result.ok) {
+			const error: string = result.results[0].error ?? result.error;
+			const receipt = reviewStructuredRejection(key, runId, result.agent, error, sha256);
+			return {...ref, digest: canonicalDigest(receipt),
+				violations: [{rule: "structured-output" as const, ids: [key]}], receipt};
+		}
+		const logical = reviewSlot(key)!.logicalKey;
+		const phase = logical.endsWith("director-prepare") ? "prepare" :
+			logical.endsWith("director-synthesis") ? "synthesis" : "independent";
+		const findingIds = phase === "synthesis" ? children.filter(child =>
+			child.key.startsWith(`${prefix}independent-`) && !rejected.has(child.key)).flatMap(child =>
+			read(child.key, child.runId).structuredOutput.findings.map((_: unknown, i: number) =>
+				`${reviewSlot(child.key)!.logicalKey.slice(`${prefix}independent-`.length)}-${i + 1}`)) : undefined;
+		const violations = correction.boundViolations(reviewAnalysisContract("execute", "evidence-contract")
+			.violations(result.structuredOutput, phase, key, findingIds));
+		return violations.length ? {...ref, digest: canonicalDigest(result.structuredOutput), violations} : undefined;
+	}
+	function publisher(key: string) {
+		const matches = inventory.filter(child => child.key === key);
+		const child = matches[0];
+		if (matches.length !== 1 || child.agent !== "pitako.loop-verify-selection" ||
+			typeof child.workflowRunId !== "string" || !/^[a-f0-9-]{36}$/.test(child.workflowRunId))
+			throw reviewIntegrity(`missing or mismatched publisher for ${key}`);
+		return child;
+	}
+	function verifyPublisher(row: VerifiedStoreRecord, bound: { key: string; workflowRunId: string }, key: string) {
+		const child = publisher(key);
+		if (bound?.key !== key || bound.workflowRunId !== child.workflowRunId || !child.runId)
+			throw reviewIntegrity(`changed publisher for ${key}`);
+		const {result, status, step} = exact(key, child.runId, child.agent);
+		const receipt = JSON.parse(typeof result.output === "string" ? result.output.trim().split("\n").at(-1)! : "null");
+		if (status.state !== "complete" || step.exitCode !== 0 || !result.ok ||
+			[result, ...result.results, step].some(item => settledBarrier(item) || item.error || item.timedOut ||
+				item.terminalOutcome || item.outputSaveError || item.metadataSaveError || item.exitCode && item.exitCode !== 0) ||
+			receipt?.head?.seq !== row.seq || receipt.head.hash !== row.digest)
+			throw reviewIntegrity(`unconfirmed publisher for ${key}`);
+		publishers.set(key, {key, runId: child.runId, agent: child.agent});
+	}
+	for (const row of records.slice(gate.seq)) {
+		const body = row.body as any;
+		const key = body?.rejected?.key;
+		if (typeof key === "string" && isKey(key) && row.opKey.startsWith("review-rejection:")) {
+			const expected = evidence(key, body.rejected.runId);
+			if (!expected || row.kind !== "marker" || row.opKey !== rejectionKey(key) ||
+				canonicalDigest(body.input) !== canonicalDigest(input) || canonicalDigest(body.gate) !== canonicalDigest(gateHead) ||
+				row.requestDigest !== canonicalDigest(body) || canonicalDigest(body.rejected) !== canonicalDigest(expected))
+				throw reviewIntegrity(`changed marker for ${key}`);
+			verifyPublisher(row, body.publisher, reviewValidationPublisher(base, key));
+			rejected.set(key, expected);
+		}
+		const logical = body?.successor && reviewSlot(body.successor)?.logicalKey;
+		if (logical && isKey(logical) && row.opKey.startsWith("review-validation-retry:")) {
+			const ref = rejected.get(`${logical}.c1`);
+			const old = records[row.seq - 2];
+			const halt = ref && validationHalt("Review", correction.renderViolations(ref.violations),
+				{seq: old.seq, hash: old.digest}, input, ref);
+			if (!halt || row.kind !== "marker" || row.opKey !== reviewRetryKey(logical) ||
+				old.opKey !== rejectionKey(`${logical}.c1`) || canonicalDigest(body.input) !== canonicalDigest(input) ||
+				body.successor !== `${logical}.c2` || canonicalDigest(halt) !== canonicalDigest(body.halt) ||
+				row.requestDigest !== canonicalDigest(body))
+				throw reviewIntegrity(`changed validation retry for ${logical}`);
+			verifyPublisher(row, body.publisher, reviewValidationPublisher(base, ref!.key, true));
+			retries.add(logical);
+		}
+	}
+	for (const child of children) {
+		const slot = reviewSlot(child.key)!;
+		if (slot.correction && !rejected.has(slot.logicalKey) ||
+			slot.correction === 2 && (!rejected.has(`${slot.logicalKey}.c1`) || !retries.has(slot.logicalKey)))
+			throw reviewIntegrity(`missing predecessor marker for ${child.key}`);
+	}
+	return { gate, gateHead, children, rejected, retries, publishers, evidence, read, publisher, exact, inventory };
+}
+
+function retainedIntegratedReview(root: string, cursor: ExecuteCursor, association: CheckpointIntent["association"]) {
+	const {action, loop} = cursor;
+	if (!loop || loop.taskId || !["review", "compliance", "closing"].includes(loop.phase) || cursor.hostHalt ||
+		action.kind !== "launched" || action.role !== "reviewer") return;
+	const rootKey = `invoke-${cursor.invocation}${cursor.epoch ? `.e${cursor.epoch}` : ""}`;
+	const prefix = reviewLaunchPrefix(rootKey, loop.number, cursor.review?.generation ?? 1);
+	const base = `${rootKey}.l${loop.number}`;
+	const store = new PitakoStore(root, undefined, {root: cursor.root, storeId: cursor.storeId});
+	const {records, head} = store.readRecords(`exec:${cursor.invocation}.e${cursor.epoch}`);
+	const hasMarkers = records.some(row => row.opKey.startsWith(`review-rejection:${prefix}`));
+	const reviewAction = action.key.startsWith(prefix) && reviewSlot(action.key);
+	for (let generation = 1; generation < (cursor.review?.generation ?? 1); generation++) {
+		const retired = reviewLaunchPrefix(rootKey, loop.number, generation);
+		if (records.some(row => row.opKey.startsWith(`review-rejection:${retired}`)))
+			integratedReviewEvidence(root, association, records, base, retired, action.input);
+	}
+	if (!hasMarkers && !reviewAction && !cursor.review?.slots.some(ref => reviewSlot(ref.key)?.correction)) return;
+	const history = integratedReviewEvidence(root, association, records, base, prefix, action.input);
+	const {gate, children, rejected, retries, publishers, inventory} = history;
+	for (const key of new Set([action.key, ...(cursor.review?.slots ?? []).map(ref => ref.key), ...children.map(child => child.key)])) {
+		if (!key.startsWith(prefix)) continue;
+		const slot = reviewSlot(key);
+		if (slot?.correction && !rejected.has(slot.logicalKey) ||
+			slot?.correction === 2 && (!rejected.has(`${slot.logicalKey}.c1`) || !retries.has(slot.logicalKey)))
+			throw reviewIntegrity(`missing marker for the retained ${key}`);
+		for (const retry of [false, true]) {
+			const publisher = reviewValidationPublisher(base, key, retry);
+			if (!publishers.has(publisher) && inventory.some(child => child.key === publisher))
+				throw reviewIntegrity(`missing marker for ${publisher}`);
+		}
+	}
+	if (!reviewAction || cursor.halt && cursor.halt.stage !== "validation-exhausted" ||
+		records.some(row => row.opKey === `review-originals:${base}.reviewOriginals`)) return;
+	let correctable = hasMarkers;
+	if (!correctable) for (const child of children) {
+		if (!child.runId) continue;
+		try { if (history.evidence(child.key, child.runId)) correctable = true; }
+		catch { /* A barrier alone stays on the ordinary review replay route. */ }
+	}
+	if (!correctable) return;
+
+	const originals = children.filter(child => !rejected.has(child.key)).map(child => history.read(child.key, child.runId));
+	for (const ref of [...cursor.review?.slots ?? [], action]) {
+		if (!ref.key.startsWith(prefix)) continue;
+		const original = originals.find(item => item.key === ref.key);
+		const source = rejected.get(ref.key) ?? original;
+		if (ref.runId && ref.runId !== source?.runId ||
+			"digest" in ref && ref.digest && ref.digest !== (rejected.get(ref.key)?.digest ??
+				(original ? canonicalDigest(original.structuredOutput) : null)))
+			throw reviewIntegrity(`cursor original differs for ${ref.key}`);
+	}
+	const verifierBase = `${prefix}verify-synthesis`;
+	let verifier = inventory.find(child => child.key === verifierBase);
+	for (let retry = 1; verifier; retry++) {
+		const next = inventory.find(child => child.key === `${verifierBase}.store.r${retry}`);
+		if (!next) break;
+		verifier = next;
+	}
+	let reviewAccess;
+	if (verifier) {
+		const {result, status, step} = history.exact(verifier.key, verifier.runId, verifier.agent);
+		const failure = () => reviewIntegrity("settled review access receipt changed or unavailable");
+		if (!result.ok || status.state !== "complete" || settledBarrier(result))
+			throw failure();
+		const response = JSON.parse(String(result.output));
+		// A clean store-busy settlement has no receipt. Review replays its existing verifier retry.
+		const busy = !settledBarrier(status) && step.exitCode === 0 &&
+			typeof result.output === "string" && Buffer.byteLength(result.output) <= EXECUTE_TRANSPORT_MAX &&
+			reviewVerifierStoreFailure({ ...result, agent: verifier.agent }, response, pitakoAgentFamily, [status, step])
+				?.code === "store-busy";
+		if (!busy) {
+			const gate = `${prefix}synthesis`;
+			const request = {missionPath: association.missionPath, namespace: `execute-${cursor.invocation}`, gate};
+			const access = checkReceipt(request, root);
+			const reports = originals.filter(ref => ref.key.startsWith(`${prefix}independent-`));
+			if (access.status !== "verified" || access.receipt?.store?.storeId !== cursor.storeId ||
+				response.receipt?.digest !== access.receipt?.digest || reports.length !== 4 || access.items?.length !== reports.length ||
+				access.items.some(({id, path}) => !reports.some(ref => id === `${ref.key}.v1.a1` && path === ref.results[0].savedOutputPath)))
+				throw failure();
+			reviewAccess = {...result, key: verifier.key};
+		}
+	}
+	return {head, gate: readExecuteReviewGate(root, cursor, gate), originals,
+		rejected: [...rejected.values()].map(ref => {
+			const row = records.find(row => row.opKey === rejectionKey(ref.key))!;
+			return {ref, head: {seq: row.seq, hash: row.digest}};
+		}), retries: [...retries], publishers: [...publishers.values()], reviewAccess};
+}
+
 export function verifyComplianceRenewal(root: string, association: Parameters<typeof readBoundSettlement>[1],
-	base: string, producer: { key: string; runId: string }) {
+	base: string, producer: { key: string; runId: string }, logicalKey = producer.key,
+	retiredKey = (key: string) => key) {
 	const prefix = base.slice(0, -".compliance".length);
 	const keys = [base, `${prefix}.g2.compliance`, `${prefix}.g3.compliance`];
-	const index = keys.indexOf(producer.key);
+	const index = keys.indexOf(logicalKey);
 	let deadline = 0;
 	if (index < 1) throw new Error("Invalid compliance renewal key.");
 	for (const key of keys.slice(0, index + 1)) {
-		const prior = key !== producer.key;
+		const prior = key !== logicalKey;
 		const { result, timeoutMs } = readBoundSettlement(root, association,
-			{ key, runId: prior ? null : producer.runId }, "pitako.reviewer");
+			{ key: prior ? retiredKey(key) : producer.key, runId: prior ? null : producer.runId }, "pitako.reviewer");
 		const entries = [result, ...(Array.isArray(result.results) ? result.results.filter(record) : [])];
 		if (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs) || timeoutMs <= deadline ||
 			timeoutMs > 86400000 || settledBarrier(result) ||
@@ -201,8 +530,8 @@ function readCheckpointWitness(root: string, missionPath: string, missionId: str
 /** Small halt witnesses from the verified prefix, not a new source of replay inputs. */
 export function retainedExecuteHalt(root: string, value: ExecuteCursor) {
 	const closing = !value.halt && !value.hostHalt && value.loop && value.action.kind === "launched" &&
-		value.action.role === "reviewer" && (value.action.key.endsWith(".compliance") ||
-			value.loop.phase === "closing" && value.action.runId && value.action.key.endsWith(".director-synthesis"));
+		value.action.role === "reviewer" && (executeAnalysisSlot(value.action.key)?.role === "compliance" ||
+			value.loop.phase === "closing" && value.action.runId && reviewSlot(value.action.key)?.logicalKey.endsWith(".director-synthesis"));
 	if (!value.halt && !closing) return;
 	const { cursor, records, admission } = readExecuteAdmission(root, value);
 	const { halt, loop, action } = cursor;
@@ -344,7 +673,7 @@ export function retainedExecuteHalt(root: string, value: ExecuteCursor) {
 		action.role === "execution-director" && action.runId) {
 		const ref = { key: action.key, runId: action.runId };
 		const native = readHaltSettlement(root, admission.association, ref, "pitako.execution-director");
-		const reason = planConflictReason(native.structuredOutput, native, ref.runId, isDeepStrictEqual);
+		const reason = planConflictReason(native.structuredOutput, native, ref.runId, isDeepStrictEqual, ref.key);
 		if (reason) return { conflict: { reason, ref,
 			originalDigest: canonicalDigest({ ...(native.structuredOutput === undefined ? {} : { value: native.structuredOutput }),
 				...(native.output === undefined ? {} : { output: native.output }) }) } };
@@ -443,7 +772,7 @@ export function retainedExecuteHalt(root: string, value: ExecuteCursor) {
 			if (row.kind !== "operation" || row.seq >= final.seq) return false;
 			const { operation, request } = row.body as Selection;
 			return operation === "selection" &&
-				request.apply?.key.replace(/\.selection(?:\.d1)?$/, ".acceptance.gate") === action.opKey;
+				request.apply?.key.replace(/\.selection(?:\.d1|\.c2)?$/, ".acceptance.gate") === action.opKey;
 		});
 		const selectionBody = selection?.body as Selection | undefined;
 		const selectionReceipt = records.find(row => row.kind === "receipt" && row.seq > action.input.seq &&
@@ -477,7 +806,8 @@ export function boundRetainedAnalyses(root: string, commonDir: string, source: s
 	binding: string, context: unknown) {
 	try {
 		const projection = retainedProjection(root, source, digest, context, { commonDir, binding });
-		if (!projection?.originals.length) return undefined;
+		if (!projection || !projection.originals.length && !projection.validationPublishers?.length &&
+			!projection.reviewValidation && !projection.workerReport) return undefined;
 		return { ...projection, digest: createHash("sha256").update(JSON.stringify(projection)).digest("hex") };
 	} catch (error) {
 		if (error instanceof StoreError) throw error;
@@ -493,15 +823,16 @@ function retainedProjection(root: string, source: string, digest: string, contex
 	const value = record(mission) ? mission[EXECUTE_CURSOR_KEY] : undefined;
 	if (value === undefined || record(value) && typeof value.invocation === "string" &&
 		value.invocation && value.invocation !== context.invocation) return undefined;
-	const { cursor, records } = readExecuteProgress(root, value);
+	validateExecuteCursor(EXECUTE_CURSOR_KEY, value);
+	verifyIntegratedReviewChain(root, value, context.missionPath);
+	const progress = readExecuteProgress(root, value);
+	const { cursor, records } = progress;
 	const loop = cursor.loop;
-	if (!loop || !["director", "implementation", "review", "compliance"].includes(loop.phase)) return undefined;
+	if (!loop || !["director", "implementation", "review", "compliance", "closing"].includes(loop.phase)) return undefined;
 	const rootKey = `invoke-${cursor.invocation}${cursor.epoch ? `.e${cursor.epoch}` : ""}`;
 	const prefix = `${rootKey}.l${loop.number}.`;
 	const generation = cursor.review?.generation ?? 1;
-	const suffix = `.l${loop.number}.g${generation}.review.`;
-	const reviewPrefix = generation === 1 ? `${prefix}review.` : `${rootKey.length + suffix.length <= 83
-		? rootKey : `${rootKey.slice(0, 83 - suffix.length - 13)}-${canonicalDigest(rootKey).slice(0, 12)}`}${suffix}`;
+	const reviewPrefix = reviewLaunchPrefix(rootKey, loop.number, generation);
 	const subjects = new Map<string, { key: string; runId: string | null }>();
 	const haltedGate = /^(?:timeout|gate-renewal-(?:stop|interrupt|permission))$/.test(cursor.halt?.stage ?? "") &&
 		cursor.action.kind === "pending" &&
@@ -509,9 +840,9 @@ function retainedProjection(root: string, source: string, digest: string, contex
 		? cursor.inFlight.find(ref => ref.role === "loop-io" && /\.gate(?:\.r\d+)?$/.test(ref.key)) : undefined;
 	if (haltedGate) subjects.set(haltedGate.key, haltedGate);
 	const haltedReviewSealer = cursor.action.kind === "launched" && cursor.action.role === "reviewer" &&
-		/\.task-(reviewer|synthesis)$/.test(cursor.action.key) &&
+		executeAnalysisSlot(cursor.action.key)?.role.startsWith("task-") &&
 		["checkpoint-integrity", "native-barrier"].includes(cursor.halt?.stage ?? "")
-		? `${cursor.action.key.replace(/\.task-(reviewer|synthesis)$/, "")}.seal` : null;
+		? `${executeAnalysisSlot(cursor.action.key)!.base}.seal` : null;
 	if (haltedReviewSealer) subjects.set(haltedReviewSealer, { key: haltedReviewSealer, runId: null });
 	const interrupted = ["native-barrier", "native-permission"].includes(cursor.halt?.stage ?? "") && cursor.action.kind === "launched" &&
 		["execution-director", "worker", "reviewer"].includes(cursor.action.role) && cursor.action.runId
@@ -528,19 +859,27 @@ function retainedProjection(root: string, source: string, digest: string, contex
 		...(cursor.action.kind === "launched" ? [cursor.action] : [])]) {
 		// A gate cursor can still carry later in-memory review slots after a lost save.
 		// Those producers are not part of the operation admitted at this head.
-		if (/\.task-(?:reviewer|synthesis)$/.test(ref.key) &&
+		if (executeAnalysisSlot(ref.key)?.role.startsWith("task-") &&
 			(cursor.action.kind === "launched" && cursor.action.role === "worker" ||
 				cursor.action.kind === "pending" && cursor.action.op === "gate")) continue;
 		if (!(ref.key.startsWith(prefix) || ref.key.startsWith(reviewPrefix)) ||
-			!/(?:\.review\.[^.]+|\.task-(?:reviewer|synthesis)|\.compliance|\.demand-observation|\.recover\d+)$/.test(ref.key) ||
+			!executeAnalysisSlot(ref.key) && !reviewSlot(ref.key) && !/(?:\.review\.[^.]+|\.demand-observation|\.recover\d+)$/.test(ref.key) ||
 			ref.key.endsWith(".demand-observation") && loop.phase !== "director") continue;
 		const prior = subjects.get(ref.key);
 		if (prior?.runId && ref.runId && prior.runId !== ref.runId)
 			throw new Error("Conflicting retained analysis producer references.");
 		subjects.set(ref.key, { key: ref.key, runId: ref.runId ?? prior?.runId ?? null });
 	}
-	if (!subjects.size) return undefined;
-	const { admission } = readExecuteAdmission(root, value);
+	const action = cursor.action;
+	const directorKeys = loop.phase === "director" && !cursor.hostHalt &&
+		(!cursor.halt || ["recovery", "validation-exhausted"].includes(cursor.halt.stage)) &&
+		action.kind === "launched" && ["execution-director", "execution-inspector"].includes(action.role)
+		? ["", ".c1", ".d1", ".c2"].map(suffix => `${prefix}director${suffix}`) : [];
+	const pendingWorker = !cursor.halt && !cursor.hostHalt && loop.phase === "implementation" &&
+		action.kind === "launched" && action.role === "worker" && !action.runId && action.op &&
+		["selection", "baseline", "close"].includes(action.op) && /\.a\d+$/.test(action.key) ? action.key : null;
+	if (!subjects.size && !directorKeys.length && !pendingWorker) return undefined;
+	const admission = executeAdmissionEvidence(progress);
 	const association = admission.association;
 	if (bound && (cursor.admissionBinding !== bound.binding || association.commonDir !== bound.commonDir ||
 		!isDeepStrictEqual(association.sourceRefs, context.sourceRefs)))
@@ -549,16 +888,50 @@ function retainedProjection(root: string, source: string, digest: string, contex
 		association.invocation !== context.invocation || association.missionId !== context.missionId ||
 		association.missionPath !== context.missionPath)
 		throw new Error("Retained analysis association differs from the selected invocation.");
+	const reviewValidation = bound ? retainedIntegratedReview(root, cursor, association) : undefined;
 	const nativeMission = readJson(context.missionPath);
 	if (!record(nativeMission) || nativeMission.id !== context.missionId)
 		throw new Error("Retained native mission identity differs.");
-	const action = cursor.action;
-	const pendingTaskReview = !cursor.halt && !cursor.hostHalt && loop.phase === "implementation" &&
-		action.kind === "launched" && action.role === "reviewer" && action.runId === null &&
-		/\.task-(reviewer|synthesis)$/.test(action.key) ? action.key : null;
-	if (pendingTaskReview && !Array.isArray(nativeMission.workflowChildren))
-		throw new Error("Task review recovery native child inventory unavailable.");
+	const validationKey = (!cursor.halt || cursor.halt.stage === "validation-exhausted") && !cursor.hostHalt &&
+		action.kind === "launched" && action.role === "reviewer" && executeAnalysisSlot(action.key) ? action.key : null;
+	const pendingAnalysis = validationKey && action.kind === "launched" && action.runId === null ? validationKey : null;
+	if ((validationKey || directorKeys.length) && !Array.isArray(nativeMission.workflowChildren))
+		throw new Error("Analysis validation recovery native child inventory unavailable.");
 	const children = Array.isArray(nativeMission.workflowChildren) ? nativeMission.workflowChildren.filter(record) : [];
+	let workerReport;
+	if (pendingWorker) {
+		const exact = children.filter(child => child.key === pendingWorker);
+		if (exact.length > 1 || exact.length && (exact[0]!.agent !== "pitako.worker" || typeof exact[0]!.runId !== "string"))
+			throw new Error("Unconfirmed execute worker producer identity.");
+		if (exact.length) {
+			const runId = exact[0]!.runId as string;
+			try {
+				const settled = readHaltSettlement(root, association, {key: pendingWorker, runId}, "pitako.worker");
+				const resume = workerResumeFromBaseline(records, pendingWorker);
+				// A contradictory terminal receipt still identifies which run to observe, not which report to correct.
+				if (workerResumeConflict(settled, resume, isDeepStrictEqual) ||
+					workerReportViolations(settled, pendingWorker, correction, isDeepStrictEqual, runId, resume).length)
+					workerReport = {key: pendingWorker, runId};
+			} catch (error) {
+				if (!(error instanceof NativeSettlementError && error.kind === "missing") &&
+					(error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
+		}
+	}
+	const validationPublishers = validationKey || directorKeys.length ? children.flatMap(child => {
+		const { key, runId, agent } = child;
+		if (typeof key !== "string") return [];
+		const analysis = validationKey && key.startsWith(validationKey) &&
+			/^\.(?:validation|validation-replay|validation-retry)(?:\.r[12])?$/.test(key.slice(validationKey.length));
+		const director = directorKeys.map(directorKey => directorValidationPublisherAgent(key, directorKey) ??
+			directorValidationPublisherAgent(key, directorKey, true)).find(Boolean);
+		if (!analysis && !director) return [];
+		if (director ? agent !== director : pitakoAgentFamily(agent) !== "loop-io")
+			throw new Error("Analysis validation publisher identity mismatch.");
+		if (typeof runId !== "string" || !runId)
+			throw new Error(`Analysis validation publisher lacks an exact run identity for ${key}.`);
+		return [{ key, runId }];
+	}) : [];
 	if (earlyAnalysisReplayRole(cursor) === "review") {
 		// A cut can lose receipt saves for the entire independent review wave.
 		// Capture the same generation's native siblings that the gate replay verifies.
@@ -592,14 +965,14 @@ function retainedProjection(root: string, source: string, digest: string, contex
 	const isInterruption = (key: unknown) => key === interrupted?.key;
 	const isTaskReviewFailure = (key: unknown) => cursor.halt?.stage === "task-review-model" &&
 		cursor.action.kind === "launched" && cursor.action.role === "reviewer" && key === cursor.action.key &&
-		/\.task-(reviewer|synthesis)$/.test(cursor.action.key);
+		executeAnalysisSlot(cursor.action.key)?.role.startsWith("task-");
 	const synthesisHalt = cursor.halt?.stage === "semantic-block" &&
-		cursor.action.kind === "launched" && cursor.action.key.endsWith(".review.director-synthesis");
+		cursor.action.kind === "launched" && reviewSlot(cursor.action.key)?.logicalKey.endsWith(".review.director-synthesis");
 	const isTimeout = (key: unknown) => ["timeout", "reviewer-renewal-barrier"].includes(cursor.halt?.stage ?? "") &&
 		cursor.action.kind === "launched" && cursor.action.role === "reviewer" &&
-		(/\.(?:demand-observation|compliance)$/.test(cursor.action.key) || cursor.action.key.includes(".review.") ? key === cursor.action.key :
-			/\.task-(reviewer|synthesis)$/.test(cursor.action.key) &&
-			typeof key === "string" && /\.task-(reviewer|synthesis)$/.test(key));
+		(cursor.action.key.endsWith(".demand-observation") || executeAnalysisSlot(cursor.action.key)?.role === "compliance" ||
+			cursor.action.key.includes(".review.") ? key === cursor.action.key :
+			executeAnalysisSlot(cursor.action.key)?.role.startsWith("task-") && executeAnalysisSlot(key)?.role.startsWith("task-"));
 	const saved = records.flatMap(row => {
 		const body = row.body as { originals?: Record<string, unknown>[];
 			entries?: { kind: string; body: { result?: { taskReview?: Record<string, Record<string, unknown>> } } }[] };
@@ -610,9 +983,9 @@ function retainedProjection(root: string, source: string, digest: string, contex
 	}).reverse();
 	const refs: Record<string, unknown>[] = [...subjects.values()].map(subject => {
 		// A fresh root cannot look up a prior root's child by workflow key.
-		// For the current task-review intention, check the exact mission key even
+		// For the current analysis intention, check the exact mission key even
 		// when the cursor has no receipted reviewer sibling to identify the parent.
-		const pending = subject.key === pendingTaskReview && subject.runId === null;
+		const pending = subject.key === pendingAnalysis && subject.runId === null;
 		const matches = children.filter(child => child.key === subject.key &&
 			(pending || (subject.runId ? child.runId === subject.runId : parents.has(child.workflowRunId))));
 		if (pending && matches.length && (matches.length !== 1 ||
@@ -702,6 +1075,21 @@ function retainedProjection(root: string, source: string, digest: string, contex
 			}
 			if (native === undefined && ["stopped", "failed", "running", "interrupted", "detached"].includes(String(ref.nativeState)))
 				return { ...identity, ok: false, state: ref.nativeState };
+			// Corrections enter marker-verified replay regardless of the routing hint.
+			if (validationKey && ref.key === validationKey && !executeAnalysisSlot(validationKey)?.correction && status.state === "failed") {
+				const key = validationKey;
+				const agent = pitakoReviewerAgent(key);
+				try {
+					const result = readHaltSettlement(root, association, { key, runId: ref.runId }, ref.agent);
+					// Routing hint only. Loop-io checks the journal and native status again
+					// against the committed operation before writing a rejection.
+					if (agent && correction.isStructuredOutputRejection(result, { key, agent }))
+						return { ...identity, ok: false, state: "failed", structuredOutputRejected: true };
+				} catch (error) {
+					if (!(error instanceof NativeSettlementError && error.kind === "missing") &&
+						(error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				}
+			}
 			if (typeof status.state === "string" && status.state !== "complete")
 				return { ...identity, ok: false, state: status.state };
 			const step = Array.isArray(status.steps) && status.steps.length === 1 ? status.steps[0] : undefined;
@@ -730,7 +1118,7 @@ function retainedProjection(root: string, source: string, digest: string, contex
 			if (!record(original)) throw new Error("Complete retained analysis original unavailable.");
 			if (saved?.digest !== undefined && canonicalDigest(original) !== saved.digest)
 				throw new Error("Conflicting complete retained analysis originals.");
-			if (bound && saved && /\.task-(reviewer|synthesis)$/.test(String(ref.key))) return undefined;
+			if (bound && saved && executeAnalysisSlot(ref.key)?.role.startsWith("task-")) return undefined;
 			return { ...identity, agent: ref.agent, ok: true, ...(status.state === "complete" ? { state: "complete" } : {}),
 				...((synthesisHalt || cursor.halt?.stage === "timeout") &&
 					String(ref.key).includes(".review.") && publishedPath ? { path: publishedPath } : {}),
@@ -739,5 +1127,8 @@ function retainedProjection(root: string, source: string, digest: string, contex
 			return { ...identity, ok: false, error: String(error instanceof Error ? error.message : error) };
 		}
 	});
-	return { version: 1, association, loop: loop.number, references: refs.map(({ key, runId }) => ({ key, runId })), originals: originals.filter(Boolean) };
+	return { version: 1, association, loop: loop.number, references: refs.map(({ key, runId }) => ({ key, runId })),
+		originals: originals.filter(Boolean), ...(validationPublishers.length ? { validationPublishers } : {}),
+		...(workerReport ? {workerReport} : {}),
+		...(reviewValidation ? {reviewValidation} : {}) };
 }
