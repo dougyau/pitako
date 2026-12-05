@@ -7,6 +7,7 @@ import path from "node:path";
 import { checkoutEvidence, checkoutSnapshot, designatedWorkspace, digest, discoverSpec, executionAmendments, inspectionSnapshot, MAX_SPEC_BYTES, ORIGINAL_PROBLEM, preliminarySpec, specBinding, SPEC_SECTIONS, specChunks, validateSpec, withIndexReads } from "../extensions/spec-plans.ts";
 import { inspect as inspectSpec } from "../skills/execute/inspect.ts";
 import { boardWorkspace } from "../extensions/board/workspace.ts";
+import { canonicalDigest } from "../extensions/canonical.mjs";
 import { applyCheckpoint, captureCheckpoint, checkpointDirectory, completeCheckpoint, prepareCheckpoint, restoreCheckpoint, type CheckpointIntent } from "../extensions/execute-checkpoint.ts";
 
 const roots: string[] = [];
@@ -37,7 +38,7 @@ function installedResources(base: string) {
   for (const file of ["package.json", "skills/execute/inspect.mjs", "skills/execute/ledger.mjs", "skills/execute/loader.mjs", "skills/execute/inspect.ts",
     "skills/execute/budget.ts", "skills/execute/loop.ts", "skills/execute/loop-io.mjs", "skills/execute/observe.mjs", "skills/execute/closing.mjs", "skills/execute/halt-evidence.mjs",
     "skills/architecture/ledger.mjs", "skills/architecture/native.mjs", "extensions/access-receipts.mjs",
-    "skills/review/store-io.mjs", "skills/review/cursor.mjs", "skills/review/synthesis.mjs", "skills/review/workflow.js", "skills/workflow-canonical.js", "skills/agent-names.mjs",
+    "skills/review/store-io.mjs", "skills/review/cursor.mjs", "skills/review/synthesis.mjs", "skills/review/workflow.js", "skills/workflow-canonical.js", "skills/agent-names.mjs", "skills/correction.mjs",
     "extensions/board/store.ts", "extensions/board/author.ts", "extensions/git-port.ts", "extensions/dev-tools/core/process.ts",
     "extensions/execute-cursor.ts", "extensions/execute-progress.ts", "extensions/execute-intent.ts", "extensions/pitako-store.ts", "extensions/board/sqlite.ts", "extensions/board/sqlite-darwin-wal.ts",
     "extensions/spec-plans.ts", "extensions/execute-retained.ts", "extensions/canonical.mjs", "extensions/hash-ledger.mjs", "extensions/execute-checkpoint.ts", "extensions/execute-state.ts", "extensions/board/workspace.ts", "extensions/board/paths.ts", "extensions/errors.ts"]) {
@@ -378,13 +379,15 @@ describe("spec-plan discovery and concrete input", () => {
     })).toMatchObject({ count: 1, head: expect.stringMatching(/^[a-f0-9]{64}$/) });
 
     const scopeId = "a".repeat(64);
+    const input = { brief: "Review installed resources", workDescription: "Installed review",
+      target: { kind: "codebase", reference: "installed", material: "Named resource installation" } };
     const models = Object.fromEntries(["r1", "r2", "synthesis"].map(slot => [slot, { key: `pitako.review.${slot}`, model: "provider/model" }]));
-    const cursor = { version: 10, identity: scopeId, scopeId, parentScope: null, prefix: "installed-review.",
+    const cursor = { version: 10, identity: canonicalDigest(input), scopeId, parentScope: null, prefix: "installed-review.",
       models, phase: "prepare", slots: [], verifier: null, terminal: null };
     writeFileSync(missionPath, JSON.stringify({ id: "mission", cwd: main, runs: [], workflowChildren: [] }));
     mkdirSync(path.join(base, "mission"));
     writeFileSync(path.join(base, "mission", "state.json"), JSON.stringify({ "pitako-review": cursor }));
-    expect(invoke("skills/review/store-io.mjs", { op: "observe-review", missionPath, cursor }))
+    expect(invoke("skills/review/store-io.mjs", { op: "observe-review", input, missionPath, cursor }))
       .toEqual({ scopeId, settlements: [], pending: [] });
 
     const original = path.join(base, "original.json");

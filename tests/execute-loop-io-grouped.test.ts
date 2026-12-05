@@ -87,26 +87,32 @@ async function fixture() {
   return { root, dbPath, request: { operation: "drain", key: "finish", invocation, intentions } };
 }
 
-function launch(f: { root: string; request: any }, request: any = f.request, interruption?: { key: string; phase: string }) {
-  const result = launchCase(f, request, interruption);
+type GroupedFault = { key: string; phase: string; requestDamage?: { file: string; sql: string } };
+
+function launch(f: { root: string; request: any }, request: any = f.request, fault?: GroupedFault) {
+  const result = launchCase(f, request, fault);
   composition.workflowSettlements.push(result.then(() => {}, () => {}));
   return result;
 }
 
-async function launchCase(f: { root: string }, request: any, interruption?: { key: string; phase: string }) {
+async function launchCase(f: { root: string }, request: any, fault?: GroupedFault) {
   // Reuse the file-owned loader, not operation state: every replay re-reads disk.
   // The fixture joins cancelled cases and the child before releasing owned roots.
   // loop-io loads its own Node hooks; these harnesses do not use the Pi SDK.
   if (!runtime.nativeCheckpoint) await runtime.startNativeCheckpoint({ sdk: false, executable: "node" });
   const result = await runtime.nativeCheckpointCase({ ...runtime.nativeCheckpointInput(),
-    sdk: false, root: f.root, request, interruption }, `async ({request,interruption}) => {
+    sdk: false, root: f.root, request, fault }, `async ({request,fault}) => {
     const {drain,grouped,transportOutput}=await import(${JSON.stringify(pathToFileURL(entry).href)});
     const {withExecuteStore}=await import(${JSON.stringify(new URL("ledger.mjs", pathToFileURL(entry)).href)});
     const {operation,...input}=request;
     input.root=process.cwd();
-    const stop=interruption;
-    const hooks=stop ? {[stop.phase]: key => {
-      if(key===stop.key) throw new Error("injected interruption");
+    const stop=fault && !fault.requestDamage;
+    const hooks=fault ? {[fault.phase]: async key => {
+      if(key!==fault.key) return;
+      if(stop) throw new Error("injected interruption");
+      const {openSqliteSync}=await import(${JSON.stringify(new URL("../extensions/board/sqlite.ts", import.meta.url).href)});
+      const db=openSqliteSync(fault.requestDamage.file, {setWal:false});
+      try {db.exec(fault.requestDamage.sql);} finally {db.close();}
     }} : {};
     // Match the CLI's operation-local session, but leave input validation to
     // the grouped entry points below, which these cases exercise directly.
@@ -626,11 +632,10 @@ test.each(["truncate", "replace"])("nextRequests rejects %s of an earlier sticky
   const file = new PitakoStore(f.root).file;
   const sql = damage === "truncate" ? `DELETE FROM records WHERE scope='todo:${invocation}'` :
     `UPDATE records SET body='null' WHERE scope='todo:${invocation}'`;
-  f.request.gate.task.gates[0].command = `node -e '${`const {DatabaseSync}=require("node:sqlite");
-    const db=new DatabaseSync(${JSON.stringify(file)}); try {db.exec(${JSON.stringify(sql)});} finally {db.close();}`.replaceAll("'", "'\\''")}'`;
   const next = { ...f.intent, key: "worker.a2", attempt: 2 };
   f.request.nextBaseline = { sealed: next, observed: next };
-  const output = await launch(f);
+  // Damage the live snapshot between reads without starting Node on the gate deadline.
+  const output = await launch(f, f.request, { phase: "afterEffect", key: "close.gate", requestDamage: { file, sql } });
   expect(output.exit).toBe(1);
   expect(JSON.parse(output.stdout).reason).toContain(damage === "truncate" ? "request snapshot integrity conflict" : "Record body mismatch");
   expect(existsSync(path.join(checkpointDirectory(next), "baseline.json"))).toBe(false);

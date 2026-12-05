@@ -3,25 +3,37 @@ import "../execute/loader.mjs";
 import {readFileSync, realpathSync} from "node:fs";
 import path from "node:path";
 import {pathToFileURL} from "node:url";
-import {canonicalDigest} from "../../extensions/canonical.mjs";
+import {canonicalDigest, sha256} from "../../extensions/canonical.mjs";
 import {provePathReceipt, readAccessReceipt} from "../../extensions/access-receipts.mjs";
 import {readRequest, safePath, validateMissionPath} from "../../extensions/hash-ledger.mjs";
 import {reviewCursorContract, reviewCursorScript} from "./cursor.mjs";
-import {reviewSynthesisScript} from "./synthesis.mjs";
-import {pitakoAgentFamily} from "../agent-names.mjs";
+import {reviewAnalysisContract, reviewFixedAngleId, reviewNativeBarrier as barrier, reviewPredecessorKeys, reviewRejectionReceipt,
+  reviewSynthesisScript, reviewValidationSuccess, reviewVerifierStoreFailure} from "./synthesis.mjs";
+import {correction, correctionSource} from "../correction.mjs";
+import {pitakoAgentFamily, pitakoReviewerAgent, reviewSlot} from "../agent-names.mjs";
 
 const {PitakoStore, StoreError} = await import("../../extensions/pitako-store.ts");
-const {key: cursorKey, validate, witness, barrier, verifierRetry} = reviewCursorContract();
+const {key: cursorKey, validate, witness, verifierRetry} = reviewCursorContract((result, resumeLineage) =>
+  reviewRejectionReceipt(result, result.key, pitakoReviewerAgent(result.key), correction, sha256, resumeLineage));
 const source = file => readFileSync(new URL(file, import.meta.url), "utf8");
-const {rebuildReview, reviewVerifierStoreFailure} = new Function(
-  `${source("../workflow-canonical.js")}\n${reviewSynthesisScript}${reviewCursorScript}
+const rebuildReview = new Function(
+  `${source("../workflow-canonical.js")}\n${correctionSource}${reviewSynthesisScript}${reviewCursorScript}
   const pitakoReviewLibraryMode = true;\n${source("./workflow.js")}
-  return {rebuildReview: reviewPhase, reviewVerifierStoreFailure};`)();
+  return reviewPhase;`)();
 const hash = value => /^[a-f0-9]{64}$/.test(value ?? "");
 const integrity = (reason, code) => Object.assign(new Error(`Standalone review integrity failure: ${reason}`),
   {reviewIntegrity: true, code});
 const readJSON = file => JSON.parse(readFileSync(safePath(file), "utf8"));
 const canonicalFile = file => typeof file === "string" && path.isAbsolute(file) && path.normalize(file) === file;
+
+function reviewResumeLineage(key, prefix, preparedKey, lookup) {
+  const lineage = reviewPredecessorKeys(key, prefix, preparedKey)?.map(lookup);
+  if (lineage?.every(id => typeof id === "string" && id)) return lineage;
+}
+
+function preparedReviewKey(refs, prefix) {
+  return refs.find(ref => !ref.failed && reviewSlot(ref.key)?.logicalKey === `${prefix}director-prepare`)?.key;
+}
 
 function journalStatus(run) {
   if (run?.mode !== "workflow" || !canonicalFile(run.asyncDir) || path.basename(run.asyncDir) !== run.runId)
@@ -72,9 +84,10 @@ function reusableSettlements(mission, cursor, root) {
   return settlements;
 }
 
-function nativeResults(mission, refs, root) {
+function nativeResults(mission, refs, root, {prefix, scopeId}) {
   const journals = new Map(), remaining = new Map(refs.map(ref => [ref.key, ref]));
   const access = new Map();
+  const preparedKey = preparedReviewKey(refs, prefix);
   function journalFor(id) {
     if (journals.has(id)) return journals.get(id);
     const run = mission.runs.find(run => run.runId === id);
@@ -83,6 +96,28 @@ function nativeResults(mission, refs, root) {
     const entries = journalEntries(run);
     journals.set(id, entries);
     return entries;
+  }
+  function predecessorRunId(key) {
+    const pinned = refs.find(ref => ref.key === key && (ref.rejected || ref.key === preparedKey));
+    if (pinned) return pinned.runId;
+    // The saved c2 supersedes c1 in the cursor, not in the scoped native journal.
+    if (preparedKey !== `${prefix}director-prepare.c2` || key !== `${prefix}director-prepare.c1`) return;
+    const producers = mission.workflowChildren.filter(child => {
+      if (child.key !== key) return false;
+      const status = journalStatus(mission.runs.find(run => run.runId === child.workflowRunId));
+      return namedReview(status, child.workflowRunId, root) && status.workflow.emits?.some(entry => entry?.reviewScope === scopeId);
+    });
+    const [producer] = producers;
+    if (producers.length !== 1 || producer.agent !== pitakoReviewerAgent(key) ||
+        !["completed", "failed"].includes(producer.status)) return;
+    const {runId, workflowRunId, agent} = producer, entries = journalFor(workflowRunId);
+    const starts = new Set(entries.filter(entry => entry.type === "start" && entry.key === key &&
+      entry.runId === runId && hash(entry.fingerprint)).map(entry => entry.fingerprint));
+    const settlements = entries.filter(entry => entry.type === "settle" && entry.key === key && entry.result?.runId === runId);
+    const original = settlements[0]?.result;
+    if (starts.size === 1 && original?.agent === agent && original.key === key &&
+        settlements.every(entry => starts.has(entry.fingerprint) && canonicalDigest(entry.result) === canonicalDigest(original)))
+      return runId;
   }
   return {
     remaining, access,
@@ -112,8 +147,9 @@ function nativeResults(mission, refs, root) {
           for (const {fingerprint} of starts)
             for (const entry of entries)
               if (entry.type === "settle" && entry.key === key && entry.fingerprint === fingerprint && entry.result?.runId === ref.runId) {
+                const lineage = entry.result.ok ? undefined : reviewResumeLineage(key, prefix, preparedKey, predecessorRunId);
                 const result = witness(family === "originals-verifier"
-                  ? {...entry.result, agent: entry.result.agent ?? producerAgent} : entry.result);
+                  ? {...entry.result, agent: entry.result.agent ?? producerAgent} : entry.result, lineage);
                 // The reducer preserves wrong-family reviewer deliveries as failed evidence.
                 // A same-family substitution would otherwise look like a valid delivery.
                 if ([result, ...(result.results ?? [])].some(item => item.agent !== undefined &&
@@ -126,7 +162,7 @@ function nativeResults(mission, refs, root) {
           throw integrity(`original ${key} does not match its key/runId/digest.`);
         if (family === "originals-verifier" && witnesses[0].ok && !barrier(witnesses[0])) {
           const request = JSON.parse(task), observed = JSON.parse(witnesses[0].output);
-          if (!reviewVerifierStoreFailure(witnesses[0], observed)) access.set(request.gate, {request, observed});
+          if (!reviewVerifierStoreFailure(witnesses[0], observed, pitakoAgentFamily)) access.set(request.gate, {request, observed});
         }
         return witnesses[0];
       });
@@ -197,11 +233,13 @@ function reviewMission(missionPath, cwd) {
 }
 
 export function observeReview(request, cwd = process.cwd()) {
-  const {missionPath, cursor} = request;
-  if (Object.keys(request).sort().join(",") !== "cursor,missionPath,op" || request.op !== "observe-review")
+  const {input, missionPath, cursor, page} = request;
+  if (!["cursor,input,missionPath,op", "cursor,input,missionPath,op,page"].includes(Object.keys(request).sort().join(",")) ||
+      request.op !== "observe-review")
     throw integrity("invalid recovery request.");
   validate(cursorKey, cursor);
-  if (cursor.terminal !== null || cursor.phase === "save") throw integrity("review is not awaiting settlements.");
+  if (cursor.identity !== canonicalDigest(input) || cursor.terminal !== null || cursor.phase === "save")
+    throw integrity("cursor does not authorize settlement observation.");
   const {mission, root, current} = reviewMission(missionPath, cwd);
   const authorize = () => {
     const active = current();
@@ -210,12 +248,13 @@ export function observeReview(request, cwd = process.cwd()) {
   };
   authorize();
   const confirmed = new Map([...cursor.slots, ...(cursor.verifier ? [cursor.verifier] : [])].map(ref => [ref.key, ref]));
+  const preparedKey = preparedReviewKey(cursor.slots, cursor.prefix);
   const gate = `${cursor.prefix}synthesis`, verifierBase = `${cursor.prefix}verify-synthesis`;
   const retryOf = key => verifierRetry(key, verifierBase);
   const isVerifier = key => retryOf(key) >= 0;
   const familyFor = key => isVerifier(key) ? "originals-verifier" : "reviewer";
   const candidates = mission.workflowChildren.filter(child => typeof child.key === "string" && child.key.startsWith(cursor.prefix) &&
-    (/^(director-prepare|director-synthesis|independent-[A-Za-z0-9][A-Za-z0-9_-]{0,28}-r[12])$/.test(child.key.slice(cursor.prefix.length)) ||
+    (/^(director-prepare|director-synthesis|independent-[A-Za-z0-9][A-Za-z0-9_-]{0,28}-r[12])(?:\.c[12])?$/.test(child.key.slice(cursor.prefix.length)) ||
       isVerifier(child.key)));
   const selected = new Map(), open = new Set(), starts = new Map(), scopedRuns = [];
   const terminal = new Set(["completed", "failed", "stopped", "paused"]);
@@ -239,6 +278,12 @@ export function observeReview(request, cwd = process.cwd()) {
       selected.set(key, entry);
     }
   }
+  const lineageOf = key => reviewResumeLineage(key, cursor.prefix, preparedKey, predecessor => {
+    if (predecessor === preparedKey || confirmed.get(predecessor)?.rejected ||
+        preparedKey === `${cursor.prefix}director-prepare.c2` && predecessor === `${cursor.prefix}director-prepare.c1` ||
+        predecessor.endsWith(".c1") && confirmed.has(key)) return selected.get(predecessor)?.runId;
+  });
+  const preparedLineage = preparedKey?.endsWith(".c2") ? lineageOf(preparedKey) : undefined;
   // A successful native reuse can journal a settle without a new start.
   if (selected.size) for (const run of scopedRuns) {
     for (const record of journalEntries(run)) {
@@ -248,7 +293,8 @@ export function observeReview(request, cwd = process.cwd()) {
       if (record.type === "start" && record.runId === entry.runId) entry.fingerprints.add(record.fingerprint);
       if (record.type === "settle" && record.result?.runId === entry.runId) {
         const verifier = isVerifier(entry.key);
-        const result = witness(verifier ? {...record.result, agent: record.result.agent ?? entry.agent} : record.result);
+        const result = witness(verifier ? {...record.result, agent: record.result.agent ?? entry.agent} : record.result,
+          lineageOf(entry.key));
         entry.settlements.push({fingerprint: record.fingerprint, result});
       }
     }
@@ -273,7 +319,7 @@ export function observeReview(request, cwd = process.cwd()) {
     }
     if (isVerifier(key) && result.ok && !controlled) {
       const observed = JSON.parse(result.output);
-      const failure = reviewVerifierStoreFailure(result, observed);
+      const failure = reviewVerifierStoreFailure(result, observed, pitakoAgentFamily);
       if (failure) {
         if (!["wrong-cwd", "superseded"].includes(failure.code)) retryable.add(key);
       }
@@ -283,18 +329,46 @@ export function observeReview(request, cwd = process.cwd()) {
     const digest = canonicalDigest(result), ref = confirmed.get(key);
     if (ref && ref.digest !== digest) throw integrity(`retained native settlement differs for ${key}.`);
     confirmed.delete(key);
-    return {key, digest, result};
-  }).filter(({key}) => !retryable.has(key) || !starts.has(`${verifierBase}.r${retryOf(key) + 1}`));
+    return {key, digest, result, ...(key === preparedKey && preparedLineage ? {resumeLineage: preparedLineage} : {})};
+  }).filter(({key, result}) => (!retryable.has(key) || !starts.has(`${verifierBase}.r${retryOf(key) + 1}`)) &&
+    !(key.endsWith(".c1") && selected.has(`${reviewSlot(key).logicalKey}.c2`) && !barrier(result)));
   // Only a proved transient settlement can be superseded, keeping one verifier slot.
   for (const key of starts.keys()) {
     const retry = retryOf(key);
     if (retry > 0 && !retryable.has(retry === 1 ? verifierBase : `${verifierBase}.r${retry - 1}`))
       throw integrity("access verifier retry lacks a preceding retryable store settlement.");
+    const slot = reviewSlot(key);
+    if (slot?.correction && !selected.has(slot.logicalKey) ||
+        slot?.correction === 2 && (!selected.has(`${slot.logicalKey}.c1`) ||
+          !cursor.slots.some(ref => ref.key === `${slot.logicalKey}.c2` || ref.key === `${slot.logicalKey}.c1` && ref.retry)))
+      throw integrity(`review correction lacks its authorized predecessor for ${key}.`);
   }
   if (confirmed.size) throw integrity("missing native settlement referenced by the recovery cursor.");
   authorize();
   const response = {scopeId: cursor.scopeId, settlements, pending: [...open]};
-  if (settlements.length > 7 || open.size > 7) throw integrity("recovery receipt exceeds its settlement limit.");
+  if (settlements.length > 13 || open.size > 13) throw integrity("recovery receipt exceeds its settlement limit.");
+  // An exhausted halt must remain retryable even on a relaunch without authorization.
+  const retryRecovery = cursor.slots.some(ref => {
+    const attempt = reviewSlot(ref.key)?.correction;
+    return attempt === 2 || attempt === 1 && ref.rejected;
+  });
+  const published = result => result.ok && result.structuredOutput !== undefined &&
+    result.results?.some(file => file.savedOutputPath && !file.outputSaveError);
+  if (page !== undefined) {
+    const original = settlements.find(item => item.key === page?.key && item.digest === page.digest && item.result.runId === page.runId);
+    const offset = page?.offset;
+    if (!retryRecovery || !original || isVerifier(original.key) || open.size || settlements.some(({result}) => barrier(result)) ||
+        !published(original.result) || !Number.isSafeInteger(offset) || offset < 0)
+      throw integrity("invalid recovery page request.");
+    const body = JSON.stringify(original.result);
+    if (offset >= body.length) throw integrity("invalid recovery page offset.");
+    let width = 61440, receipt;
+    do {
+      receipt = {part: body.slice(offset, offset + width), total: body.length};
+      width = Math.floor(width / 2);
+    } while (Buffer.byteLength(JSON.stringify(receipt)) + 1 > 61440);
+    return receipt;
+  }
   const size = () => Buffer.byteLength(JSON.stringify(response)) + 1;
   const fullBytes = size();
   if (fullBytes <= 61440) return response;
@@ -304,18 +378,42 @@ export function observeReview(request, cwd = process.cwd()) {
   if (stopped) {
     response.settlements = [stopped];
   } else {
-    const reused = reusableSettlements(mission, cursor, root);
-    const compactable = settlements.flatMap(({key, digest, result}, index) => {
-      const entry = reused.get(key);
-      if (!result.ok || !entry?.result?.ok || !selected.get(key).fingerprints.has(entry.fingerprint) ||
-          canonicalDigest(witness(isVerifier(key)
-            ? {...entry.result, agent: entry.result.agent ?? selected.get(key).agent} : entry.result)) !== digest) return [];
-      const ref = {key, runId: result.runId, digest};
+    const {violations} = reviewAnalysisContract("standalone", reviewFixedAngleId(input.target.kind));
+    const independent = `${cursor.prefix}independent-`;
+    const findingIds = cursor.slots.flatMap(ref => {
+      if (ref.failed || !ref.key.startsWith(independent)) return [];
+      const producer = reviewSlot(ref.key).logicalKey.slice(independent.length);
+      const report = selected.get(ref.key).settlements[0].result.structuredOutput;
+      return report.findings.map((_, index) => `${producer}-${index + 1}`);
+    });
+    let reused;
+    const compactable = settlements.flatMap(({key, digest, result, resumeLineage}, index) => {
+      const ref = {key, runId: result.runId, digest, ...(resumeLineage ? {resumeLineage} : {})};
+      if (!isVerifier(key) && result.structuredOutput !== undefined &&
+          reviewValidationSuccess(result, key, pitakoReviewerAgent(key))) {
+        const logicalKey = reviewSlot(key).logicalKey;
+        const phase = logicalKey.startsWith(independent) ? "independent" : logicalKey.endsWith("director-prepare") ? "prepare" : "synthesis";
+        const rejected = violations(result.structuredOutput, phase, key, findingIds);
+        // The publication was verified above. Rejected prose is never consumed by the reducer.
+        if (rejected.length) ref.rejection = {digest: canonicalDigest(result.structuredOutput),
+          path: result.results[0].savedOutputPath, diagnostic: correction.renderViolations(rejected)};
+      }
+      if (!ref.rejection) {
+        if (retryRecovery && !isVerifier(key) && published(result)) {
+          ref.paged = true;
+        } else {
+          if (key.endsWith(".c2") || !result.ok) return [];
+          const entry = (reused ??= reusableSettlements(mission, cursor, root)).get(key);
+          if (!entry?.result?.ok || !selected.get(key).fingerprints.has(entry.fingerprint) ||
+              canonicalDigest(witness(isVerifier(key)
+                ? {...entry.result, agent: entry.result.agent ?? selected.get(key).agent} : entry.result)) !== digest) return [];
+        }
+      }
       return [{index, ref, savings: Buffer.byteLength(JSON.stringify(settlements[index])) - Buffer.byteLength(JSON.stringify(ref))}];
     });
     let bytes = fullBytes;
     for (const {index, ref, savings} of compactable.sort((a, b) => b.savings - a.savings)) {
-      if (bytes <= 61440) break;
+      if (bytes <= 61440 || savings <= 0) break;
       settlements[index] = ref;
       bytes -= savings;
     }
@@ -356,9 +454,10 @@ export async function saveReview(request, cwd = process.cwd()) {
   };
   authorize();
   const refs = [...cursor.slots, ...(cursor.verifier ? [cursor.verifier] : [])];
-  const runs = nativeResults(mission, refs, root);
+  const runs = nativeResults(mission, refs, root, cursor);
   const body = await rebuildReview(input, runs, {prefix, models: cursor.models, access: {missionPath},
-    rebuild: {scopeId: cursor.scopeId, verifierKey: cursor.verifier?.key, result(result, originals, receipts) {
+    rebuild: {scopeId: cursor.scopeId, verifierKey: cursor.verifier?.key, keys: refs.map(ref => ref.key), result(result, originals, receipts) {
+      if (result.validationExhausted) throw integrity("validation-exhausted review cannot be finalized.");
       if (runs.remaining.size) throw integrity("the native review did not consume every witnessed settlement.");
       verifyOriginals(missionPath, cursor.scopeId, originals, receipts, runs.access, root, authorizeAccess);
       return {result, originals, receipts, missionPath, identity: cursor.identity, models: cursor.models,

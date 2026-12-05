@@ -175,12 +175,13 @@ function inspectGate(request, cwd) {
   const standaloneReview = /^review-[a-f0-9]{64}$/.test(request?.namespace);
   validateRequest(request);
   // One archived round can supply several items with the same pinned row.
-  const observedRows = new Map();
+  const rowKey = item => canonicalJSON([item.store, item.digest]);
+  const pins = [...new Map(request.items.filter(item => item.store).map(item => [rowKey(item), item])).values()];
+  const checks = pins.length ? new PitakoStore(cwd).verifyRecords(pins.map(({store, digest}) => ({store, digest: digest.toLowerCase()}))) : [];
+  const observedRows = new Map(pins.map((item, index) => [rowKey(item), checks[index]]));
   const items = request.items.map(item => {
     if (!item.store) return verifyItem(item);
-    const key = canonicalJSON([item.store, item.digest]);
-    if (!observedRows.has(key)) observedRows.set(key, storeFailure(item, cwd));
-    const cause = observedRows.get(key);
+    const cause = observedRows.get(rowKey(item));
     return { id: item.id, key: item.key, store: item.store, digest: item.digest.toLowerCase(),
       state: cause ? "unavailable" : "accessible", cause, pointers: [] };
   }).map(({ expectedDigest, ...item }) => ({ ...item,

@@ -5,7 +5,6 @@ import { pathToFileURL } from "node:url";
 import { appendLedger, commitExecute, executeEpoch, executeStore, withExecuteStore, verifyLedger, loopSummaries,
   checkoutObservationEnvelope, ledgerProjection, readRequest, taskReviewRequestSnapshot } from "./ledger.mjs";
 import { canonicalDigest } from "../../extensions/canonical.mjs";
-import { resolveClosingPublication } from "./closing.mjs";
 const { StoreError, readTodoRecords } = await import("../../extensions/pitako-store.ts");
 const { REQUEST_OBSERVATION_MAX } = await import("./budget.ts");
 
@@ -83,8 +82,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     // so launch and relaunch keep the exact same native checkout params.
     const epoch = request.compliance ? executeEpoch(request.invocation, request.compliance.key) :
       request.compliance === null && request.input && request.storeId ? null : 0;
+    const closing = request.input ? await import("./closing.mjs") : null;
     await withExecuteStore(process.cwd(), request.invocation ?? request.expected?.invocation, () => {
-    const publication = request.input ? resolveClosingPublication(process.cwd(), request) : request;
+    const publication = closing ? closing.resolveClosingPublication(process.cwd(), request) : request;
     const { admission, expected, body, ...extra } = publication;
     if (!request.input && admission !== undefined) throw new Error("Invalid checkout publication request.");
     if (Object.keys(extra).length || !keys(expected, "count,head,invocation") ||

@@ -4,6 +4,7 @@ export function resolveStoredGroupedInput(
   operation: string,
   input: Record<string, unknown>,
 ): Record<string, unknown>;
+export function verifyRetainedDirectorRejections(root: string, cursor: import("../../extensions/execute-cursor.ts").ExecuteCursor): void;
 
 export function recoverStoredWorker(input: Record<string, unknown>): Record<string, unknown>;
 export function commitStoredGate(input: Record<string, unknown>, receipt: Record<string, unknown>): Record<string, unknown>;

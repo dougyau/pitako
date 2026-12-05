@@ -7,9 +7,10 @@ import { applyTaskPurge, applyTaskSync } from "../vendor/rpiv-todo/state/state-r
 import { getState, getSyncSequences } from "../vendor/rpiv-todo/state/store.ts";
 import type { TaskState } from "../vendor/rpiv-todo/state/state.ts";
 import type { SyncRow, Task, TaskStatus } from "../vendor/rpiv-todo/tool/types.ts";
-import { canonicalDigest } from "./canonical.mjs";
 import { executeProgress, progressStatusLine, workflowProgress } from "./progress-status.ts";
-import { PitakoStore, readTodoRecords, type TodoRecordKind } from "./pitako-store.ts";
+import { appendExecuteTodoRecords, readTodoRecords } from "./pitako-store.ts";
+
+export { appendExecuteTodoRecords };
 
 type DisplayRow = { subject: string; status: Exclude<TaskStatus, "deleted">; reason?: string };
 export type ExecuteTodoSnapshot = {
@@ -138,20 +139,6 @@ export function deriveExecuteTodoRequests(runId: string, snapshot: ExecuteTodoSn
     return [{v:1 as const,requestId:digest(`${snapshot.invocation}\0${task.metadata?.requestKey ?? task.metadata?.key}`),invocation:snapshot.invocation,taskId,
       kind:task.status === "deleted" ? "delete" as const : "cancel" as const,origin:"model",at:new Date().toISOString()}];
   });
-}
-
-// Keyed appends never move the execute root's head.
-export function appendExecuteTodoRecords(root: string, invocation: string, kind: TodoRecordKind, records: readonly {requestId:string; kind?:string; at?:unknown; receipt?:unknown}[]) {
-  if (!records.length) return;
-  if (!path.isAbsolute(root) || !invocationId(invocation)) throw new Error("Invalid execute todo request location");
-  const store = new PitakoStore(root, () => null);
-  for (const body of records) {
-    // Cancel and delete share execution identity, but delete also durably hides the row.
-    const key = canonicalDigest([kind, body.requestId, body.kind === "delete"]);
-    const { at, receipt, ...request } = body;
-    const result = store.commit(`todo:${invocation}`, undefined, key, canonicalDigest(request), () => ({ kind, body }));
-    if (!["appended", "replay"].includes(result.outcome)) throw new Error(`Execute todo ${result.outcome}`);
-  }
 }
 
 /** Retirement is display-only and must survive pruning and unreadable successor status. */

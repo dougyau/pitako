@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import path from "node:path";
 import { backlogPath, cancelledScope, readBacklog, type Backlog } from "../skills/execute/loop.ts";
 import { RunFanoutLimitError } from "../node_modules/pi-subagents/src/runs/shared/run-fanout-budget.js";
-import { copy, executeControllerFixture, nativeRunId, type Result } from "./fixtures/execute-workflow.ts";
+import { copy, cutAt, executeControllerFixture, nativeRunId, type Result } from "./fixtures/execute-workflow.ts";
 import { gitFakeFixture } from "./fixtures/git-fake-fixture.ts";
 import { canonicalDigest, sha256 } from "../extensions/canonical.mjs";
 import { beginHookEffect, closeHookEffect } from "../extensions/execute-checkpoint.ts";
@@ -14,6 +14,7 @@ import { ACCEPTANCE_HISTORY_ENTRIES_MAX, ACCEPTANCE_HISTORY_MAX, CANCELLED_SCOPE
 import { StoreError } from "../extensions/pitako-store.ts";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
 import { BOARD_VIEW_AUTHORITY } from "../extensions/board/store.ts";
+import { structuredOutputRejection } from "./fixtures/structured-output-receipts.ts";
 
 const { fixture } = executeControllerFixture();
 const reviewChildren = (key: string) => /\.task-(reviewer|synthesis)$/.test(key);
@@ -21,6 +22,162 @@ const noUnit = (host: ReturnType<typeof fixture>) =>
   expect(host.records().some((record: { kind: string }) => record.kind === "unit")).toBe(false);
 const settledSynthesis = (cursor: any) => cursor.review?.slots.some((slot: { key: string; runId: string | null }) =>
   slot.key.endsWith(".task-synthesis") && slot.runId);
+
+test.each(["before-intent", "after-intent", "settled"] as const)("task reviewer correction survives a %s cut", async cut => {
+  const host = fixture(); host.setLimit(1);
+  const first = "invoke-human-1.l1.t1.a1.task-reviewer", corrected = `${first}.c1`;
+  host.setRespond((request, normal) => {
+    const response = normal();
+    if (request.key === first) // A deduction without a finding.
+      response.structuredOutput.completeness = { ...response.structuredOutput.completeness, score: 9 };
+    if (request.key === corrected) {
+      expect(request.resume).toBe(nativeRunId(first));
+      expect(request.task).toContain(JSON.stringify([["task-review-answer", first, "completeness"]]));
+    }
+    return response;
+  });
+  const atCut = (cursor: ReturnType<typeof host.current>) =>
+    cursor.action.key === corrected && !!cursor.action.runId === (cut === "settled");
+  if (cut === "after-intent") host.setSaveObserver(cursor => {
+    if (atCut(cursor)) throw new Error("Controlled cut after correction intent");
+  });
+  else cutAt(host, atCut);
+  expect((await host.executeNative()).reason).toContain("Essential persistence failed");
+  host.setFailSave();
+  host.setSaveObserver(undefined);
+  if (cut === "before-intent") {
+    const publisher = `${first}.validation`;
+    const status = (target: string) => {
+      const native = host.native.get(target);
+      return native ? copy({ ...native, output: `Run: ${native.runId}\nState: complete` })
+        : { ok: true, output: "", results: [] };
+    };
+    const before = host.launches.length;
+    host.setStatus(target => target === nativeRunId(publisher)
+      ? { ok: true, output: `Run: ${target}\nState: running`, results: [] } : status(target));
+    expect(await host.executeNative()).toMatchObject({ status: "blocked", reason: expect.stringContaining("native management activity") });
+    expect(host.launches).toHaveLength(before);
+    host.setStatus(status);
+  }
+  const resumed = await host.executeNative();
+  expect(readBacklog(host.root, "spec").backlog!.tasks[0]!.status, resumed.reason).toBe("done");
+  expect(host.launches.filter(call => [first, corrected].includes(call.key)).map(call => call.key)).toEqual([first, corrected]);
+  expect(host.gateExecutions()).toBe(1);
+  expect(host.launches.filter(call => call.agent === "pitako.worker")).toHaveLength(1);
+});
+
+test.each(["live", "cut"] as const)("task reviewer retains only the structured-output receipt on the %s path", async mode => {
+  const host = fixture(); host.setLimit(1);
+  const key = "invoke-human-1.l1.t1.a1.task-reviewer", runId = nativeRunId(key), agent = "pitako.task-review";
+  const error = `Structured output validation failed: ${"é😀".repeat(160)}`;
+  const failure = structuredOutputRejection(key, agent, error);
+  host.setRespond((request, normal) => {
+    if (request.key === key)
+      return { ...failure, runId, state: "failed", results: [{ ...failure.results[0]!, runId }] };
+    if (request.key === `${key}.c1`) {
+      expect(request.resume).toBe(runId);
+      expect(request.task).toContain(JSON.stringify([["structured-output", key]]));
+    }
+    return normal();
+  });
+  if (mode === "cut") {
+    cutAt(host, cursor => cursor.action.key === key && cursor.action.runId === runId);
+    expect((await host.executeNative()).reason).toContain("Essential persistence failed");
+    expect(host.current().action).toMatchObject({ key, runId: null });
+    expect(host.launches.some(call => call.key === `${key}.validation`)).toBe(false);
+    host.setFailSave();
+    host.setStatus(target => {
+      if (target === key) return { ok: false, state: "unknown", output: "Async run not found. Provide id or dir." };
+      if (target === runId) return { ok: true, output: `Run: ${runId}\nState: failed`, results: [] };
+      const native = host.native.get(target);
+      return native ? copy({ ...native, output: `Run: ${native.runId}\nState: complete` }) : { ok: true, output: "", results: [] };
+    });
+  }
+  const resumed = await host.executeNative();
+  expect(readBacklog(host.root, "spec").backlog!.tasks[0]!.status, resumed.reason).toBe("done");
+  const row = pinned(host).find(row => row.opKey === `analysis-rejection:${key}`)?.body as any;
+  expect(row.rejected.receipt).toEqual({ key, runId, agent, rule: "structured-output",
+    excerpt: expect.any(String), sha256: sha256(error) });
+  expect(error.startsWith(row.rejected.receipt.excerpt)).toBe(true);
+  expect(Buffer.byteLength(row.rejected.receipt.excerpt)).toBeLessThanOrEqual(512);
+  expect(row.rejected.rejectedRef).not.toHaveProperty("path");
+  expect(host.launches.filter(call => [key, `${key}.c1`].includes(call.key)).map(call => call.key)).toEqual([key, `${key}.c1`]);
+  expect(host.gateExecutions()).toBe(1);
+  expect(host.launches.filter(call => call.agent === "pitako.worker")).toHaveLength(1);
+});
+
+test("task review does not correct a structured-output failure when native status timed out", async () => {
+  const host = fixture(); host.setLimit(1);
+  const key = "invoke-human-1.l1.t1.a1.task-reviewer", runId = nativeRunId(key);
+  const failure = structuredOutputRejection(key, "pitako.task-review");
+  host.setRespond((request, normal) => request.key === key
+    ? { ...failure, runId, state: "failed", results: [{ ...failure.results[0]!, runId }] } : normal());
+  host.setLaunchRespond((request, normal) => {
+    if (request.key === `${key}.validation`) {
+      const file = path.join(host.root, ".pi/native-review", runId, "status.json");
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), timedOut: true }));
+    }
+    return normal();
+  });
+  const result = await host.executeNative();
+  expect(result.status, result.reason).toBe("blocked");
+  expect(result.reason).toContain(`structured-output status differs for ${key}`);
+  expect(host.launches.some(call => call.key === `${key}.c1`)).toBe(false);
+  const cursor = host.current(), { store, scope } = executeStore(host.root, cursor.invocation, false, cursor.epoch);
+  expect(store.readRecords(scope).records.some(row => row.opKey === `analysis-rejection:${key}`)).toBe(false);
+});
+
+test("task synthesis Q41 exhaustion replays the exact resume lineage and consumes a human retry once", async () => {
+  const host = fixture(undefined, { keepWalOpen: true }); host.setLimit(1);
+  const first = "invoke-human-1.l1.t1.a1.task-synthesis", corrected = `${first}.c1`, retried = `${first}.c2`;
+  host.setRespond((request, normal) => {
+    const response = normal();
+    if (request.key === first)
+      response.structuredOutput.scope = { ...response.structuredOutput.scope, score: 9 };
+    if (request.key === corrected) {
+      expect(request.resume).toBe(nativeRunId(first));
+      expect(request.task).toContain("task-review-answer");
+      const failure = structuredOutputRejection(corrected, "pitako.task-synthesis");
+      const runId = nativeRunId(corrected);
+      return {...failure, runId, state: "failed", continuation: {runIds: [nativeRunId(first), runId]},
+        results: [{...failure.results[0]!, runId}]};
+    }
+    if (request.key === retried) {
+      expect(request.resume).toBe(nativeRunId(corrected));
+      expect(request.task).toContain("structured-output");
+    }
+    return response;
+  });
+  const exhausted = await host.executeNative();
+  expect(exhausted).toMatchObject({ status: "blocked", code: "validation-exhausted",
+    reason: expect.stringContaining(JSON.stringify([["structured-output", corrected]])) });
+  const { haltDigest } = exhausted.validationRetry;
+  expect(host.current().halt.digest).toBe(haltDigest);
+  host.setStatus(target => {
+    const native = host.native.get(target);
+    if (target === nativeRunId(corrected)) return { ok: true, output: `Run: ${target}\nState: failed`, results: [] };
+    return native ? copy({...native, output: `Run: ${native.runId}\nState: complete`})
+      : /\.c[12]$/.test(target) ? { ok: false, state: "unknown", output: "Async run not found. Provide id or dir." }
+      : { ok: true, output: "", results: [] };
+  });
+  const before = host.launches.filter(call => call.key.startsWith(first) && !call.key.includes(".validation")).length;
+  // Only replay without retry authorization in process; keep every retry drive native.
+  expect((await host.execute()).loopReport.halt).toEqual(exhausted.loopReport.halt);
+  expect(host.launches.filter(call => call.key.startsWith(first) && !call.key.includes(".validation"))).toHaveLength(before);
+  host.setSaveObserver(cursor => {
+    if (cursor.action.key === retried && cursor.action.runId === null) throw new Error("Cut after retry intent");
+  });
+  expect((await host.executeNative({ validationRetry: { haltDigest } })).reason).toContain("Cut after retry intent");
+  host.setSaveObserver(undefined);
+  const resumed = await host.executeNative();
+  expect(readBacklog(host.root, "spec").backlog!.tasks[0]!.status, resumed.reason).toBe("done");
+  expect(host.launches.filter(call => /^invoke-human-1\.l1\.t1\.a1\.task-synthesis(?:\.c[12])?$/.test(call.key))
+    .map(call => call.key)).toEqual([first, corrected, retried]);
+  expect(host.gateExecutions()).toBe(1);
+  expect(host.launches.filter(call => call.agent === "pitako.worker")).toHaveLength(1);
+  expect((await host.executeNative({ validationRetry: { haltDigest } })).reason)
+    .toContain("current, unconsumed validation-exhausted halt");
+});
 function pinned(host: ReturnType<typeof fixture>, cursor = host.current()) {
   const scope = executeScope(cursor.invocation, cursor.epoch);
   const { store } = executeStore(host.root, cursor.invocation, false, cursor.epoch);

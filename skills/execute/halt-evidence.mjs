@@ -1,10 +1,14 @@
+import { pitakoLoopAgent } from "../agent-names.mjs";
+
 /** Pure part of director admission; also used on the retained settlement. */
-export function planConflictReason(value, result, expectedRunId, equal) {
+export function planConflictReason(value, result, expectedRunId, equal, expectedKey) {
   const text = value => typeof value === "string" && value.trim().length > 0;
-  if (!value || !(value.select === null || text(value.select)) || !Array.isArray(value.changes) || !text(value.reason))
-    return "Invalid backlog selection.";
   if (result && ((result.agent && result.agent !== "pitako.execution-director") ||
-      !text(result.runId) || (expectedRunId && result.runId !== expectedRunId)))
+      !text(result.runId) || (expectedRunId && result.runId !== expectedRunId) ||
+      (expectedKey && result.key !== undefined && ![expectedKey, result.runId].includes(result.key)) ||
+      result.results?.some(child => child.agent && child.agent !== "pitako.execution-director" ||
+        child.runId && child.runId !== result.runId ||
+        expectedKey && (child.key && child.key !== expectedKey || child.workflowKey && child.workflowKey !== expectedKey))))
     return "backlog selection producer/run identity conflict.";
   if (text(result?.output) && /^\s*\{/.test(result.output)) {
     let binding;
@@ -13,6 +17,132 @@ export function planConflictReason(value, result, expectedRunId, equal) {
   }
   return null;
 }
+
+export function directorSelectionKey(key) {
+  return key.replace(/\.director(?:\.c1|(\.d1|\.c2))?$/, (_, retry) => `.selectionIO${retry ?? ""}`);
+}
+
+export function directorRecoverySubject(key) {
+  const suffix = key.split(".").at(-1);
+  return suffix === "director" ? "loop-plan" : `loop-plan:${suffix}`;
+}
+
+export function directorValidationPublisherAgent(key, directorKey, retry = false) {
+  const stem = `${directorKey}.validation${retry ? "-retry" : ""}`;
+  if (key.startsWith(stem) && /^(?:\.r[12])?$/.test(key.slice(stem.length)))
+    return pitakoLoopAgent(retry ? "verifySelection" : "selection");
+  // Selection replay can discover and publish the initial rejection before live validation ran.
+  const selection = directorSelectionKey(directorKey) + (directorKey.endsWith(".c1") ? ".c1" : "");
+  if (!retry && key.startsWith(selection) && /^\.r[1-9]\d*$/.test(key.slice(selection.length)))
+    return pitakoLoopAgent("selection");
+}
+
+export function directorPlanViolations(value, key) {
+  const text = value => typeof value === "string" && value.trim().length > 0;
+  if (value === undefined) return [{ rule: "director-output-required", ids: [key] }];
+  const fields = [];
+  if (value?.select !== null && !text(value?.select)) fields.push("select");
+  if (!Array.isArray(value?.changes)) fields.push("changes");
+  if (!text(value?.reason)) fields.push("reason");
+  return fields.length ? [{ rule: "director-plan-fields", ids: [key, ...fields] }] : [];
+}
+
+export function directorHasPublication(result) {
+  return Boolean(result.outputReference || result.outputPathMapping ||
+    result.results?.some(row => row.savedOutputPath || row.outputReference?.path) ||
+    result.artifactPaths?.some(file => typeof file === "string" && file.endsWith(".json")));
+}
+
+export function directorValidationSuccess(result, agent = "pitako.execution-director") {
+  return result?.ok === true && result.agent === agent &&
+    typeof result.runId === "string" && /^[a-f0-9-]{36}$/.test(result.runId) &&
+    Array.isArray(result.results) && result.results.length === 1 && result.results[0].exitCode === 0 &&
+    ![result, ...result.results].some(row =>
+      row.error || row.terminalOutcome || row.state && !["complete", "completed"].includes(row.state) ||
+      row.controlEvents?.length || row.acceptance?.recovery ||
+      row.runner?.type === "external-cli" ||
+      ["stopped", "interrupted", "detached", "recovery", "timedOut", "processSignal", "toolBudgetBlocked",
+        "turnBudgetExceeded", "structuredOutputFailed", "outputPartial", "truncation", "outputSaveError",
+        "metadataSaveError", "transcriptError", "artifactOutputSaveFailed", "externalAdapter"].some(flag => row[flag]));
+}
+
+export function directorStructuredOutputRejection(result, key, correction, predecessor, first) {
+  if (!result || directorHasPublication(result) || predecessor && result.runId === predecessor.runId) return false;
+  const lineage = result.continuation?.runIds;
+  if (predecessor && Array.isArray(lineage) && lineage.length > 1) {
+    // A resumed child may report the history of its bound predecessor.
+    const prior = predecessor.key.endsWith(".c1") && first && lineage.length === 3 ? [first.runId] : [];
+    const expected = [...prior, predecessor.runId, result.runId];
+    if (lineage.length !== expected.length || expected.some((id, index) => id !== lineage[index])) return false;
+    result = { ...result, continuation: { runIds: [result.runId] } };
+  }
+  return correction.isStructuredOutputRejection(result, { key, agent: "pitako.execution-director" });
+}
+
+export function analysisOutputConflict(result, key, agent, runId = result?.runId) {
+  return result?.agent !== agent || result.runId !== runId ||
+    result.key !== undefined && result.key !== key ||
+    result.results?.some(child => child.agent !== undefined && child.agent !== agent ||
+      child.runId !== undefined && child.runId !== runId ||
+      [child.key, child.workflowKey].some(value => value !== undefined && value !== key));
+}
+
+export function workerResumeConflict(result, resumeRunId, equal) {
+  if (resumeRunId === undefined) return null;
+  const lineage = result?.continuation?.runIds;
+  return resumeRunId === result?.runId || !Array.isArray(lineage) ||
+    !equal(lineage.slice(-2), [resumeRunId, result?.runId])
+    ? "Worker continuation identity conflicts with frozen attempt." : null;
+}
+
+// Other report-contract failures already use the ordinary rejected-attempt path.
+export function workerReportViolations(result, key, correction, equal, runId = result?.runId, resumeRunId) {
+  const agent = "pitako.worker";
+  if (result?.key !== key || analysisOutputConflict(result, key, agent, runId) ||
+      workerResumeConflict(result, resumeRunId, equal)) return [];
+  const value = result.structuredOutput;
+  const binding = workerBindingIssue(result, equal);
+  if (binding === "conflict") return [];
+  // Normalize only the continuation whose source the caller already bound.
+  const rejection = resumeRunId === undefined ? result :
+    {...result, continuation: {runIds: [runId]}};
+  if (correction.isStructuredOutputRejection(rejection, { key, agent }))
+    return [{ rule: "structured-output", ids: [key] }];
+  if (!directorValidationSuccess(result, agent)) return [];
+  if (binding === "invalid") return [{ rule: "worker-binding-json", ids: [key] }];
+  // A receipt that advertises an original but omits its value is a delivery
+  // gap. It is not evidence that the worker failed to supply a report.
+  if ((value === undefined || value === null) && !directorHasPublication(result))
+    return [{ rule: "worker-output-required", ids: [key] }];
+  if (typeof value === "string") {
+    try { JSON.parse(value); }
+    catch { return [{ rule: "worker-report-json", ids: [key] }]; }
+  }
+  return [];
+}
+
+export function workerBindingIssue(result, equal) {
+  if (typeof result?.output !== "string" || !/^\s*\{/.test(result.output)) return null;
+  let binding;
+  try { binding = JSON.parse(result.output); }
+  catch { return "invalid"; }
+  return equal(binding, result.structuredOutput) ? null : "conflict";
+}
+
+// A gate/checkpoint is still owned by the logical attempt; an original keeps its real producer.
+export function workerAttemptProducer(ref) {
+  return ref?.lineage ?? ref;
+}
+
+export function validationHalt(label, rendered, head, input, ref) {
+  return { status: "blocked", code: "validation-exhausted",
+    reason: `${label} validation exhausted: ${rendered}`, ref, head, input };
+}
+
+export const directorValidationSource =
+  `${[directorSelectionKey, directorRecoverySubject, directorPlanViolations, directorHasPublication, directorValidationSuccess, directorStructuredOutputRejection, analysisOutputConflict,
+    workerResumeConflict, workerReportViolations, workerBindingIssue, workerAttemptProducer, validationHalt]
+    .map(helper => helper.toString()).join("\n")}\n`;
 
 export function inspectorConflictReason(result, equal) {
   const value = result?.structuredOutput;

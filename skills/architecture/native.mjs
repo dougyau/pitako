@@ -1,5 +1,7 @@
+import { correctionSource } from "../correction.mjs";
+
 // Shared by the sandbox reducer and the deterministic observer; published prose never enters the cursor.
-export function architectureNative(canonicalDigest) {
+export function architectureNative(canonicalDigest, {boundViolations, renderViolations, isStructuredOutputRejection, normalizeResumeLineage}, sha256) {
   const text = value => typeof value === "string" && value.trim().length > 0;
   function utf8Bytes(value) { return encodeURIComponent(value).replace(/%[0-9A-F]{2}|[^%]/g, "x").length; }
   const providerSchema = { type: "object", additionalProperties: false, required: ["status", "report"],
@@ -42,13 +44,34 @@ export function architectureNative(canonicalDigest) {
       report: { type: "string", minLength: 1 },
     },
   };
-  function validDoubts(doubts) {
+  function doubtViolations(doubts) {
     const factual = item => ["scout", "researcher", "evidence-auditor"].includes(item.kind);
-    return doubts.filter(item => item.kind === "deliberation").length <= 8 && doubts.filter(factual).length <= 8 && doubts.filter(item => ["human", "experiment"].includes(item.kind)).length <= 64 &&
-      new Set(doubts.map(item => item.id)).size === doubts.length && doubts.every(item =>
-        (!factual(item) || item.dependsOn.length === 0) &&
-        (!["human", "experiment"].includes(item.kind) || text(item.recommendation)) &&
-        item.dependsOn.every(id => doubts.some(other => other.id === id && factual(other))));
+    const human = item => ["human", "experiment"].includes(item.kind);
+    const facts = doubts.filter(factual);
+    const factIds = new Set(facts.map(item => item.id));
+    const seen = new Set(), violations = new Map();
+    function add(rule, id) {
+      if (!violations.has(rule)) violations.set(rule, new Set());
+      violations.get(rule).add(id);
+    }
+    for (const {id} of facts.slice(8)) add("factual-limit", id);
+    for (const {id} of doubts.filter(item => item.kind === "deliberation").slice(8)) add("deliberation-limit", id);
+    for (const {id} of doubts.filter(human).slice(64)) add("human-experiment-limit", id);
+    for (const item of doubts) {
+      if (seen.has(item.id)) add("duplicate-id", item.id);
+      seen.add(item.id);
+    }
+    for (const item of doubts) {
+      if (!text(item.question) || !text(item.decision) || (item.recommendation !== undefined && !text(item.recommendation)))
+        add("doubt-text", item.id);
+      if (factual(item) && item.dependsOn.length) add("factual-dependsOn", item.id);
+      if (human(item) && item.recommendation === undefined) add("recommendation-required", item.id);
+      for (const id of item.dependsOn) {
+        if (!seen.has(id)) add("dependsOn-missing", item.id);
+        else if (!factIds.has(id)) add("dependsOn-nonfactual", item.id);
+      }
+    }
+    return boundViolations([...violations].map(([rule, ids]) => ({rule, ids: [...ids]})));
   }
 
   function boundedText(value, bytes) {
@@ -104,7 +127,7 @@ export function architectureNative(canonicalDigest) {
     return reference;
   }
 
-  function conforms(value, schema) {
+  function conforms(value, schema, wire = false) {
     if (schema.nullable && value === null) return true;
     if (schema.integer) return Number.isSafeInteger(value) && value >= schema.minimum && value <= schema.maximum;
     if (schema.type === "boolean") return typeof value === "boolean";
@@ -114,21 +137,37 @@ export function architectureNative(canonicalDigest) {
     if (schema.type === "object") return value !== null && typeof value === "object" && !Array.isArray(value) &&
       (!schema.required || schema.required.every(key => Object.hasOwn(value, key))) &&
       Object.entries(value).every(([key, item]) => Object.hasOwn(schema.properties ?? {}, key)
-        ? conforms(item, schema.properties[key]) : schema.additionalProperties !== false);
+        ? conforms(item, schema.properties[key], wire) : schema.additionalProperties !== false);
     if (schema.type === "array") return Array.isArray(value) &&
       (schema.maxItems === undefined || value.length <= schema.maxItems) &&
       (!schema.uniqueItems || new Set(value.map(item => JSON.stringify(item))).size === value.length) &&
-      value.every(item => conforms(item, schema.items));
+      value.every(item => conforms(item, schema.items, wire));
     if (schema.type === "string") return typeof value === "string" &&
-      (schema.minLength === undefined || value.trim().length >= schema.minLength) &&
+      (schema.minLength === undefined || (wire ? value : value.trim()).length >= schema.minLength) &&
       (schema.maxLength === undefined || (schema.utf8 ? utf8Bytes(value) : value.length) <= schema.maxLength) &&
-      (schema.maxJSONBytes === undefined || utf8Bytes(JSON.stringify(value)) <= schema.maxJSONBytes) &&
+      (wire || schema.maxJSONBytes === undefined || utf8Bytes(JSON.stringify(value)) <= schema.maxJSONBytes) &&
       (!schema.pattern || new RegExp(schema.pattern).test(value));
     return true;
   }
 
   function projectNativeOriginal(contract, result) {
     const {key, consultation, revision, attempt} = contract.association;
+    const resume = contract.resumeFrom;
+    const ids = result?.continuation?.runIds;
+    const prefix = result?.ok === false && resume?.lineageDigest && Array.isArray(ids) && ids.length > 2
+      ? ids.slice(0, -1) : undefined;
+    const resumeLineage = resume && (prefix?.every(text) && prefix.at(-1) === resume.runId && canonicalDigest(prefix) === resume.lineageDigest
+      ? prefix : [resume.runId]);
+    if (contract.validationLimits !== undefined && contract.access &&
+        isStructuredOutputRejection(normalizeResumeLineage(result, resumeLineage), {key, agent: contract.agent})) {
+      const error = result.results[0].error ?? result.error;
+      const rejection = {key, runId: result.runId, agent: contract.agent, rule: "structured-output",
+        excerpt: boundedText(error, 512), sha256: sha256(error)};
+      return {entry: {id: contract.id, ...contract.association, runId: result.runId,
+        terminal: "failed", status: "rejected", publication: "unpublished", delivery: "not-delivered",
+        accessibility: "unknown", essentialAccess: "accessible", sufficient: false,
+        rejection, digest: canonicalDigest(rejection)}};
+    }
     const value = result?.structuredOutput;
     const children = result?.results ?? [];
     const diagnostics = [];
@@ -158,7 +197,8 @@ export function architectureNative(canonicalDigest) {
     // successful work. A detached/running receipt cannot confirm terminal settlement.
     const terminal = typeof result?.ok === "boolean" && !nonterminal &&
       (result.state === undefined || ["complete", "completed", "failed", "cancelled", "stopped"].includes(result.state)) && text(result?.runId);
-    const complete = terminal && !receipts.some(receipt => receipt.outputPartial || receipt.structuredOutputFailed) && producerMatches && conforms(value, contract.schema);
+    const complete = terminal && !receipts.some(receipt => receipt.outputPartial || receipt.structuredOutputFailed) &&
+      producerMatches && conforms(value, contract.schema, contract.validationLimits !== undefined);
     let publication = terminal && utf8Bytes(JSON.stringify(result.runId)) <= 96 && !result.outputSaveError &&
       children.some(child => text(child.savedOutputPath) && utf8Bytes(JSON.stringify(child.savedOutputPath)) <= 1024) && !children.some(child => child.outputSaveError);
     let reference;
@@ -202,25 +242,92 @@ export function architectureNative(canonicalDigest) {
     return {entry, barrier};
   }
 
+  function phaseViolations(value, intent) {
+    if (Array.isArray(value.doubts)) return doubtViolations(value.doubts);
+    const violations = [];
+    const add = (rule, ids = [intent.key]) => violations.push({rule, ids});
+    if (value.action === "discuss") {
+      if (intent.validationLimits & 1) add("round-limit");
+      if (value.perspectives.length < 2) add("perspective-count", [intent.key, ...value.perspectives.map(item => item.id)]);
+      const duplicates = value.perspectives.filter(({id}, index) => value.perspectives.findIndex(item => item.id === id) !== index);
+      if (duplicates.length) add("duplicate-id", duplicates.map(item => item.id));
+      if (!text(value.packet)) add("packet-required");
+    } else if (value.action !== undefined) {
+      if (!text(value.memo)) add("memo-required");
+      if (value.action === "finish" && (intent.validationLimits & 2)) add("comparison-required");
+    }
+    const invalidMembers = value.perspectives?.filter(item => !text(item.label) || !text(item.focus) ||
+      utf8Bytes(JSON.stringify(item.label)) > 128);
+    if (invalidMembers?.length) add("perspective-text", invalidMembers.map(item => item.id));
+    if (value.report !== undefined && !text(value.report)) add("report-required");
+    if (value.status !== undefined && value.humanContext !== undefined && !text(value.humanContext)) add("human-context-required");
+    return violations;
+  }
+
   function confirmNativeOriginal(entry, intent, result) {
     intent.terminal = entry.terminal;
     intent.boundary = entry.terminal !== "unconfirmed" && entry.delivery === "complete" &&
       (entry.publication === "published" || entry.failedDelivery === true) ? "confirmed" : "incomplete";
     intent.runId = entry.runId ?? null;
+    if (entry.rejection) {
+      intent.boundary = "rejected";
+      intent.violations = [{rule: "structured-output", ids: [intent.key]}];
+      return;
+    }
     if (entry.delivery === "complete") {
       const value = result.structuredOutput;
-      if (Array.isArray(value.doubts) && !validDoubts(value.doubts)) {
-        intent.boundary = "incomplete";
-        intent.invalid = "factual-count";
+      entry.digest = canonicalDigest(JSON.parse(JSON.stringify(value)));
+      const violations = phaseViolations(value, intent);
+      if (violations.length) {
+        // Transcript failure is advisory; settlement and publication still have to be proven.
+        const file = entry.publication === "published" ? originalPath(entry) : undefined;
+        const eligible = intent.validationLimits !== undefined &&
+          entry.terminal === "succeeded" && entry.essentialAccess === "accessible" && file &&
+          result.results?.length === 1 &&
+          (result.outputReference === undefined || result.outputReference === file) &&
+          ![result, ...(result.results ?? [])].some(receipt =>
+            receipt.error || receipt.detachedReason || receipt.metadataSaveError || receipt.artifactOutputSaveFailed ||
+            receipt.acceptance?.recovery || receipt.acceptance?.status === "rejected" || receipt.externalAdapter ||
+            receipt.runner?.type === "external-cli" || receipt.resumability?.state === "not-resumable" ||
+            receipt.outputReference?.path && receipt.outputReference.path !== file ||
+            receipt.savedOutputPath && receipt.savedOutputPath !== file);
+        intent.boundary = eligible ? "rejected" : "incomplete";
+        if (eligible) intent.violations = violations;
+        entry.sufficient = false;
+        entry.status = eligible ? "rejected" : "failed";
+        if (!eligible) {
+          entry.diagnostic ??= "Native settlement does not authorize a semantic correction.";
+          // Keep the bounded native reason and the rendered violations intact.
+          entry.validationDiagnostic = renderViolations(violations);
+        }
         return;
       }
-      entry.digest = canonicalDigest(JSON.parse(JSON.stringify(value)));
       intent.controlOutput = value.action !== undefined
         ? { action: value.action, perspectives: value.action === "discuss" ? value.perspectives.map(({id, label}) => ({id, label})) : [], hasPacket: text(value.packet), hasMemo: text(value.memo) }
         : Array.isArray(value.doubts) ? { doubts: value.doubts.map(({id, kind, dependsOn}) => ({id, kind, dependsOn: value.doubts.filter(item => ["scout", "researcher", "evidence-auditor"].includes(item.kind)).reduce((mask, fact, i) => mask | (dependsOn.includes(fact.id) ? 1 << i : 0), 0)})) }
         : { status: value.status };
     }
   }
+  // The disjoint perspective namespace fits its full 32-character ID and the
+  // one-character round code (a = 10) inside the native 36-byte key.
+  const perspectiveCorrection = /^([1-9a])([A-Za-z0-9][A-Za-z0-9_-]{0,31})-c1$/;
+  function correctionKey(key, attempt = 1) {
+    if (key === "director-prepare" && attempt > 1) return `director-prepare-a${attempt.toString(36)}-c1`;
+    const member = /^r(10|[1-9])-(.+)$/.exec(key);
+    return member ? `${member[1] === "10" ? "a" : member[1]}${member[2]}-c1` : `${key}-c1`;
+  }
+  function predecessorKey(key) {
+    const member = perspectiveCorrection.exec(key);
+    if (member) return `r${member[1] === "a" ? 10 : member[1]}-${member[2]}`;
+    if (/^director-prepare-a[0-9a-z]+-c1$/.test(key)) return "director-prepare";
+    return /^(?:director-(?:prepare|(?:doubts|after)-r\d+)|doubts-r\d+-[0-7])-c1$/.test(key) ? key.slice(0, -3) : undefined;
+  }
+  function nativeLineageDigest(result) {
+    const ids = result.continuation?.runIds;
+    if (Array.isArray(ids) && ids.length > 1 && ids.at(-1) === result.runId &&
+        ids.every(text) && new Set(ids).size === ids.length) return canonicalDigest(ids);
+  }
+  const slotIndex = key => Number((predecessorKey(key) ?? key).at(-1));
 
   function architectureOutputSchema(phase) {
     if (phase === "architecture-doubts") return doubtsSchema;
@@ -232,27 +339,28 @@ export function architectureNative(canonicalDigest) {
   }
   function observeSlotRefs(value) {
     const {consultation, currentDecision: {revision}, rounds, cursor} = value;
-    return cursor.dispatches.map(({key, attempt, runId, terminal, digest}) => {
+    return cursor.dispatches.map(({key, attempt, runId, terminal, digest, validationLimits}) => {
       let phase, producer, round;
       let match;
-      if (key === "director-prepare") {
+      const base = predecessorKey(key) ?? key;
+      if (base === "director-prepare") {
         phase = "architecture-prepare"; producer = "director";
         round = cursor.control.round === null || cursor.control.stage === "prepare" ? rounds : rounds - 1;
-      } else if ((match = /^r(10|[1-9])-([A-Za-z0-9][A-Za-z0-9_-]{0,31})$/.exec(key))) {
+      } else if ((match = /^r(10|[1-9])-([A-Za-z0-9][A-Za-z0-9_-]{0,31})$/.exec(base))) {
         phase = "architecture-perspective"; [, round, producer] = match;
-      } else if ((match = /^director-(doubts|after)-r(10|[1-9])$/.exec(key))) {
+      } else if ((match = /^director-(doubts|after)-r(10|[1-9])$/.exec(base))) {
         phase = match[1] === "doubts" ? "architecture-doubts" : "architecture-evaluate";
         producer = match[1] === "doubts" ? "director-doubts" : "director"; round = match[2];
-      } else if ((match = /^doubts-r(10|[1-9])-([0-7])$/.exec(key))) {
+      } else if ((match = /^doubts-r(10|[1-9])-([0-7])$/.exec(base))) {
         phase = "architecture-factual"; round = match[1];
         // The producer is part of the verified doubts projection, not cursor data.
         producer = null;
       } else throw new Error("Invalid architecture continuation cursor dispatch key.");
       return {association: {consultation, revision, key, attempt, round: Number(round), phase, producer},
-        runId, terminal, digest};
+        runId, terminal, digest, ...(validationLimits === undefined ? {} : {validationLimits})};
     });
   }
-  return { providerSchema, doubtsSchema, decisionSchema, reportSchema, boundedText, originalPath, relativeOriginal, originalRef, observeSlotRefs, retainedError, nativeReference, conforms, projectNativeOriginal, confirmNativeOriginal, architectureOutputSchema };
+  return { providerSchema, doubtsSchema, decisionSchema, reportSchema, boundedText, originalPath, relativeOriginal, originalRef, observeSlotRefs, retainedError, nativeReference, conforms, projectNativeOriginal, confirmNativeOriginal, architectureOutputSchema, correctionKey, predecessorKey, nativeLineageDigest, slotIndex };
 }
 
-export const architectureNativeSource = `const { providerSchema, doubtsSchema, decisionSchema, reportSchema, boundedText, originalPath, relativeOriginal, originalRef, observeSlotRefs, retainedError, nativeReference, conforms, projectNativeOriginal, confirmNativeOriginal, architectureOutputSchema } = (${architectureNative.toString()})(canonicalDigest);\n`;
+export const architectureNativeSource = correctionSource + `const { providerSchema, doubtsSchema, decisionSchema, reportSchema, boundedText, originalPath, relativeOriginal, originalRef, observeSlotRefs, retainedError, nativeReference, conforms, projectNativeOriginal, confirmNativeOriginal, architectureOutputSchema, correctionKey, predecessorKey, nativeLineageDigest, slotIndex } = (${architectureNative.toString()})(canonicalDigest, correction, workflowSha256);\n`;

@@ -11,6 +11,9 @@ async function main() {
   const { canonicalDigest } = await import("../../extensions/canonical.mjs");
   const { verifyGate } = await import("../../extensions/access-receipts.mjs");
   const { PitakoStore } = await import("../../extensions/pitako-store.ts");
+  const { openSqliteSync } = await import("../../extensions/board/sqlite.ts");
+  const store = new PitakoStore(process.argv[3]);
+  let walReader;
   const root = mkdtempSync(path.join(tmpdir(), "pitako-architecture-await-"));
   // The named resource inlines the mission binding; the raw path alone refuses to run.
   const missionPath = path.join(root, "mission.json");
@@ -56,6 +59,12 @@ async function main() {
         launch: (key, request) => {
           if (request.agent === "pitako.architecture-ledger") {
             const observed = appendLedger(JSON.parse(request.task), process.argv[3]);
+            // Keep the private WAL open between calls without holding a read transaction.
+            // Ledger and verifier operations still open and commit independently.
+            if (!walReader) {
+              walReader = openSqliteSync(store.file, { readOnly: true });
+              walReader.prepare("PRAGMA schema_version").get();
+            }
             closedRound = observed.closedRound ?? closedRound;
             return Promise.resolve({ key, ok: true, agent: request.agent,
               runId: `native-${key}`, output: JSON.stringify(observed), artifactPaths: [], results: [] });
@@ -79,7 +88,6 @@ async function main() {
             for (const original of originals) {
               if (original.store) {
                 const {scope, seq} = original.store;
-                const store = new PitakoStore(process.argv[3]);
                 const { identity, records } = store.readRecords(scope, {seq, hash: original.digest});
                 assert.equal(identity.storeId, original.store.storeId);
                 const row = records.at(-1);
@@ -96,6 +104,8 @@ async function main() {
             if (key.startsWith("director-doubts-")) value = {
               doubts: [
                 { id: "fact", kind: "scout", dependsOn: [], question: "Local seam?", decision: "Reuse" },
+                ...(key === "director-doubts-r2" ? [{ id: "weigh", kind: "deliberation", dependsOn: ["missing"],
+                  question: "Choose a complete design?", decision: "Choose design" }] : []),
               ],
               humanContext: "Controlled factual and human questions",
             };
@@ -104,6 +114,10 @@ async function main() {
               status: "ready", report: `Controlled report from ${key}`,
               ...(request.phase === "architecture-factual" ? { humanContext: "Controlled answer" } : {}),
             };
+            if (key === "director-doubts-r2-c1") {
+              assert.equal(request.resume, "native-director-doubts-r2");
+              assert.match(request.task, /\["dependsOn-missing","weigh"\]/);
+            }
             if (scenario === "invalid-schema" && key === "r1-simple") value.status = "invalid";
             const structuredOutput = value;
             const savedOutputPath = path.join(root, `${scenario}-${key}.json`);
@@ -134,6 +148,8 @@ async function main() {
         assert.equal(outcome.rounds, 2);
         assert.equal(outcome.validRounds, 2);
         assert.deepEqual(steered, ["r2-recovery"]);
+        assert.deepEqual(calls.filter(key => key.startsWith("director-doubts-r2") || key === "doubts-r2-0"),
+          ["director-doubts-r2", "director-doubts-r2-c1", "doubts-r2-0"]);
         for (const round of [1, 2]) {
           assert(calls.indexOf(`doubts-r${round}-0`) < calls.indexOf(`director-after-r${round}`));
           assert(calls.includes(`director-after-r${round}`));
@@ -159,6 +175,7 @@ async function main() {
   } finally {
     releases.forEach(release => release());
     await Promise.allSettled(launches);
+    walReader?.close();
     rmSync(root, { recursive: true, force: true });
   }
 }

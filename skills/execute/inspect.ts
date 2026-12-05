@@ -2,7 +2,7 @@ import { checkoutEvidence, designatedWorkspace, discoverSpec, executionAmendment
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { boundRetainedAnalyses, earlyAnalysisReplayGap, retainedAnalyses, retainedExecuteHalt } from "../../extensions/execute-retained.ts";
+import { boundRetainedAnalyses, earlyAnalysisReplayGap, retainedAnalyses, retainedExecuteHalt, verifyIntegratedReviewChain } from "../../extensions/execute-retained.ts";
 import { checkpointEvidence } from "../../extensions/execute-checkpoint.ts";
 import { isDeepStrictEqual } from "node:util";
 import { executionStatePath } from "../../extensions/execute-state.ts";
@@ -21,7 +21,7 @@ function emitBounded(run: Inspection, value: unknown) {
 }
 // The exact mission is the same durable state read by the active root. Absence
 // is admission; a partial/conflicting association is never a fresh invocation.
-function admittedInvocation({ root, id, part }: Inspection, context: any): ExecuteCursor | false {
+async function admittedInvocation({ root, id, part }: Inspection, context: any): Promise<ExecuteCursor | false> {
   let mission: any;
   try { mission = JSON.parse(readFileSync(executionStatePath(context), "utf8")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -32,6 +32,9 @@ function admittedInvocation({ root, id, part }: Inspection, context: any): Execu
   validateExecuteCursor(EXECUTE_CURSOR_KEY, value);
   let retained;
   try {
+    if (part === "admission") verifyIntegratedReviewChain(root, value, context.missionPath);
+    if (part === "admission" && value.loop?.phase === "director" && value.action.kind === "launched")
+      (await import("./loop-io.mjs")).verifyRetainedDirectorRejections(root, value);
     retained = readExecuteAdmission(root, value);
   } catch (error) {
     // A failed store read must not hide a native key collision from the demand replay.
@@ -77,15 +80,15 @@ export async function inspect(argv: string[]): Promise<string> {
       }
       let admitted, recovery, checkpointObservation, timeoutRecovery, selectionRecovery, storeFailure, haltOriginal, initialAdvance;
       try {
-        admitted = admittedInvocation(run, context);
+        admitted = await admittedInvocation(run, context);
         if (admitted) {
-          const gap = earlyAnalysisReplayGap(admitted, context.missionPath, context.missionId);
+          recovery = boundRetainedAnalyses(observed.root, observed.commonDir, observed.source,
+            observed.digest, observed.binding, context);
+          const gap = recovery?.reviewValidation ? undefined : earlyAnalysisReplayGap(admitted, context.missionPath, context.missionId);
           if (gap) {
             emitBounded(run, { version: 1, error: gap });
             return run.lines.join("\n");
           }
-          recovery = boundRetainedAnalyses(observed.root, observed.commonDir, observed.source,
-            observed.digest, observed.binding, context);
           if (admitted.halt?.stage !== "checkpoint-witness")
             checkpointObservation = observeCheckpoint({ root: observed.root, commonDir: observed.commonDir, selected: observed }, context);
           timeoutRecovery = boundExecuteTimeoutProjection(observed.root, context);
@@ -172,7 +175,7 @@ async function inspectSelected(run: Inspection) {
   const found = discoverSpec(root, id, source || undefined);
   const candidates = found.selected ? [] : found.candidates.map(({ source, digest }) => ({ source, digest }));
   const context = run.context ? JSON.parse(run.context) : undefined;
-  const admitted = context?.admissionTransport ? admittedInvocation(run, context) : true;
+  const admitted = context?.admissionTransport ? await admittedInvocation(run, context) : true;
   let admission: { maxCycles: number } | undefined;
   if (context?.admission && !admitted) {
     try {

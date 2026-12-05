@@ -11,8 +11,8 @@ const phases = [
   { step: "gate-transport", target: "invoke-human-1.l1.t1.a1.gate", taskCount: 1, launchedMs: 14400000 },
   { step: "final-acceptance", target: "invoke-human-1.l1.acceptance.gate", taskCount: 0, launchedMs: 1800000 },
 ];
-function setup(phase: typeof phases[number], mode = "timeout") {
-  const host = fixture(undefined, { taskCount: phase.taskCount });
+function setup(phase: typeof phases[number], mode = "timeout", { keepWalOpen = false } = {}) {
+  const host = fixture(undefined, { taskCount: phase.taskCount, keepWalOpen });
   host.setStatus(ref => ref.includes(".gate") ? { ok: true, runId: ref, results: [],
     output: `Run: ${ref}\nState: ${phase.step === "gate-transport" ? "failed" : "complete"}` }
     : { state: "complete", ...copy(host.native.get(ref)!), ok: true });
@@ -47,7 +47,7 @@ function setup(phase: typeof phases[number], mode = "timeout") {
 function generation(target: string, n: number) { return target.replace(/\.gate$/, `.g${n}.gate`); }
 
 test.each(phases)("$step: strict raise retires only the timed-out gate, not settled work", async phase => {
-  const host = setup(phase);
+  const host = setup(phase, "timeout", { keepWalOpen: phase.step === "final-acceptance" });
   const first = await host.executeNative();
   expect(first.status, first.reason).toBe("partial");
   expect(first.loopReport.halt).toMatchObject({ code: "timeout", class: phase.step,

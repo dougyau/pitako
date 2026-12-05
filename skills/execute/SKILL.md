@@ -151,6 +151,13 @@ After a fix or ruling, post it as Board HUMAN and start a **new invocation on th
 same worktree and backlog**. There is no `--unblock` route; launch inputs
 `unblock` and `resolution` are rejected by name.
 
+The `validation-exhausted` halt is a distinct exception for invalid model outputs.
+If the stopped result offers `validationRetry: {haltDigest}`, a human may relaunch
+the same named resource with that exact object in `args`. It authorizes one more
+same-child output under the same invocation, without repeating gates or work.
+The retry is consumed durably; the same digest cannot authorize another launch.
+This argument does not clear a native barrier or change the admitted scope.
+
 A Stop before the first store COMMIT leaves no Pitako state, so relaunching
 the same invocation starts admission fresh. The fixed `inspect-initial` grant
 still re-observes native denial; the zero-child hold starts at the first committed cursor.

@@ -69,7 +69,9 @@ export function missionFiles(root: string) {
   const missionPath = path.join(root, "native.mission-1.json");
   const statePath = path.join(root, "native.mission-1", "state.json");
   mkdirSync(path.dirname(statePath), { recursive: true });
-  writeFileSync(missionPath, JSON.stringify({ schemaVersion: 1, id: "native.mission-1", title: "Fixture mission", cwd: root }));
+  writeFileSync(missionPath, JSON.stringify({
+    schemaVersion: 1, id: "native.mission-1", title: "Fixture mission", cwd: root, workflowChildren: [],
+  }));
   return { missionPath, statePath };
 }
 export function resourceWithAgentDir(agentDir: string) {
@@ -443,7 +445,7 @@ export async function registeredCheckpoint(request: any, root: string, loadExten
 }
 
 // Registered composition scenarios keep real captures and writer bytes, with declared Git identity.
-export function realCheckoutCompositionFixture() {
+export function realCheckoutCompositionFixture({ warmRuntime = true } = {}) {
   const fake = gitFakeFixture();
   const roots: string[] = [], disposers: (() => void)[] = [];
   const opaqueChildren = new Set<unknown>();
@@ -525,7 +527,7 @@ export function realCheckoutCompositionFixture() {
   // but repeated cold loader processes are not part of the behavior under test.
   const runtime = nativeCheckpointFixture({ workflowSettlements, checkpointCancellations, settleWorkflows, recordOpaque });
   let useRuntime = false;
-  beforeAll(async () => { if (useRuntime) await runtime.startNativeCheckpoint({ extension: false }); });
+  if (warmRuntime) beforeAll(async () => { if (useRuntime) await runtime.startNativeCheckpoint({ extension: false }); });
   const scripts = { ...deterministicScripts,
     runDeterministic: async (key: string, request: any, metadata: any, checkout: any) => {
       const result = await runtime.nativeCheckpointCase({ ...runtime.nativeCheckpointInput(),
@@ -554,10 +556,10 @@ export function nativeCheckpointFixture({ workflowSettlements, checkpointCancell
   const nativeCheckpointExits: { promise: Promise<[number, string, string]>; cancelled: boolean }[] = [];
   // Bun loads controlled TypeScript factories directly; native SDK wiring keeps Node.
   async function startNativeCheckpoint({
-    sdk = true, native = false, extension = true, executable = native ? "node" : process.execPath,
-  }: { sdk?: boolean; native?: boolean; extension?: boolean; executable?: string } = {}) {
+    sdk = true, native = false, extension = true, executable = native ? "node" : process.execPath, compileCache = true,
+  }: { sdk?: boolean; native?: boolean; extension?: boolean; executable?: string; compileCache?: boolean } = {}) {
     if (nativeCheckpoint) throw Error("Checkpoint fixture already running");
-    startupOptions = { sdk, native, extension, executable };
+    startupOptions = { sdk, native, extension, executable, compileCache };
     nativeCheckpointRoot ??= mkdtempSync(path.join(tmpdir(), "pitako-checkpoint-node-"));
     let ready!: () => void;
     const started = new Promise<void>(resolve => { ready = resolve; });
@@ -654,7 +656,8 @@ export function nativeCheckpointFixture({ workflowSettlements, checkpointCancell
         send({ready:true});
       })().catch(error=>{console.error(error);process.exitCode=1;disconnect();});
     `], { cwd: process.cwd(), env: { ...process.env, PI_CODING_AGENT_DIR: path.join(nativeCheckpointRoot, "agent"),
-      NODE_COMPILE_CACHE: path.join(nativeCheckpointRoot, "compile-cache") }, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+      ...(compileCache ? { NODE_COMPILE_CACHE: path.join(nativeCheckpointRoot, "compile-cache") } : { NODE_DISABLE_COMPILE_CACHE: "1" }),
+    }, stdio: ["ignore", "pipe", "pipe", "ipc"] });
     nativeCheckpoint = child;
     recordOpaque(child);
     let output = "", errors = "";

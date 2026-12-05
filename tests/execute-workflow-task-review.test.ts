@@ -8,7 +8,8 @@ import { readBacklog } from "../skills/execute/loop.ts";
 import { EXECUTE_STATE_VERSION } from "../extensions/execute-state.ts";
 import { EXECUTE_CURSOR_KEY, executeCursorSchema, validateExecuteCursor } from "../extensions/execute-cursor.ts";
 import { reviewCursorContract } from "../skills/review/cursor.mjs";
-import { copy, executeControllerFixture, maximalCursor } from "./fixtures/execute-workflow.ts";
+import { copy, executeControllerFixture, maximalCursor, nativeRunId } from "./fixtures/execute-workflow.ts";
+import { executeStore } from "../skills/execute/ledger.mjs";
 import { pitakoAgentFamily } from "../skills/agent-names.mjs";
 
 const { fixture } = executeControllerFixture();
@@ -41,9 +42,9 @@ test("the three maximal Pitako cursors fit the 49152-byte mission-state bound", 
   const reviewMaximum = maximum(review.schema);
   // The structural ceiling includes both nullable alternatives. Null runId on
   // unbound slots to exercise a valid maximal payload as well.
-  const unbound = ({barrier: _barrier, ...item}: any) => ({...item, runId: null});
+  const unbound = ({barrier: _barrier, rejected: _rejected, retry: _retry, ...item}: any) => ({...item, runId: null});
   const bound = {...reviewMaximum, phase: "save", slots: reviewMaximum.slots.map((item: any, i: number) =>
-    ({...unbound(item), key: i + item.key.slice(1)})), verifier: unbound(reviewMaximum.verifier)};
+    ({...unbound(item), key: String(i).padStart(2, "0") + item.key.slice(2)})), verifier: unbound(reviewMaximum.verifier)};
   review.validate(review.key, bound);
   review.validate(review.key, {...bound, slots: bound.slots.map((item: any) =>
     ({...item, runId: reviewMaximum.slots[0].runId, unbound: null, failed: true, barrier: "native-barrier"}))});
@@ -84,9 +85,15 @@ test.each([8, 9])("task-review findings cap accepts %i only without dropping evi
     expect(readBacklog(host.root, "spec").backlog!.tasks[0]!.status, output.reason).toBe("done");
     expect(unit?.body.result.taskReview.reviewer.digest).toBe(canonicalDigest(original));
   } else {
-    expect(output.reason).toContain("Invalid anchored task review answer");
-    expect(unit).toBeUndefined();
-    expect(host.calls.some(call => call.key.endsWith(".task-synthesis"))).toBe(false);
+    const corrected = host.launches.find(call => call.key === `${request.key}.c1`);
+    expect(corrected).toMatchObject({ resume: nativeRunId(request.key), outputSchema: request.outputSchema });
+    expect(corrected?.task).toContain(JSON.stringify([["task-review-answer", request.key, "correctness"]]));
+    const { store, scope } = executeStore(host.root, host.current().invocation, false);
+    expect(store.readRecords(scope).records.find(row => row.opKey === `analysis-rejection:${request.key}`)?.body)
+      .toMatchObject({ rejected: { rejectedRef: { key: request.key, runId: nativeRunId(request.key),
+        digest: canonicalDigest(original) } } });
+    expect(unit?.body.result.taskReview.reviewer.key).toBe(corrected?.key);
+    expect(host.gateExecutions()).toBe(1);
   }
 });
 

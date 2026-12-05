@@ -69,8 +69,12 @@ run ID and digest. It does not rerun a producer or gate. A lost cursor save
 replays the store operation at the same key; a missing or contradictory
 settlement fails closed. If a cut leaves settlements only in the native journal,
 one read-only recovery observation returns the verified bodies if they fit. At the
-61440-byte cap it can compact successful bodies only with matching native reuse
-evidence for this relaunch. Otherwise an oversized receipt halts with
+61440-byte cap it can replace semantic rejections with digest-pinned witnesses
+and bounded diagnostics after verifying the published originals. For an
+exhausted validation halt or its retry, oversized published results are also
+recoverable by key, run ID and digest in bounded read-only pages, without native
+reuse. Other successful bodies require matching native reuse evidence. If the receipt
+still exceeds the cap, the review halts with
 `review-recovery-overflow` before any producer dispatch or SQLite write. The
 workflow saves the diagnostic once in the terminal `pitako-review` cursor.
 Later relaunches of the same review return it without dispatching any children
@@ -226,16 +230,21 @@ run references return to the caller; intermediate reports stay in native
 artifacts. If the completion preview truncates, read only the workflow's returned
 value from its cited result artifact.
 
-The script adds no replacements, retries, new rounds, or fresh-context fallbacks.
+An unimpeded model output that fails Pitako validation gets one corrective
+resume in the same lane, with the exact rule and affected IDs. A second invalid
+output blocks before final publication. Only with explicit human authorization
+may you re-run the same review with its returned `validationRetry: {haltDigest}`.
+The retry does not change the review identity and is consumed once. Native
+barriers are not validation failures. No extra review rounds or fresh-context
+fallbacks are added.
 Installed pi-subagents may automatically recover a child whose setup fails
 before model output, using a native `resume`. This is not another review round.
 If that recovery fails, the workflow reports failure with the available child
 diagnostic and run references. Config-form `runs.all` collects terminal failures,
 including the director's, with their native run IDs. A dispatch rejection before
 a child result exists may have no run ID; the script does not invent one.
-Those references are diagnostic, not a workflow
-continuation. After correction, capture the current target and request a closure
-review explicitly.
+Those native failure references are diagnostic, not a validation retry.
+After product changes, capture the current target and request a closure review explicitly.
 On Stop, cancel the owning workflow; cancellation admission is not closure.
 
 Read-only profiles are tool boundaries, not sandbox confinement or confidentiality.

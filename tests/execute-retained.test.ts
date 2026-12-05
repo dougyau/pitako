@@ -7,7 +7,69 @@ import { type ExecuteCursor } from "../extensions/execute-cursor.ts";
 import { EXECUTE_STATE_VERSION } from "../extensions/execute-state.ts";
 import { PitakoStore } from "../extensions/pitako-store.ts";
 import { canonicalDigest } from "../extensions/canonical.mjs";
+import { reviewValidationPublisher } from "../skills/agent-names.mjs";
 import { gitFakeFixture } from "./fixtures/git-fake-fixture.ts";
+import { executeControllerFixture, nativeRunId } from "./fixtures/execute-workflow.ts";
+import { missingStructuredOutput, structuredOutputRejection } from "./fixtures/structured-output-receipts.ts";
+
+test("integrated review does not correct a structured-output failure when native status timed out", async () => {
+	const host = executeControllerFixture().fixture(undefined, { taskCount: 0 });
+	host.setLimit(1);
+	const base = "invoke-human-1.l1", key = `${base}.review.director-prepare`, runId = nativeRunId(key);
+	const failure = structuredOutputRejection(key, "pitako.review-director");
+	host.setRespond((request, normal) => request.key === key
+		? { ...failure, runId, state: "failed", results: [{ ...failure.results[0]!, runId }] } : normal());
+	host.setLaunchRespond((request, normal) => {
+		if (request.key === reviewValidationPublisher(base, key)) {
+			const file = path.join(host.root, ".pi/native-review", runId, "status.json");
+			writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), timedOut: true }));
+		}
+		return normal();
+	});
+	const result = await host.executeNative();
+	expect(result.status, result.reason).toBe("blocked");
+	expect(result.reason).toContain(`structured-output status differs for ${key}`);
+	expect(host.launches.some(call => call.key === `${key}.c1`)).toBe(false);
+	expect(new PitakoStore(host.root).readRecords("exec:human-1.e0").records
+		.some(row => row.opKey === `review-rejection:${key}`)).toBe(false);
+});
+
+test.each(["prepare", "synthesis", "conflicting synthesis"])("retained integrated review checks Q41 lineage for %s", async mode => {
+	const host = executeControllerFixture().fixture(undefined, { taskCount: 0 });
+	host.setLimit(1);
+	const prefix = "invoke-human-1.l1.review.director-";
+	const key = prefix + (mode === "prepare" ? "prepare" : "synthesis"), corrected = `${key}.c1`;
+	const conflict = mode === "conflicting synthesis";
+	host.setRespond((request, normal) => {
+		if (request.key === corrected) {
+			expect(request.resume).toBe(nativeRunId(key));
+			const failure = structuredOutputRejection(corrected, "pitako.review-director", missingStructuredOutput);
+			const runId = nativeRunId(corrected);
+			const ancestry = mode === "prepare" ? [] : [nativeRunId(prefix + (conflict ? "other" : "prepare"))];
+			return {...failure, runId, state: "failed", continuation: {runIds: [...ancestry, request.resume!, runId]},
+				results: [{...failure.results[0]!, runId}]};
+		}
+		const result = normal();
+		if (request.key === key) result.structuredOutput.reason = "";
+		return result;
+	});
+	const blocked = await host.executeNative();
+	if (conflict) {
+		expect(blocked.status).not.toBe("complete");
+		expect(blocked.code).not.toBe("validation-exhausted");
+		expect(blocked.validationRetry).toBeUndefined();
+		expect(host.launches.filter(call => call.key.startsWith(`${key}.c`)).map(call => call.key)).toEqual([corrected]);
+		return;
+	}
+	expect(blocked).toMatchObject({status: "blocked", code: "validation-exhausted",
+		reason: expect.stringContaining(`[["structured-output","${corrected}"]]`)});
+	expect((await host.executeNative()).validationRetry).toEqual(blocked.validationRetry);
+	expect(host.launches.filter(call => [key, corrected, `${key}.c2`].includes(call.key)).map(call => call.key))
+		.toEqual([key, corrected]);
+	const resumed = await host.executeNative({validationRetry: blocked.validationRetry});
+	expect(resumed.status, resumed.reason).toBe("complete");
+	expect(host.launches.find(call => call.key === `${key}.c2`)?.resume).toBe(nativeRunId(corrected));
+});
 
 function fixture(run: (f: ReturnType<typeof setup>) => void) {
 	const root = mkdtempSync(path.join(os.tmpdir(), "pitako-retained-")), fake = gitFakeFixture();
@@ -29,9 +91,9 @@ function setup(root: string) {
 	const association = { ...context, root, source: "/spec.md", digest: "e".repeat(64), commonDir: path.join(root, ".git"), maxCycles: 3 };
 	const store = new PitakoStore(root), scope = "exec:human-1.e0";
 	const identity = store.activate(scope);
-	const commit = (kind: string, body: unknown) => {
+	const commit = (kind: string, body: unknown, opKey?: string) => {
 		const head = store.read(scope).head;
-		const saved = store.commit(scope, head, kind + ":" + (head?.seq ?? 0), canonicalDigest(body), () => ({ kind, body }));
+		const saved = store.commit(scope, head, opKey ?? kind + ":" + (head?.seq ?? 0), canonicalDigest(body), () => ({ kind, body }));
 		if (saved.outcome !== "appended" || !saved.head) throw Error("Expected fixture append");
 		return saved.head;
 	};
@@ -72,6 +134,11 @@ function setup(root: string) {
 	return { root, native, file, mission, statePath, original, cursor, child, status, association, store, scope, commit, persist, select, load, bound, runId };
 }
 test("reads full originals from a saved execute cursor without reader writes", () => fixture(f => {
+	const selection = f.commit("operation", { operation: "selection" });
+	f.cursor.head = f.commit("final-gate", {}, "final-gate:invoke-human-1.l1.acceptance.gate");
+	if (f.cursor.action.kind !== "launched") throw Error("Expected saved review launch");
+	f.cursor.action.input = { seq: selection.seq, digest: selection.hash };
+	f.persist();
 	const state = readFileSync(f.statePath), database = readFileSync(f.store.file);
 	expect(f.load()).toEqual([{ key: f.child.key, runId: f.runId, agent: f.child.agent,
 		ok: true, state: "complete", structuredOutput: f.original }]);

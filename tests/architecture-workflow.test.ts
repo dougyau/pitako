@@ -6,29 +6,31 @@ import { runWorkflowScript, validateWorkflowScript, type WorkflowScriptChildResu
 import { normalizeWorkflowArgs } from "../node_modules/pi-subagents/src/workflows/workflow-resources.js";
 import type { WorkflowTerminalOutcome } from "../node_modules/pi-subagents/src/shared/types.js";
 const { appendLedger, pinnedArchitectureContext, verifyLedger } = await import(new URL("../skills/architecture/ledger.mjs", import.meta.url).href);
-import { canonicalJSON, canonicalDigest } from "../extensions/canonical.mjs";
+import { canonicalJSON, canonicalDigest, sha256 } from "../extensions/canonical.mjs";
 import { checkReceipt, receiptLocation, verifyGate } from "../extensions/access-receipts.mjs";
 import { PitakoStore, type StoreRecordLocation } from "../extensions/pitako-store.ts";
 import { openSqliteSync } from "../extensions/board/sqlite.ts";
 import { gitFakeFixture } from "./fixtures/git-fake-fixture.ts";
 import { guardEnv } from "./fixtures/git-fake-env.ts";
 import { architectureNative, architectureNativeSource } from "../skills/architecture/native.mjs";
+import { correction, correctionSource, type Violation } from "../skills/correction.mjs";
+import { intercomStructuredOutputRejection, structuredOutputLane, structuredOutputReceiptCases, structuredOutputRejection } from "./fixtures/structured-output-receipts.ts";
 
 const rawSource = readFileSync(new URL("../skills/workflow-canonical.js", import.meta.url), "utf8") + "\n" + architectureNativeSource + readFileSync(new URL("../skills/architecture/workflow.js", import.meta.url), "utf8");
 const cursorFunctions = rawSource.slice(rawSource.indexOf("function architectureCursorSchema("), rawSource.indexOf("function retainedConsultation("));
-const {architectureCursorSchema, architectureStateBound, compactConsultation, expandConsultation, observeSlotRefs} = new Function("canonicalJSON", "canonicalDigest",
+const {architectureCursorSchema, architectureStateBound, compactConsultation, expandConsultation, observeSlotRefs} = new Function("canonicalJSON", "canonicalDigest", "workflowSha256",
   `${architectureNativeSource}
   const architectureVersion = 4, cursorVersion = 3;
   const humanQuestion = item => ["human", "experiment"].includes(item.kind);
   function utf8Bytes(s) {return unescape(encodeURIComponent(s)).length;}
   ${cursorFunctions}
-  return {architectureCursorSchema, architectureStateBound, compactConsultation, expandConsultation, observeSlotRefs};`)(canonicalJSON, canonicalDigest);
+  return {architectureCursorSchema, architectureStateBound, compactConsultation, expandConsultation, observeSlotRefs};`)(canonicalJSON, canonicalDigest, sha256);
 // Keep fixture inspection/fault injection at the logical boundary; mission
 // state and the VM use the real cursor and the real ledger observer.
 const closedRounds = new Map<string, unknown>();
 const physical = (value: any) => value?.version === 4 && value.originals && value.cursor?.control &&
   value.cursor?.dispatches?.every((d: any) => d.originalId) ? compactConsultation(value, closedRounds.get(value.ledger?.head)) : value;
-const {architectureOutputSchema, confirmNativeOriginal, projectNativeOriginal} = architectureNative(canonicalDigest);
+const {architectureOutputSchema, confirmNativeOriginal, projectNativeOriginal} = architectureNative(canonicalDigest, correction, sha256);
 const nativeViews = new Map<string, {result: Result; request: Request}>();
 const readModelRecords = new Map<string, {body: Record<string, unknown>; originals?: Record<string, Record<string, unknown>>}>();
 
@@ -50,6 +52,44 @@ test.each(["node", "bun"])("packaged architecture preserves awaited dispatch and
   expect({ exit, stdout, stderr }).toEqual({ exit: 0, stdout: "", stderr: "" });
 });
 
+test("the embedded correction contract bounds diagnostics and never corrects a barrier or a correction", () => {
+  const embedded: typeof correction = new Function(correctionSource + "return correction;")();
+  const violations: Violation[] = Array.from({ length: 9 }, (_, row) => ({
+    rule: "dependsOn-nonfactual", ids: Array.from({ length: 9 }, (_, id) => `${row}-${id}-${"é😀".repeat(8)}`),
+  }));
+  const bounded = embedded.boundViolations(violations);
+  expect(bounded).toEqual(violations.slice(0, 8).map(({rule, ids}) => ({rule, ids: ids.slice(0, 8)})));
+  const rendered = embedded.renderViolations(violations);
+  expect(Buffer.byteLength(rendered, "utf8")).toBeLessThanOrEqual(512);
+  const rows: [Violation["rule"], ...string[]][] = JSON.parse(rendered);
+  expect(rows.map(([rule]) => rule)).toEqual(bounded.map(row => row.rule));
+  expect(rows.some(([, ...ids]) => ids.length > 0)).toBe(true);
+  rows.forEach(([, ...ids], index) => expect(bounded[index]!.ids).toEqual(expect.arrayContaining(ids)));
+
+  const doubtRules: Violation["rule"][] = [
+    "deliberation-limit", "human-experiment-limit", "duplicate-id", "doubt-text", "factual-dependsOn",
+    "recommendation-required", "dependsOn-missing", "dependsOn-nonfactual",
+  ];
+  const maxWidthDoubts = doubtRules.map((rule, index) => ({rule, ids: [`doubt-${index}`.padEnd(32, "x")]}));
+  const manyRules = embedded.renderViolations(maxWidthDoubts);
+  expect(Buffer.byteLength(manyRules, "utf8")).toBeLessThanOrEqual(512);
+  expect(JSON.parse(manyRules)).toEqual(maxWidthDoubts.map(({rule, ids}) => [rule, ...ids]));
+
+  expect(embedded.correctionVerdict({barrier: true, correcting: false, violations})).toBe("barrier");
+  expect(embedded.correctionVerdict({barrier: false, correcting: false, violations})).toBe("correct");
+  expect(embedded.correctionVerdict({barrier: false, correcting: true, violations})).toBe("exhausted");
+  expect(embedded.correctionVerdict({barrier: false, correcting: true, violations: []})).toBe("accept");
+  const task = embedded.correctionTask("Return decision doubts.", [{ rule: "dependsOn-nonfactual", ids: ["D1-change-set"] }]);
+  expect(task).toContain("Return decision doubts.");
+  expect(task).toContain('["dependsOn-nonfactual","D1-change-set"]');
+  expect(task).toContain("Return the complete corrected value again in the same schema");
+});
+
+test.each(structuredOutputReceiptCases)("the embedded Q41 predicate classifies $name as $expected", ({receipt, expected}) => {
+  const embedded: typeof correction = new Function(correctionSource + "return correction;")();
+  expect(embedded.isStructuredOutputRejection(receipt, structuredOutputLane) ? "correct" : "barrier").toBe(expected);
+});
+
 interface Request {
   key?: string;
   agent?: string;
@@ -65,6 +105,7 @@ interface Request {
 }
 interface Result { ok: boolean; runId?: string; structuredOutput?: unknown; error?: string;
   stopped?: boolean; interrupted?: boolean; detached?: boolean; agent?: string; key?: string;
+  continuation?: {runIds: string[]};
   outputSaveError?: string; metadataSaveError?: string; terminalOutcome?: WorkflowTerminalOutcome;
   timedOut?: boolean; exitCode?: number; processSignal?: string;
   outputPartial?: boolean; structuredOutputFailed?: boolean; recovery?: WorkflowScriptChildResult["recovery"];
@@ -183,7 +224,7 @@ function nativeScript(input: Omit<NativeInput, "launch"> & {
   } });
 }
 interface DurableConsultation {
-  rounds: number; validRounds: number;
+  rounds: number; validRounds: number; directorRunId: string | null;
   cursor: { version: number; phase: string; dispatches: { key: string; boundary: string; originalId: string; runId?: string; terminal?: string }[] };
 }
 interface DecisionRecord { id: string; content: string; provenance: string }
@@ -256,11 +297,15 @@ function fixture(
   const verifications: { key: string; request: Request }[] = [];
   let beforeVerify: ((key: string, request: Request) => Result | undefined) | undefined;
   let beforeLedger: ((key: string, request: Request) => Result | undefined) | undefined;
+  const resolvedAgent = (request: Request) => request.agent ??
+    (request.resume ? [...nativeViews.entries()].find(([key, {result}]) =>
+      key.startsWith(`${nativeRun?.missionPath}:`) && result.runId === request.resume)?.[1].result.agent : undefined) ??
+    "pitako.architect";
   function settleNative(key: string, request: Request, result: Result) {
     if (!nativeRun || !result.runId) return;
     const { runId, directory, missionPath } = nativeRun;
     const mission = JSON.parse(readFileSync(missionPath, "utf8"));
-    const agent = request.agent ?? "pitako.architect";
+    const agent = resolvedAgent(request);
     mission.workflowChildren.push({ workflowRunId: runId, key, runId: result.runId, agent, status: result.ok ? "completed" : "failed" });
     writeFileSync(missionPath, JSON.stringify(mission));
     const fingerprint = canonicalDigest(request);
@@ -303,7 +348,7 @@ function fixture(
       }
       calls.push({key, request});
       return Promise.resolve().then(() => respond(key, request)).catch(error => ({ok: false, error: String(error)} as Result)).then(result => {
-        const agent = request.agent ?? "pitako.architect";
+        const agent = resolvedAgent(request);
         if (result.runId && nativeViews.has(`${nativeRun!.missionPath}:${key}:${result.runId}`)) {
           const suffix = `-${++publicationSequence}`;
           result = {...result, runId: result.runId.slice(0, 94 - suffix.length) + suffix};
@@ -392,24 +437,29 @@ function fixture(
           const store = new PitakoStore(ledgerCwd(missionPath), undefined, cursor.ledger.identity);
           const { identity, records } = store.readRecords(`arch:${cursor.consultation}`,
             { seq: cursor.ledger.count, hash: cursor.ledger.head }, true);
-          const observed = pinnedArchitectureContext(records, identity, cursor.currentDecision.digest);
+          const observed = pinnedArchitectureContext(records, identity, cursor.currentDecision.digest, observeSlotRefs(cursor));
           if (observed.closedRound && cursor.ledger.head) closedRounds.set(cursor.ledger.head, observed.closedRound);
           projections.set(projectionKey, observed);
         }
         const observed = {...projections.get(projectionKey)};
         // Inspect just the saved settlements; reading newly changed artifacts
         // here would make the test observer, not the consuming gate, veto work.
-        observed.native = observeSlotRefs(cursor).flatMap(({association, runId, terminal}: any) => {
+        observed.native = observeSlotRefs(cursor).flatMap(({association, runId, terminal, validationLimits}: any) => {
           const { key, consultation, revision, attempt } = association;
           if (terminal === null) return [];
           const model = nativeViews.get(`${missionPath}:${key}:${runId ?? undefined}`);
           if (!model) return [];
-          const agent = model.request.agent ?? "pitako.architect";
+          const agent = model.result.agent ?? "pitako.architect";
           if (association.producer === null) association.producer = agent.slice("pitako.".length);
           const id = `${consultation}.v${revision}.${key}.a${attempt}`;
-          const {entry, barrier} = projectNativeOriginal({id, association, agent, access: true,
+          const parent = model.request.resume && model.result.continuation?.runIds && !model.result.ok
+            ? [...nativeViews].find(([identity, view]) =>
+              identity.startsWith(`${missionPath}:`) && view.result.runId === model.request.resume)?.[1].result : undefined;
+          const resumeFrom = parent && {runId: parent.runId,
+            lineageDigest: parent.continuation && canonicalDigest(parent.continuation.runIds)};
+          const {entry, barrier} = projectNativeOriginal({id, association, agent, access: true, validationLimits, resumeFrom,
             schema: architectureOutputSchema(association.phase)}, model.result);
-          const dispatch = {...association, originalId: id, boundary: "intended"};
+          const dispatch = {...association, validationLimits, originalId: id, boundary: "intended"};
           confirmNativeOriginal(entry, dispatch, model.result);
           return [{entry, dispatch, ...(barrier ? {barrier} : {})}];
         });
@@ -444,6 +494,316 @@ function history(storage: Map<string, unknown>, consultation = "decision"): { or
     cursor: { ...retained.cursor, dispatches: [...new Map([...archived.flatMap(body => body.cursor.dispatches), ...retained.cursor.dispatches].map(item => [item.originalId, item])).values()] },
   };
 }
+
+describe("architecture phase correction", () => {
+  const facts = ["scout", "researcher", "evidence-auditor"].map(kind => ({
+    id: kind, kind, dependsOn: [], question: "Which source supports this claim?", decision: "Choose the baseline",
+  }));
+  function valid(key: string): Result {
+    if (key === "director-doubts-r1") return child(key, {doubts: facts});
+    if (key === "director-prepare-c1") return child(key, discuss);
+    return child(key);
+  }
+
+  test.each([
+    {lane: "prepare", key: "director-prepare", repair: "director-prepare-c1", value: {...discuss, perspectives: [perspectives[0], perspectives[0]]}, rule: ["duplicate-id", "simple"]},
+    {lane: "premature finish", key: "director-prepare", repair: "director-prepare-c1", value: finish, rule: ["comparison-required", "director-prepare"]},
+    {lane: "perspective", key: "r1-simple", repair: "1simple-c1", value: {status: "ready", report: " \t"}, rule: ["report-required", "r1-simple"]},
+    ...facts.map(({kind}, i) => ({lane: kind, key: `doubts-r1-${i}`, repair: `doubts-r1-${i}-c1`,
+      value: {status: "ready", report: "Evidence.", humanContext: " \t"}, rule: ["human-context-required", `doubts-r1-${i}`]})),
+    {lane: "evaluation", key: "director-after-r1", repair: "director-after-r1-c1", value: {...discuss, packet: ""}, rule: ["packet-required", "director-after-r1"]},
+    {lane: "synthesis", key: "director-after-r1", repair: "director-after-r1-c1", value: {...finish, memo: " "}, rule: ["memo-required", "director-after-r1"]},
+    {lane: "blocking memo", key: "director-after-r1", repair: "director-after-r1-c1", value: {...finish, action: "blocked", memo: ""}, rule: ["memo-required", "director-after-r1"]},
+  ])("resumes $lane once for a published validation violation", async ({key, repair, value, rule}) => {
+    const host = fixture(lane => lane === key ? {...valid(lane), structuredOutput: value} : valid(lane));
+    const result = await host.execute({planning: true, currentDecision: snapshot("Decision")});
+    expect(result).toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+    const base = host.calls.filter(call => call.key === key);
+    const corrections = host.calls.filter(call => call.key === repair);
+    expect(base).toHaveLength(1);
+    expect(corrections).toHaveLength(1);
+    expect(corrections[0]!.request).toMatchObject({resume: `native-${key}`, outputSchema: base[0]!.request.outputSchema});
+    expect(corrections[0]!.request.task).toContain(JSON.stringify([rule]));
+    const id = `decision.v1.${key}.a1`;
+    expect(essentials(corrections[0]!.request).map(item => item.id)).toContain(id);
+    const original = history(host.storage).originals.find(item => item.id === id)!;
+    expect(original).toMatchObject({publication: "published", status: "rejected"});
+    expect(original.digest).toBe(canonicalDigest(originalValue(original)));
+    const evaluation = host.calls.find(call => call.key === "director-after-r1")!;
+    expect(essentials(evaluation.request).map(item => item.id)).not.toContain(id);
+    if (repair === "director-after-r1-c1") expect(result.memo!.path).toEndWith(`/${repair}-a1.json`);
+  });
+
+  test.each(["before intent", "after intent", "after settlement"])("replays a later phase cut %s without repeating a rejected slot", async cut => {
+    const key = "doubts-r1-1", repair = `${key}-c1`;
+    const respond = (lane: string) => lane === key ? {...valid(lane), structuredOutput: {status: "ready", report: " "}} : valid(lane);
+    const first = fixture(respond, value => ({state: `Unexpected steering ${value}`}),
+      cut === "after settlement" ? value => {
+        if (value.cursor.dispatches.some(slot => slot.key === repair && slot.boundary === "confirmed"))
+          throw new Error(`Cut ${cut}`);
+      } : undefined,
+      cut === "after settlement" ? undefined : value => {
+        if (value.cursor.dispatches.some(slot => cut === "before intent" ? slot.key === key && slot.boundary === "rejected"
+          : slot.key === repair && slot.boundary === "intended"))
+          throw new Error(`Cut ${cut}`);
+      });
+    const outcome = await first.execute({planning: true, currentDecision: snapshot("Decision")});
+    expect(outcome).toMatchObject({status: "failed", error: expect.stringContaining(`Cut ${cut}`)});
+    const replay = fixture(respond);
+    const resumed = replay.execute({planning: true, continuation: outcome.continuation}, first.storage);
+    if (cut === "after intent") {
+      await expect(resumed).rejects.toThrow("Unconfirmed architecture dispatch boundary");
+      expect(replay.calls).toEqual([]);
+    } else {
+      expect(await resumed).toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+      expect(replay.calls.map(call => call.key)).toEqual([...(cut === "before intent" ? [repair] : []), "director-after-r1"]);
+    }
+    const keys = [...first.calls, ...replay.calls].map(call => call.key);
+    expect(keys.filter(lane => lane === key)).toHaveLength(1);
+    expect(keys.filter(lane => lane === repair)).toHaveLength(cut === "after intent" ? 0 : 1);
+  });
+
+  test.each(["inline", "Intercom"])("pins only the %s Q41 rejection receipt and resumes from it after a cut", async route => {
+    const key = "director-prepare", repair = `${key}-c1`;
+    const error = "Structured output validation failed: " + "invalid field é😀 ".repeat(80);
+    const receipt = (route === "Intercom" ? intercomStructuredOutputRejection : structuredOutputRejection)(key, "pitako.architect", error);
+    const runId = route === "Intercom" ? receipt.runId : "é".repeat(48);
+    const first = fixture((lane) => {
+      if (lane !== key) return valid(lane);
+      return {...receipt, runId, results: [{...receipt.results[0], runId}]};
+    }, undefined, undefined, value => {
+      if (value.cursor.dispatches.some(slot => slot.key === key && slot.boundary === "rejected"))
+        throw new Error("Cut after Q41 settlement");
+    });
+    const interrupted = await first.execute({planning: true, currentDecision: snapshot("Decision")});
+    expect(interrupted).toMatchObject({status: "failed", error: expect.stringContaining("Cut after Q41 settlement")});
+    const second = fixture(valid);
+    const completed = await second.execute({planning: true, continuation: interrupted.continuation}, first.storage);
+    expect(completed).toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+    expect(second.calls[0]).toMatchObject({key: repair, request: {resume: runId}});
+    expect(second.calls[0]!.request.task).toContain('[["structured-output","director-prepare"]]');
+    expect(second.calls[0]!.request.task).toContain("Structured output validation failed: invalid field");
+    expect(essentials(second.calls[0]!.request)).toEqual([]);
+    expect(second.calls.filter(call => call.key === key)).toEqual([]);
+    expect(second.calls.filter(call => call.key === repair)).toHaveLength(1);
+    const id = "decision.v1.director-prepare.a1";
+    const archived = history(first.storage).originals.find(item => item.id === id) as Original & {
+      rejection: {key: string; runId: string; agent: string; rule: string; excerpt: string; sha256: string};
+    };
+    expect(archived).toMatchObject({delivery: "not-delivered", publication: "unpublished", status: "rejected"});
+    expect(archived.rejection).toEqual({key, runId, agent: "pitako.architect", rule: "structured-output",
+      excerpt: expect.stringMatching(/^Structured output validation failed:/), sha256: sha256(error)});
+    expect(error.startsWith(archived.rejection.excerpt)).toBe(true);
+    expect(Buffer.byteLength(archived.rejection.excerpt, "utf8")).toBeLessThanOrEqual(512);
+    expect(archived.digest).toBe(canonicalDigest(archived.rejection));
+    expect(archived).not.toHaveProperty("relativePath");
+    expect(JSON.stringify(archived)).not.toContain(error);
+    expect(history(first.storage).cursor.dispatches).toContainEqual(expect.objectContaining({originalId: id, boundary: "rejected"}));
+  });
+
+  test.each([
+    {key: "director-doubts-r1", predecessor: "director-prepare", matches: true, prefix: ["director-prepare"]},
+    {key: "director-after-r1", predecessor: "director-doubts-r1", matches: true, prefix: ["director-prepare", "director-doubts-r1"]},
+    {key: "director-after-r1", predecessor: "director-doubts-r1", matches: false, prefix: ["director-prepare"]},
+    {key: "director-after-r1", predecessor: "director-doubts-r1", matches: false, prefix: ["unverified-ancestor", "director-doubts-r1"]},
+  ])("original $key Q41 receipt with predecessor lineage $prefix", async ({key, predecessor, matches, prefix}) => {
+    const repair = `${key}-c1`;
+    const receipt = structuredOutputRejection(key, "pitako.architect");
+    const first = fixture(lane => lane === key ? {...receipt, continuation: {runIds: [...prefix.map(id => `native-${id}`), receipt.runId]}}
+      : lane === "director-doubts-r1" ? {...valid(lane), continuation: {runIds: ["native-director-prepare", "native-director-doubts-r1"]}}
+      : valid(lane), undefined, value => {
+      if (value.cursor.dispatches.some(slot => slot.key === repair && slot.boundary === "intended"))
+        throw new Error("Cut after resumed director rejection");
+    });
+    const interrupted = await first.execute({planning: true, currentDecision: snapshot("Decision")});
+    expect(first.calls.at(-1)).toMatchObject({key, request: {resume: `native-${predecessor}`}});
+    const replay = fixture(lane => lane === "director-doubts-r1-c1" ? child(lane, {doubts: facts}) : valid(lane));
+    const resume = {planning: true, continuation: interrupted.continuation};
+    if (!matches) {
+      expect(interrupted).toMatchObject({status: "failed", error: expect.stringContaining("Native control failure")});
+      await expect(replay.execute(resume, first.storage)).rejects.toThrow("Unconfirmed architecture dispatch boundary");
+      expect(replay.calls).toEqual([]);
+      return;
+    }
+    expect(interrupted).toMatchObject({status: "failed", error: expect.stringContaining("Cut after resumed director rejection")});
+    expect(await replay.execute(resume, first.storage)).toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+    expect(replay.calls.filter(call => call.key === repair)).toHaveLength(1);
+    expect(replay.calls[0]).toMatchObject({key: repair, request: {resume: receipt.runId}});
+    expect(replay.calls[0]!.request.task).toContain(`[["structured-output","${key}"]]`);
+    expect(replay.calls.find(call => call.key === key)).toBeUndefined();
+  });
+
+  test("replays a new decision's resumed prepare rejection after its correction is applied", async () => {
+    const predecessor = ["native-director-prepare", "native-director-after-r1"];
+    const old = fixture(lane => lane === "director-after-r1"
+      ? {...child(lane), continuation: {runIds: predecessor}} : child(lane));
+    const completed = await old.execute();
+    const key = "director-prepare", repair = `${key}-c1`;
+    const receipt = structuredOutputRejection(key, "pitako.architect");
+    const runId = "native-new-decision-director-prepare";
+    const first = fixture(lane => lane === key
+      ? {...receipt, runId, results: [{...receipt.results[0], runId}],
+        continuation: {runIds: [...predecessor, runId]}}
+      : valid(lane), undefined, undefined, value => {
+      if (value.directorRunId === `native-${repair}`)
+        throw new Error("Cut after resumed prepare correction was applied");
+    });
+    const interrupted = await first.execute({consultation: "new-decision", newDecision: true,
+      currentDecision: snapshot("Choose a different design"), continuation: completed.continuation}, old.storage);
+    expect(interrupted).toMatchObject({status: "failed", error: expect.stringContaining("Cut after resumed prepare correction was applied")});
+    expect(first.calls.map(call => [call.key, call.request.resume])).toEqual([
+      [key, "native-director-after-r1"], [repair, runId],
+    ]);
+    const replay = fixture();
+    expect(await replay.execute({consultation: "new-decision", continuation: interrupted.continuation}, old.storage))
+      .toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+    expect(replay.calls.map(call => call.key)).toEqual(["r1-simple", "r1-recover", "director-after-r1"]);
+  });
+
+  test("a refused Q41 correction resume stays a barrier on reentry", async () => {
+    const key = "director-prepare", repair = `${key}-c1`;
+    const refusal = "Resume refused: retained session no longer available";
+    const first = fixture(lane => lane === key ? structuredOutputRejection(key, "pitako.architect")
+      : lane === repair ? {ok: false, error: refusal, results: []} : valid(lane));
+    const failed = await first.execute({currentDecision: snapshot("Decision")});
+    expect(failed).toMatchObject({status: "failed", error: expect.stringContaining(refusal)});
+    expect(first.calls.map(call => call.key)).toEqual([key, repair]);
+    const replay = fixture(valid);
+    await expect(replay.execute({continuation: failed.continuation}, first.storage))
+      .rejects.toThrow("Unconfirmed architecture dispatch boundary");
+    expect(replay.calls).toEqual([]);
+  });
+
+  test.each(["verified", "live mismatch", "replayed ancestor mismatch"])("Q41 checks a resumed architecture correction lineage: %s", async mode => {
+    const key = "director-doubts-r1", repair = `${key}-c1`;
+    const predecessor = ["native-director-prepare", `native-${key}`];
+    const receipt = structuredOutputRejection(repair, "pitako.architect");
+    const first = fixture(lane => lane === key
+      ? {...valid(lane), continuation: {runIds: predecessor}, structuredOutput: {doubts: [
+        {id: "blank", kind: "deliberation", question: " ", decision: "Decide", dependsOn: []},
+      ]}}
+      : lane === repair ? {...receipt, continuation: {runIds: [
+        mode === "live mismatch" ? "unverified-ancestor" : predecessor[0]!, predecessor[1]!, receipt.runId,
+      ]}} : valid(lane));
+    const outcome = await first.execute({planning: true, currentDecision: snapshot("Decision")});
+    expect(first.calls.at(-1)).toMatchObject({key: repair, request: {resume: predecessor[1]}});
+    const replay = fixture(valid);
+    const reentry = {planning: true, continuation: outcome.continuation};
+    if (mode === "live mismatch") {
+      expect(outcome).toMatchObject({status: "failed", error: expect.stringContaining("Native architecture correction")});
+      await expect(replay.execute(reentry, first.storage)).rejects.toThrow("Unconfirmed architecture dispatch boundary");
+      expect(replay.calls).toEqual([]);
+      return;
+    }
+    expect(outcome.status).toBe("blocked");
+    expect(outcome.error).toContain(`[["structured-output","${repair}"]]`);
+    expect(await replay.execute(reentry, first.storage)).toEqual(outcome);
+    expect(replay.calls).toEqual([]);
+    const authorize = (attempt: number) => ({
+      consultation: "decision", revision: 1, originalIds: [`decision.v1.${repair}.a${attempt}`],
+      authorization: {content: "Retry the exhausted correction", provenance: "Human message 73"},
+    });
+    const retryRunId = `${receipt.runId}-a2`;
+    const retry = fixture(lane => lane === repair ? {
+      ...receipt, runId: retryRunId, results: [{...receipt.results[0], runId: retryRunId}],
+      continuation: {runIds: [...predecessor, receipt.runId, retryRunId]},
+    } : valid(lane));
+    const blockedAgain = await retry.execute({...reentry, validationRetry: authorize(1)}, first.storage);
+    expect(blockedAgain).toMatchObject({status: "blocked", rounds: 1, validRounds: 1,
+      error: expect.stringContaining(`rejected original decision.v1.${repair}.a2.`)});
+    expect(retry.calls.map(call => call.key)).toEqual([repair]);
+    expect(retry.calls[0]!.request).toMatchObject({resume: receipt.runId, output: `architecture/decision/v1/${repair}-a2.json`});
+
+    expect(await replay.execute(reentry, first.storage)).toEqual(blockedAgain);
+    expect(replay.calls).toEqual([]);
+    expect(replay.stateWrites).toEqual([]);
+    const retryAgain = fixture(lane => lane === repair ? {...child(lane, {doubts: facts}), runId: `${receipt.runId}-a3`}
+      : valid(lane), undefined, undefined, value => {
+      if (value.cursor.dispatches.some(slot => slot.originalId === `decision.v1.${repair}.a3` && slot.boundary === "confirmed"))
+        throw new Error("Cut after .a3 settlement");
+    });
+    expect(await retryAgain.execute({...reentry, validationRetry: authorize(2)}, first.storage))
+      .toMatchObject({status: "failed", error: expect.stringContaining("Cut after .a3 settlement")});
+    expect(retryAgain.calls.map(call => call.key)).toEqual([repair]);
+    expect(retryAgain.calls[0]!.request).toMatchObject({resume: retryRunId, output: `architecture/decision/v1/${repair}-a3.json`});
+    if (mode === "replayed ancestor mismatch") {
+      const mission = JSON.parse(readFileSync(fixtureMissions.get(first.storage)!, "utf8"));
+      const original = mission.workflowChildren.find((item: any) => item.key === repair && item.runId === receipt.runId);
+      const directory = mission.runs.find((item: any) => item.runId === original.workflowRunId).asyncDir;
+      const journal = path.join(directory, "workflow-children.jsonl");
+      const entries = readFileSync(journal, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+      const settlement = entries.find(item => item.type === "settle" && item.key === repair && item.result.runId === receipt.runId);
+      expect(settlement.result.continuation.runIds).toEqual([...predecessor, receipt.runId]);
+      // Keep the receipt digest and immediate parent intact; only the older ancestor is wrong.
+      settlement.result.continuation.runIds[0] = "unverified-ancestor";
+      writeFileSync(journal, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
+      expect(await replay.execute(reentry, first.storage)).toMatchObject({status: "failed",
+        error: expect.stringContaining(`Architecture ledger integrity failure: native original does not prove slot ${repair}.`)});
+      expect(replay.calls).toEqual([]);
+      expect(replay.stateWrites).toEqual([]);
+      return;
+    }
+    expect(await replay.execute(reentry, first.storage)).toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+    expect(replay.calls.map(call => call.key)).toEqual(["doubts-r1-0", "doubts-r1-1", "doubts-r1-2", "director-after-r1"]);
+  });
+
+  test("a native timeout on a sibling vetoes a semantic correction", async () => {
+    const host = fixture(key => key === "r1-simple" ? {...valid(key), structuredOutput: {status: "ready", report: " "}}
+      : key === "r1-recover" ? {...valid(key), ok: false, timedOut: true} : valid(key));
+    expect(await host.execute({currentDecision: snapshot("Decision")})).toMatchObject({status: "failed"});
+    expect(host.calls.map(call => call.key)).toEqual(["director-prepare", "r1-simple", "r1-recover"]);
+  });
+
+  test("a legacy receipt without a validation intention is not repaired", async () => {
+    const key = "director-prepare";
+    const first = fixture(lane => lane === key ? structuredOutputRejection(key, "pitako.architect") : valid(lane),
+      undefined, undefined, value => {
+        if (value.cursor.dispatches.some(slot => slot.key === key && slot.boundary === "rejected"))
+          throw new Error("Cut at original settlement");
+      });
+    const stopped = await first.execute({currentDecision: snapshot("Decision")});
+    const beforeFix = first.storage.get("pitako-architecture") as any;
+    delete beforeFix.cursor.dispatches[0].validationLimits;
+    delete beforeFix.originals[0].digest;
+    const resumed = fixture(valid);
+    await expect(resumed.execute({continuation: stopped.continuation}, first.storage))
+      .rejects.toThrow("Unconfirmed architecture dispatch boundary");
+    expect(resumed.calls).toEqual([]);
+  });
+
+  test("a later prepare on the same revision uses a different correction original", async () => {
+    const invalid = {...finish, action: "blocked", memo: ""};
+    const blocked = {...finish, action: "blocked", memo: "Human decision needed."};
+    const respond = (key: string) => ({...child(key), structuredOutput: key === "director-prepare" ? invalid : blocked});
+    const first = fixture(respond);
+    const start = await first.execute({currentDecision: snapshot("Decision")});
+    expect(start).toMatchObject({status: "blocked", rounds: 0, memo: {path: expect.stringContaining("director-prepare-c1-a1.json")}});
+    const second = fixture(respond);
+    const continued = await second.execute({continuation: start.continuation, evidence: "Reconsider the human question"}, first.storage);
+    expect(continued).toMatchObject({status: "blocked", rounds: 0, memo: {path: expect.stringContaining("director-prepare-a2-c1-a1.json")}});
+    expect(second.calls.map(call => call.key)).toEqual(["director-prepare", "director-prepare-a2-c1"]);
+  });
+
+  test("exhausted evaluation returns the same block until the human retries that correction", async () => {
+    const key = "director-after-r1", repair = `${key}-c1`;
+    const invalid = (lane: string) => lane === key || lane === repair ? child(lane, {...finish, memo: ""}) : valid(lane);
+    const first = fixture(invalid);
+    const blocked = await first.execute({currentDecision: snapshot("Decision")});
+    const id = `decision.v1.${repair}.a1`;
+    expect(blocked).toMatchObject({status: "blocked", error: expect.stringContaining(`rejected original ${id}`),
+      rounds: 1, validRounds: 1});
+    const reentry = {continuation: blocked.continuation};
+    const replay = fixture(invalid);
+    expect(await replay.execute(reentry, first.storage)).toEqual(blocked);
+    expect(replay.calls).toEqual([]);
+    const retry = fixture(valid);
+    expect(await retry.execute({...reentry, validationRetry: {consultation: "decision", revision: 1, originalIds: [id],
+      authorization: {content: "Retry the missing synthesis.", provenance: "Actual human decision"}}}, first.storage))
+      .toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+    expect(retry.calls.map(call => call.key)).toEqual([repair]);
+    expect(retry.calls[0]!.request).toMatchObject({resume: `native-${repair}`, output: `architecture/decision/v1/${repair}-a2.json`});
+  });
+});
 describe("architecture dynamic perspective roles", () => {
   const ids = ["scout", "researcher", "evidence-auditor", "preferences"];
   const roster = ids.map(id => ({ id, label: id + " perspective", focus: "Compare the whole decision" }));
@@ -611,10 +971,9 @@ describe("architecture scripted workflow", () => {
   test("refuses an extra requested round instead of reporting a false synthesis", async () => {
     const host = fixture(key => child(key, discuss));
     const result = await host.execute({ currentDecision: snapshot("Decision"), maxRounds: 1 });
-    expect(result.status).toBe("failed");
-    expect(result.error).toContain("beyond the limit");
-    expect(result.rounds).toBe(1);
+    expect(result).toMatchObject({status: "blocked", error: expect.stringContaining('[["round-limit","director-after-r1-c1"]]'), rounds: 1});
     expect(host.calls.filter(call => /^r\d+-/.test(call.key))).toHaveLength(2);
+    expect(host.calls.filter(call => call.key === "director-after-r1-c1")).toHaveLength(1);
     expect(result.memo).toBeUndefined();
   });
 
@@ -763,11 +1122,11 @@ describe("architecture scripted workflow", () => {
     expect(failed.rounds).toBe(1);
     const resumed = fixture(key => ({ ...child(key), structuredOutput: finish }));
     const result = await resumed.execute({ evidence: "Continue", continuation: failed.continuation }, storage);
-    expect(result.status).toBe("failed");
-    expect(result.error).toContain("valid multi-perspective round");
+    expect(result.status).toBe("blocked");
+    expect(result.error).toContain("comparison-required");
     expect(result.rounds).toBe(1);
     expect(result.validRounds).toBe(0);
-    expect(resumed.calls).toHaveLength(1);
+    expect(resumed.calls.map(call => call.key)).toEqual(["director-prepare", "director-prepare-a2-c1"]);
   });
 
   test("can recover with a valid comparison without resetting the consumed budget", async () => {
@@ -804,8 +1163,9 @@ describe("architecture scripted workflow", () => {
     const host = fixture();
     await expect(host.execute({ currentDecision: snapshot("Old decision"), continuation: first.continuation, newDecision: true }, storage)).rejects.toThrow("cannot reset");
     const capped = await host.execute({ evidence: "Continue", continuation: first.continuation }, storage);
-    expect(capped.status).toBe("failed"); expect(capped.error).toContain("beyond the limit");
-    expect(host.calls).toHaveLength(1);
+    expect(capped).toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+    expect(host.calls.map(call => call.key)).toEqual(["director-prepare", "director-prepare-a2-c1"]);
+    expect(host.calls[1]!.request.task).toContain('[["round-limit","director-prepare"]]');
   });
 
   test.each(["retained", "native originals", "neither"])("explicit new decision checks the prior consultation using %s", async source => {
@@ -1156,7 +1516,7 @@ describe("planning architecture evidence and doubts", () => {
     await expect(missing.execute({ evidence: "Trivial reentry without a continuation", planning: true, consultation: "same" }, storage)).rejects.toThrow("missing explicit");
     expect(missing.calls).toHaveLength(0);
     const capped = await fixture().execute({ evidence: "Same continuation", planning: true, consultation: "same", continuation: done.continuation }, storage);
-    expect(capped.status).toBe("failed"); expect(capped.rounds).toBe(2);
+    expect(capped).toMatchObject({status: "completed", rounds: 2});
   });
 
   test("planning cannot use an ephemeral consultation or reset native retained rounds through a supplied continuation", async () => {
@@ -1168,9 +1528,9 @@ describe("planning architecture evidence and doubts", () => {
       ? { ...child(key), structuredOutput: { doubts: [] } } : child(key))
       .execute({ currentDecision: snapshot("Decision"), planning: true, consultation: "same", maxRounds: 1 }, storage);
     const capped = await host.execute({ evidence: "Reentry", planning: true, consultation: "same", continuation: { ...finished.continuation, rounds: 0 } }, storage);
-    expect(capped.status).toBe("failed"); expect(capped.rounds).toBe(1);
+    expect(capped).toMatchObject({status: "completed", rounds: 1, validRounds: 1});
     await expect(host.execute({ currentDecision: snapshot("Changed label"), planning: true, consultation: "same", newDecision: true }, storage)).rejects.toThrow("cannot reset");
-    expect(host.calls).toHaveLength(1);
+    expect(host.calls.map(call => call.key)).toEqual(["director-prepare", "director-prepare-a2-c1"]);
   });
 });
 
@@ -1209,8 +1569,10 @@ describe("architecture foreground human frontier", () => {
     const lower = fixture();
     await expect(lower.execute({ evidence: "Same answer", planning: true, consultation: "cap", maxRounds: 9, continuation: result.continuation }, storage)).rejects.toThrow("original maximum");
     expect(lower.calls).toHaveLength(0);
-    const extra = await fixture().execute({ evidence: "Same answer", planning: true, consultation: "cap", continuation: result.continuation }, storage);
-    expect(extra.status).toBe("failed"); expect(extra.rounds).toBe(10); expect(extra.error).toContain("beyond the limit");
+    const atCeiling = fixture(key => ({...child(key), structuredOutput: discuss}));
+    const extra = await atCeiling.execute({ evidence: "Same answer", planning: true, consultation: "cap", continuation: result.continuation }, storage);
+    expect(extra).toMatchObject({status: "blocked", rounds: 10, validRounds: 10, error: expect.stringContaining("round-limit")});
+    expect(atCeiling.calls.map(call => call.key)).toEqual(["director-prepare", "director-prepare-a3-c1"]);
   });
 
   test("planning reentry fits native argument limits while retaining full reports and capped synthesis", async () => {
@@ -1242,9 +1604,16 @@ describe("architecture foreground human frontier", () => {
   });
 
   test.each([
-    ["deliberation", ["missing"]], ["deliberation", ["scope"]], ["deliberation", ["ask"]], ["deliberation", ["weigh"]],
-    ["human", ["missing"]], ["human", ["weigh"]], ["human", ["ask"]], ["scout", ["fact"]], ["researcher", ["fact"]],
-  ])("rejects a %s doubt depending on %p before dispatching any providers", async (kind, dependsOn) => {
+    ["deliberation", ["missing"], "dependsOn-missing"],
+    ["deliberation", ["scope"], "dependsOn-nonfactual"],
+    ["deliberation", ["ask"], "dependsOn-nonfactual"],
+    ["deliberation", ["weigh"], "dependsOn-nonfactual"],
+    ["human", ["missing"], "dependsOn-missing"],
+    ["human", ["weigh"], "dependsOn-nonfactual"],
+    ["human", ["ask"], "dependsOn-nonfactual"],
+    ["scout", ["fact"], "factual-dependsOn"],
+    ["researcher", ["fact"], "factual-dependsOn"],
+  ])("rejects a %s doubt depending on %p with %s before dispatching providers", async (kind, dependsOn, rule) => {
     const host = fixture(key => key.startsWith("director-doubts-") ? { ok: true, runId: key, structuredOutput: { doubts: [
       { id: "fact", kind: "scout", dependsOn: [], question: "Local seam?", decision: "Reuse" },
       { id: "ask", kind: "human", dependsOn: [], question: "Scope B?", decision: "Scope", recommendation: "Use scope B" },
@@ -1252,9 +1621,275 @@ describe("architecture foreground human frontier", () => {
       { id: "scope", kind, dependsOn, question: "Scope A?", decision: "Scope", recommendation: "Use scope A" },
     ] } } : child(key));
     const result = await host.execute({ currentDecision: snapshot("Decision"), planning: true, consultation: "invalid" }, new Map());
-    expect(result.status).toBe("failed"); expect(result.error).toContain("dependencies");
+    expect(result).toMatchObject({status: "blocked", error: expect.stringContaining(JSON.stringify([rule, "scope"]))});
     expect(host.calls.some(call => call.request.phase === "architecture-factual")).toBe(false);
   });
+
+  test.each([
+    { experiment: "X1-decompose", deliberation: "D1-change-set", human: null, transcriptWarning: false },
+    { experiment: "exp-transform-repro", deliberation: "delib-gatewire-shape", human: "human-assembly-fallback", transcriptWarning: true },
+  ])("corrects the doubts depending on $experiment and archives the rejected original (transcript warning: $transcriptWarning)", async ({experiment, deliberation, human, transcriptWarning}) => {
+    const doubtsKey = "director-doubts-r1", correctionKey = `${doubtsKey}-c1`;
+    const invalid = [
+      { id: "fact", kind: "scout", dependsOn: [], question: "Existing seam?", decision: "Reuse" },
+      { id: experiment, kind: "experiment", dependsOn: [], question: "Run the proposed probe?", decision: "Evidence", recommendation: "Run it and record the observation" },
+      { id: deliberation, kind: "deliberation", dependsOn: [experiment], question: "Choose the shape?", decision: "Shape" },
+      ...(human ? [{ id: human, kind: "human", dependsOn: [experiment], question: "Keep the fallback?", decision: "Fallback", recommendation: "Keep it" }] : []),
+    ];
+    const host = fixture((key, request) => {
+      if (key === correctionKey) return {...child(key), structuredOutput: {doubts: invalid.map(doubt => ({...doubt, dependsOn: []}))}};
+      if (key !== doubtsKey) return child(key);
+      const reply = {...child(key), structuredOutput: {doubts: invalid}};
+      if (!transcriptWarning) return reply;
+      const receipt = published(reply, request);
+      receipt.results![0]!.transcriptError = "Optional transcript could not be saved";
+      return {...receipt, raw: true};
+    });
+    const result = await host.execute({ currentDecision: snapshot("Decision"), planning: true });
+    expect(result).toMatchObject({status: "needs-human", rounds: 1, validRounds: 1});
+    const originalId = `decision.v1.${doubtsKey}.a1`;
+    const [predecessor, correction, provider] = host.calls.slice(3);
+    expect(host.calls.slice(3).map(call => call.key)).toEqual([doubtsKey, correctionKey, "doubts-r1-0"]);
+    expect(correction!.request.resume).toBe(`native-${doubtsKey}`);
+    expect(correction!.request.outputSchema).toEqual(predecessor!.request.outputSchema);
+    expect(correction!.request.task).toContain(JSON.stringify([["dependsOn-nonfactual", deliberation, ...(human ? [human] : [])]]));
+    expect(essentials(correction!.request).map(item => item.id)).toContain(originalId);
+    expect(essentials(provider!.request).map(item => item.id)).not.toContain(originalId);
+    const frontier = result.frontier!;
+    expect(frontier.questions.map(item => item.id)).toEqual([experiment, ...(human ? [human] : [])]);
+    expect(frontier.original.path).toEndWith(`/${correctionKey}-a1.json`);
+
+    const humanAnswers = {consultation: "decision", revision: 1, round: 1, answers: frontier.questions.map(({id}) => ({
+      id, disposition: "answer", content: "Keep the baseline", provenance: "Actual human message with the probe observation",
+    }))};
+    const reentry = {planning: true, continuation: result.continuation};
+    const resumed = fixture();
+    if (human) {
+      const interrupted = fixture(undefined, undefined, value => {
+        if ((value as any).cursor.control.context?.humanAnswers) throw new Error("Cut before saving committed answers");
+      });
+      expect(await interrupted.execute({...reentry, humanAnswers}, host.storage))
+        .toMatchObject({status: "failed", error: expect.stringContaining("Cut before saving committed answers")});
+      expect(await resumed.execute(reentry, host.storage)).toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+    } else {
+      expect(await resumed.execute({...reentry, humanAnswers}, host.storage)).toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+    }
+    expect(resumed.calls.map(call => call.key)).toEqual(["director-after-r1"]);
+    expect(resumed.calls[0]!.request.resume).toBe(`native-${correctionKey}`);
+    const {ledger} = host.storage.get("pitako-architecture") as {ledger: {count: number; head: string}};
+    const archived = new PitakoStore(ledgerCwd(fixtureMissions.get(host.storage)!))
+      .readRecords("arch:decision", {seq: ledger.count, hash: ledger.head}).records.at(-1)!;
+    expect(archived.kind).toBe("round");
+    const {body, originals} = archived.body as any;
+    expect(originals[originalId].doubts).toEqual(invalid);
+    expect(body.originals).toContainEqual(expect.objectContaining({
+      id: originalId, publication: "published", digest: canonicalDigest(originals[originalId]),
+    }));
+    expect(body.cursor.dispatches).toContainEqual(expect.objectContaining({
+      originalId, key: doubtsKey, boundary: "rejected", terminal: "succeeded",
+    }));
+  });
+
+  const invalidDoubts = [
+    {id: "fact", kind: "scout", dependsOn: [], question: "Local seam?", decision: "Reuse"},
+    {id: "weigh", kind: "deliberation", dependsOn: ["weigh"], question: "Choose the shape?", decision: "Shape"},
+  ];
+  const doubtsKey = "director-doubts-r1", correctionKey = `${doubtsKey}-c1`;
+  function correctionReply(key: string): Result {
+    return key === doubtsKey ? {...child(key), structuredOutput: {doubts: invalidDoubts}}
+      : key === correctionKey ? {...child(key), structuredOutput: {doubts: invalidDoubts.slice(0, 1)}}
+      : child(key);
+  }
+
+  test.each(["valid", "invalid"])("resumes once for blank doubt text and handles the %s correction", async correction => {
+    const fact = {id: "fact", kind: "scout", dependsOn: [], question: "Local seam?", decision: "Reuse"};
+    const weigh = {id: "weigh", kind: "deliberation", dependsOn: [], question: "Choose the shape?", decision: "Shape"};
+    const guidance = {...weigh, id: "guidance"};
+    const host = fixture(key => {
+      if (key === doubtsKey) return child(key, {doubts: [
+        {...fact, question: "\u00a0"}, {...weigh, decision: "\n\t"}, {...guidance, recommendation: "  "},
+      ]});
+      if (key === correctionKey) return child(key, {doubts: correction === "valid" ? [fact, weigh, guidance]
+        : [fact, {...weigh, id: "still-blank", question: "\t"}]});
+      return child(key);
+    });
+    const result = await host.execute({currentDecision: snapshot("Decision"), planning: true});
+    const subsequentKeys = host.calls.slice(3).map(call => call.key);
+    expect(subsequentKeys.slice(0, 2)).toEqual([doubtsKey, correctionKey]);
+    const request = host.calls[4]!.request;
+    expect(request.resume).toBe(`native-${doubtsKey}`);
+    expect(request.task).toContain('[["doubt-text","fact","weigh","guidance"]]');
+
+    if (correction === "valid") {
+      expect(result).toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+      expect(subsequentKeys.slice(2)).toEqual(["doubts-r1-0", "director-after-r1"]);
+    } else {
+      expect(result).toMatchObject({status: "blocked", rounds: 1, validRounds: 1,
+        error: `Invalid architecture doubts: [["doubt-text","still-blank"]]; rejected original decision.v1.${correctionKey}.a1.`});
+      expect(subsequentKeys.slice(2)).toEqual([]);
+      const replay = fixture();
+      expect(await replay.execute({planning: true, continuation: result.continuation}, host.storage)).toEqual(result);
+      expect(replay.calls).toEqual([]);
+      expect(replay.stateWrites).toEqual([]);
+    }
+  });
+
+  test.each([false, true])("exhausted doubts block idempotently and an authorized retry resumes only the rejected correction (settlement cut: %s)", async cut => {
+    const first = fixture(key => key === correctionKey
+      ? {...child(key), structuredOutput: {doubts: [{...invalidDoubts[1], id: "still-invalid", dependsOn: ["still-invalid"]}]}}
+      : correctionReply(key));
+    const blocked = await first.execute({currentDecision: snapshot("Decision"), planning: true, maxRounds: 2});
+    const originalId = `decision.v1.${correctionKey}.a1`;
+    expect(blocked).toMatchObject({status: "blocked", rounds: 1, validRounds: 1, error:
+      `Invalid architecture doubts: [["dependsOn-nonfactual","still-invalid"]]; rejected original ${originalId}.`});
+    expect(first.calls.map(call => call.key)).toEqual(["director-prepare", "r1-simple", "r1-recover", doubtsKey, correctionKey]);
+    const reentry = {planning: true, continuation: blocked.continuation};
+    async function expectSameBlock() {
+      const replay = fixture();
+      expect(await replay.execute(reentry, first.storage)).toEqual(blocked);
+      expect(replay.calls).toEqual([]);
+      expect(replay.verifications).toEqual([]);
+      expect(replay.stateWrites).toEqual([]);
+    }
+    await expectSameBlock();
+    const validationRetry = {consultation: "decision", revision: 1, originalIds: [originalId],
+      authorization: {content: "Retry the correction", provenance: "Actual human message 73"}};
+    const unauthorized = fixture();
+    await expect(unauthorized.execute({...reentry, validationRetry: {...validationRetry, authorization: {content: "Retry"}}}, first.storage))
+      .rejects.toThrow("Invalid validation retry");
+    expect(unauthorized.calls).toEqual([]);
+
+    if (cut) {
+      const beforeIntent = fixture(correctionReply, undefined, value => {
+        if (value.cursor.dispatches.some(slot => slot.originalId === `decision.v1.${correctionKey}.a2`))
+          throw new Error("Cut before the validation retry intent is saved");
+      });
+      expect(await beforeIntent.execute({...reentry, validationRetry}, first.storage))
+        .toMatchObject({status: "failed", error: expect.stringContaining("Cut before the validation retry intent is saved")});
+      expect(beforeIntent.calls).toEqual([]);
+      await expectSameBlock();
+    }
+
+    const continueReply = (key: string) => key === "director-after-r1" ? child(key, discuss)
+      : key === "director-doubts-r2" ? child(key, {doubts: []}) : correctionReply(key);
+    const retry = fixture(continueReply, undefined, undefined, cut ? value => {
+      if (value.cursor.dispatches.some(slot => slot.originalId === `decision.v1.${correctionKey}.a2` && slot.boundary === "confirmed"))
+        throw new Error("Cut after the validation retry is settled");
+    } : undefined);
+    const retried = await retry.execute({...reentry, validationRetry}, first.storage);
+    expect(retry.calls[0]!.request).toMatchObject({resume: `native-${correctionKey}`, output: `architecture/decision/v1/${correctionKey}-a2.json`});
+    expect(retry.calls[0]!.request.task).toContain('[["dependsOn-nonfactual","still-invalid"]]');
+    expect(essentials(retry.calls[0]!.request).map(item => item.id)).toContain(originalId);
+    const repeated = fixture();
+    await expect(repeated.execute({...reentry, validationRetry}, first.storage)).rejects.toThrow("Invalid validation retry");
+    expect(repeated.calls).toEqual([]);
+
+    const resumed = fixture(continueReply);
+    if (cut)
+      expect(retried).toMatchObject({status: "failed", error: expect.stringContaining("Cut after the validation retry is settled")});
+    expect(cut ? await resumed.execute(reentry, first.storage) : retried).toMatchObject({status: "completed", rounds: 2, validRounds: 2});
+    const calls = [...retry.calls, ...resumed.calls];
+    expect(calls.map(call => call.key)).toEqual([correctionKey, "doubts-r1-0", "director-after-r1", "r2-simple", "r2-recover",
+      "director-doubts-r2", "director-after-r2"]);
+    expect(calls[2]!.request.task).not.toContain("authorized selective factual retry");
+    const records = ledgerRecords(first.storage);
+    expect(records.filter(record => record.kind === "context")).toHaveLength(1);
+    const superseded = records.find(record => record.kind === "context")!.body;
+    expect(superseded).toMatchObject({validationRetry, superseded: [{id: originalId, status: "rejected", publication: "published"}]});
+    const {ledger} = first.storage.get("pitako-architecture") as {ledger: {count: number; head: string}};
+    const archived = new PitakoStore(ledgerCwd(fixtureMissions.get(first.storage)!))
+      .readRecords("arch:decision", {seq: ledger.count, hash: ledger.head}).records.find(record => record.kind === "round")!;
+    expect(canonicalDigest((archived.body as any).originals[originalId])).toBe(superseded.superseded[0].digest);
+  });
+
+  test("a full retained cursor blocks correction without evicting or redispatching a slot", async () => {
+    const facts = Array.from({length: 8}, (_, i) => ({id: `fact${i}`, kind: "scout", dependsOn: [], question: "Which seam?", decision: "Reuse"}));
+    const roundTwoKey = "director-doubts-r2";
+    let earlier: any[];
+    const first = fixture(key => key === "director-prepare" ? {...child(key), structuredOutput: {...discuss, perspectives: [
+      ...perspectives, {id: "operate", label: "Operations", focus: "Operability"}, {id: "audit", label: "Audit", focus: "Auditability"},
+    ]}}
+      : key === "director-doubts-r1" ? child(key, {doubts: facts})
+      : key === "director-after-r1" ? child(key, discuss)
+      : key === roundTwoKey ? child(key, {doubts: invalidDoubts})
+      : child(key), undefined, (value, saved: any) => {
+        if (value.rounds === 1 && saved.cursor.dispatches.some((slot: any) => slot.key === "director-after-r1"))
+          earlier = saved.cursor.dispatches.filter((slot: any) => slot.key !== "director-after-r1");
+      }, value => {
+        if (value.cursor.dispatches.some(slot => slot.key === roundTwoKey && slot.boundary === "rejected"))
+          throw new Error("Cut before checking correction capacity");
+      });
+    const stopped = await first.execute({currentDecision: snapshot("Capacity"), maxRounds: 2, planning: true});
+    expect(stopped).toMatchObject({status: "failed", error: expect.stringContaining("Cut before checking correction capacity")});
+    const full = physical(first.storage.get("pitako-architecture"));
+    const current = full.cursor.dispatches;
+    // Retain additional slots with real native witnesses, without duplicating the archived director packet.
+    full.cursor.dispatches = [...earlier!.slice(0, 16 - current.length), ...current];
+    expect(full.cursor.dispatches).toHaveLength(16);
+    first.storage.set("pitako-architecture", full);
+    const reentry = {planning: true, continuation: stopped.continuation};
+    const second = fixture();
+    const blocked = await second.execute(reentry, first.storage);
+    expect(blocked).toMatchObject({status: "blocked", rounds: 2, validRounds: 2,
+      error: expect.stringContaining('[["correction-capacity","director-doubts-r2-c1"]]')});
+    expect(await second.execute(reentry, first.storage)).toEqual(blocked);
+    expect(second.calls).toEqual([]);
+    expect(second.verifications).toEqual([]);
+    expect(second.stateWrites).toEqual([]);
+    expect(first.storage.get("pitako-architecture")).toEqual(full);
+  });
+
+  test.each(["before intent", "after intent", "after settlement"])("replays a correction cut %s without redispatching settled work", async cut => {
+    const before = cut === "after settlement";
+    function interrupt(value: DurableConsultation) {
+      const target = cut === "before intent" ? [doubtsKey, "rejected"]
+        : [correctionKey, cut === "after intent" ? "intended" : "confirmed"];
+      if (value.cursor.dispatches.some(item => item.key === target[0] && item.boundary === target[1]))
+        throw new Error(`Cut ${cut}`);
+    }
+    const first = fixture(correctionReply, undefined, before ? interrupt : undefined, before ? undefined : interrupt);
+    const result = await first.execute({currentDecision: snapshot("Decision"), planning: true});
+    expect(result).toMatchObject({status: "failed", error: expect.stringContaining(`Cut ${cut}`)});
+    const resumed = fixture(correctionReply);
+    const reentry = resumed.execute({planning: true, continuation: result.continuation}, first.storage);
+    if (cut === "after intent") {
+      await expect(reentry).rejects.toThrow("Unconfirmed architecture dispatch boundary");
+      expect(resumed.calls).toEqual([]);
+    } else {
+      expect(await reentry).toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+      expect(resumed.calls.map(call => call.key))
+        .toEqual([...(cut === "before intent" ? [correctionKey] : []), "doubts-r1-0", "director-after-r1"]);
+    }
+    const keys = [...first.calls, ...resumed.calls].map(call => call.key);
+    expect(keys.filter(key => key === doubtsKey)).toHaveLength(1);
+    expect(keys.filter(key => key === correctionKey)).toHaveLength(cut === "after intent" ? 0 : 1);
+  });
+
+  test.each(["stop", "permission", "timeout", "running", "identity", "save error", "conflicting publication", "changed publication", "changed correction publication"] as const)
+    ("does not correct semantically invalid doubts behind a native %s barrier", async fault => {
+      const host = fixture((key, request) => {
+        if (fault === "changed correction publication") {
+          if (key !== correctionKey) return correctionReply(key);
+          const receipt = published(child(key, {doubts: invalidDoubts}), request);
+          writeFileSync(receipt.outputReference!, '{"doubts":[]}');
+          return {...receipt, raw: true};
+        }
+        if (key !== doubtsKey) return correctionReply(key);
+        const receipt = published(correctionReply(key), request);
+        if (fault === "stop") receipt.stopped = true;
+        if (fault === "permission") receipt.error = "Blocked by pi-subagents permission rule: resume denied";
+        if (fault === "timeout") receipt.results![0]!.timedOut = true;
+        if (fault === "running") receipt.state = "running";
+        if (fault === "identity") receipt.results![0]!.runId = "different-run";
+        if (fault === "save error") receipt.outputSaveError = "Mandatory publication failed";
+        if (fault === "conflicting publication") receipt.outputReference = path.join(originalsRoot, "different-original.json");
+        if (fault === "changed publication") writeFileSync(receipt.outputReference!, '{"doubts":[]}');
+        return {...receipt, raw: true};
+      });
+      expect(await host.execute({currentDecision: snapshot("Decision"), planning: true}))
+        .toMatchObject({status: "failed"});
+      expect(host.calls.at(-1)?.key).toBe(fault === "changed correction publication" ? correctionKey : doubtsKey);
+    });
 
   const layered = [
     { id: "identity", kind: "scout", dependsOn: [], question: "Identity plane limits?", decision: "SEG path" },
@@ -1905,19 +2540,20 @@ describe("architecture confirmed phase advancement", () => {
 
 describe("architecture selective factual retry", () => {
   const continuation = { version: 4, consultation: "decision" };
-  function reply(key: string): Result {
+  function reply(key: string, humanFrontier = false): Result {
     if (key.startsWith("director-doubts-")) return { ...child(key), structuredOutput: { doubts: [
       { id: "retained", kind: "scout", dependsOn: [], question: "Sufficient local fact?", decision: "Reuse" },
       { id: "missing", kind: "researcher", dependsOn: [], question: "Missing external fact?", decision: "Reuse" },
-      { id: "scope", kind: "deliberation", dependsOn: [], question: "Prefer reuse?", decision: "Scope" },
+      { id: "scope", kind: humanFrontier ? "human" : "deliberation", dependsOn: [], question: "Prefer reuse?", decision: "Scope",
+        ...(humanFrontier ? {recommendation: "Reuse"} : {}) },
     ] } };
     if (key === "doubts-r1-1") return { ...child(key), ok: false, error: "Terminal factual failure",
       structuredOutput: { status: "blocked", report: "Complete but insufficient contrary analysis" } };
     return child(key);
   }
-  async function failed(missing = false) {
-    const first = fixture(key => missing && key === "doubts-r1-1" ? { ok: false, runId: "terminal-missing-fact", error: "Terminal factual failure; no original delivered" } : reply(key));
-    expect(await first.execute({ planning: true, currentDecision: snapshot("Complete problem"), maxRounds: 1 }))
+  async function failed(missing = false, maxRounds = 1, humanFrontier = false) {
+    const first = fixture(key => missing && key === "doubts-r1-1" ? { ok: false, runId: "terminal-missing-fact", error: "Terminal factual failure; no original delivered" } : reply(key, humanFrontier));
+    expect(await first.execute({ planning: true, currentDecision: snapshot("Complete problem"), maxRounds }))
       .toMatchObject({ status: "failed", rounds: 1, validRounds: 1 });
     const retained = first.storage.get("pitako-architecture") as { originals: Original[] };
     const original = retained.originals.find(item => item.key === "doubts-r1-1")!;
@@ -2016,7 +2652,7 @@ describe("architecture selective factual retry", () => {
   }
   test("a terminal failed retry needs a new authorization targeting its own attempt", async () => {
     const { first, retry } = await failed();
-    const second = fixture(reply);
+    const second = fixture(key => reply(key));
     expect(await second.execute({ planning: true, continuation, factualRetry: retry }, first.storage)).toMatchObject({ status: "failed" });
     const third = fixture();
     await expect(third.execute({ planning: true, continuation, factualRetry: retry }, first.storage)).rejects.toThrow("Invalid factual retry");
@@ -2024,7 +2660,7 @@ describe("architecture selective factual retry", () => {
     for (let attempt = 3; attempt <= 5; attempt++) {
       const state = first.storage.get("pitako-architecture") as any;
       const latest = state.originals.find((item: Original) => item.key === "doubts-r1-1")!;
-      const failedAgain = fixture(reply);
+      const failedAgain = fixture(key => reply(key));
       expect(await failedAgain.execute({planning: true, continuation, factualRetry: {...retry, originalIds: [latest.id],
         authorization: {content: `Retry attempt ${attempt}`, provenance: "Actual human"}}}, first.storage)).toMatchObject({status: "failed", rounds: 1, validRounds: 1});
       const retained = first.storage.get("pitako-architecture") as any;
@@ -2066,12 +2702,55 @@ describe("architecture selective factual retry", () => {
     await expect(third.execute({ planning: true, continuation, factualRetry: retry }, first.storage)).rejects.toThrow("Unconfirmed architecture dispatch boundary");
     expect(third.calls).toHaveLength(0);
   });
-  test("does not obey a director request for another comparison after selective factual retry", async () => {
-    const { first, retry } = await failed();
-    const second = fixture(key => child(key, discuss));
-    expect(await second.execute({ planning: true, continuation, factualRetry: retry }, first.storage))
-      .toMatchObject({ status: "failed", rounds: 1, validRounds: 1, error: expect.stringContaining("cannot start another comparison") });
-    expect(second.calls.some(item => item.key.startsWith("r2-"))).toBe(false);
+  test.each(["finish", "blocked", "discuss", "discuss after answer adoption"])("corrects discuss after selective factual retry: %s", async scenario => {
+    // Even with room in the normal round budget, a selective retry cannot open a comparison.
+    const adoptAnswers = scenario === "discuss after answer adoption";
+    const action = adoptAnswers ? "discuss" : scenario;
+    const { first, retry } = await failed(false, 2, adoptAnswers);
+    const evaluation = "director-after-r1";
+    const correction = `${evaluation}-c1`;
+    if (adoptAnswers) {
+      const factual = fixture();
+      const paused = await factual.execute({ planning: true, continuation, factualRetry: retry }, first.storage);
+      expect(paused).toMatchObject({status: "needs-human", rounds: 1, validRounds: 1});
+      expect(factual.calls.map(call => call.key)).toEqual(["doubts-r1-1"]);
+      const interrupted = fixture(undefined, undefined, (_value, saved: any) => {
+        if (saved.cursor.control.context?.humanAnswers) throw new Error("Human answers anchor save cut");
+      });
+      const humanAnswers = {consultation: "decision", revision: 1, round: 1,
+        answers: [{id: "scope", disposition: "answer", content: "Reuse", provenance: "Actual human message 56"}]};
+      expect(await interrupted.execute({planning: true, continuation: paused.continuation, humanAnswers}, first.storage))
+        .toMatchObject({status: "failed", error: expect.stringContaining("Human answers anchor save cut")});
+      expect(interrupted.calls).toEqual([]);
+    }
+    const second = fixture(key => child(key, key === evaluation || action === "discuss" ? discuss : { ...finish, action }));
+    const result = await second.execute({ planning: true, continuation, ...(adoptAnswers ? {} : {factualRetry: retry}) }, first.storage);
+    expect(second.calls.map(call => call.key)).toEqual([...(adoptAnswers ? [] : ["doubts-r1-1"]), evaluation, correction]);
+    expect(second.calls.at(-1)!.request.resume).toBe(`native-${evaluation}`);
+    expect(second.calls.at(-1)!.request.task).toContain('[["round-limit","director-after-r1"]]');
+    expect(result).toMatchObject({ status: action === "finish" ? "completed" : "blocked", rounds: 1, validRounds: 1 });
+    if (action !== "discuss") {
+      expect(result.memo!.path).toEndWith(`/${correction}-a1.json`);
+      return;
+    }
+
+    const originalId = `decision.v1.${correction}.a1`;
+    expect(result.error).toBe(`Invalid architecture evaluate: [["round-limit","${correction}"]]; rejected original ${originalId}.`);
+    const reentry = { planning: true, continuation: result.continuation };
+    const replay = fixture();
+    expect(await replay.execute(reentry, first.storage)).toEqual(result);
+    expect(replay.calls).toEqual([]);
+    expect(replay.stateWrites).toEqual([]);
+
+    const validationRetry = { ...retry, originalIds: [originalId],
+      authorization: { content: "Retry the rejected evaluation correction", provenance: "Actual human message 56" } };
+    const authorized = fixture();
+    expect(await authorized.execute({ ...reentry, validationRetry }, first.storage))
+      .toMatchObject({ status: "completed", rounds: 1, validRounds: 1 });
+    expect(authorized.calls.map(call => call.key)).toEqual([correction]);
+    expect(authorized.calls[0]!.request).toMatchObject({ resume: `native-${correction}`,
+      output: `architecture/decision/v1/${correction}-a2.json` });
+    expect(authorized.calls[0]!.request.task).toContain('[["round-limit","director-after-r1-c1"]]');
   });
 });
 
@@ -2326,11 +3005,11 @@ describe("architecture paused human answers", () => {
       .toMatchObject({ status: "completed", rounds: 1, validRounds: 1 });
   });
   test("experiment requires a recommendation before any factual dispatch", async () => {
-    const first = fixture(key => key === "director-doubts-r1" ? { ...child(key), structuredOutput: { doubts: [
+    const first = fixture(key => key.startsWith("director-doubts-") ? { ...child(key), structuredOutput: { doubts: [
       { id: "probe", kind: "experiment", dependsOn: [], question: "Run Bun?", decision: "Runtime" },
     ] } } : child(key));
     expect(await first.execute({ planning: true, currentDecision: snapshot("Decision") }))
-      .toMatchObject({ status: "failed", error: expect.stringContaining("Invalid doubts") });
+      .toMatchObject({ status: "blocked", error: expect.stringContaining('["recommendation-required","probe"]') });
     expect(first.calls.some(call => call.request.phase === "architecture-factual")).toBe(false);
   });
   test("awaits one complete factual wave before pausing the entire human frontier", async () => {
@@ -2494,9 +3173,11 @@ describe("architecture paused human answers", () => {
       })),
     } } : child(key));
     expect(await first.execute({ planning: true, currentDecision: snapshot("Decision") }))
-      .toMatchObject({ status: "failed", error: expect.stringContaining("64 pending IDs") });
+      .toMatchObject({ status: "blocked", error: expect.stringContaining('["human-experiment-limit","q64"]') });
     expect(first.calls.some(call => call.key === "director-after-r1")).toBe(false);
-    expect(first.storage.get("pitako-architecture")).toMatchObject({ cursor: { dispatches: expect.arrayContaining([expect.objectContaining({invalid: "factual-count", boundary: "incomplete"})]) } });
+    expect(first.storage.get("pitako-architecture")).toMatchObject({ cursor: { dispatches: expect.arrayContaining([expect.objectContaining({
+      violations: [{rule: "human-experiment-limit", ids: ["q64"]}], boundary: "rejected",
+    })]) } });
   });
 });
 
@@ -2666,12 +3347,19 @@ describe("architecture v4 bounded mission state", () => {
       expect(retained.originals.length).toBeLessThanOrEqual(31);
     });
     let result = await host.execute({ planning: true, currentDecision: snapshot("Realistic planning load"), maxRounds: 10 });
-    for (let round = 1; round <= 10; round++) {
-      expect(result).toMatchObject({ status: "needs-human", rounds: round, validRounds: round });
-      result = await host.execute({ planning: true, continuation: result.continuation, humanAnswers: {
-        consultation: "decision", revision: 1, round,
-        answers: result.frontier!.questions.map(({ id }) => ({ id, disposition: "answer", content: "Keep the baseline", provenance: "Actual foreground human" })),
-      } });
+    const store = new PitakoStore(ledgerCwd(fixtureMissions.get(host.storage)!));
+    // Keep the private WAL open between reentries; ledger and receipt writes still commit independently.
+    const walReader = openSqliteSync(store.file, { readOnly: true });
+    try {
+      for (let round = 1; round <= 10; round++) {
+        expect(result).toMatchObject({ status: "needs-human", rounds: round, validRounds: round });
+        result = await host.execute({ planning: true, continuation: result.continuation, humanAnswers: {
+          consultation: "decision", revision: 1, round,
+          answers: result.frontier!.questions.map(({ id }) => ({ id, disposition: "answer", content: "Keep the baseline", provenance: "Actual foreground human" })),
+        } });
+      }
+    } finally {
+      walReader.close();
     }
     expect(result).toMatchObject({ status: "completed", rounds: 10, validRounds: 10 });
     const steady = Array.from({ length: 9 }, (_, index) => roundPeaks.get(index + 2)!);
@@ -2821,6 +3509,7 @@ test("prose is uncapped and more than eight factual doubts fails before confirma
       expect(schema.properties.perspectives.items.properties.focus.maxLength).toBeUndefined();
     }
     if (request.phase === "architecture-doubts") {
+      expect(request.task).toContain("A deliberation or human question awaiting an experiment must use dependsOn: [] and name the experiment in its text.");
       expect(schema.properties.humanContext.maxLength).toBeUndefined();
       const doubt = schema.properties.doubts.items.properties;
       for (const field of ["question", "decision", "recommendation"]) expect(doubt[field].maxLength).toBeUndefined();
@@ -2831,7 +3520,7 @@ test("prose is uncapped and more than eight factual doubts fails before confirma
     return child(key);
   });
   expect(await host.execute({ planning: true, currentDecision: snapshot("Bound factual fanout") }))
-    .toMatchObject({ status: "failed", error: expect.stringContaining("At most 8 factual doubts") });
+    .toMatchObject({ status: "blocked", error: expect.stringContaining('["factual-limit","f8"]') });
   expect(host.calls.filter(call => call.request.phase === "architecture-factual")).toHaveLength(0);
 });
 
@@ -2971,9 +3660,14 @@ test("every save-point component fits the derived maximal skeleton with all comp
     ...humanIds.map(id => ({id, kind: "human", dependsOn: ids, question: "Keep scope?", decision: "Scope", recommendation: "Keep baseline"})),
     ...Array.from({length: 8}, (_, i) => ({id: `weigh${i}`.padEnd(32, "w"), kind: "deliberation", dependsOn: ids, question: "Compare complete alternatives", decision: "Design"})),
   ];
+  const invalidDoubts = [...allDoubts.slice(0, -1), {...allDoubts.at(-1), dependsOn: [humanIds[0]]}];
+  let cutHumanAnswersSave = false;
   let failEvaluation = false;
+  let correctionPeak = 0;
   const host = fixture((key, request) => {
     const result = key === "director-prepare" ? {...child(key), structuredOutput: {...discuss, perspectives: Array.from({length: 4}, (_, i) => ({id: `view${i}`.padEnd(32, "v"), label: "\\".repeat(63), focus: "focus".repeat(10000)}))}}
+      : key === "director-doubts-r1" || key === "director-doubts-r1-c1" && String(request.output).endsWith("-a1.json")
+        ? child(key, {doubts: invalidDoubts})
       : request.phase === "architecture-doubts" ? {...child(key), structuredOutput: {doubts: allDoubts}}
       : request.phase === "architecture-factual" ? {...child(key), structuredOutput: {status: "blocked", report: "Unresolved fact"}}
       : failEvaluation && request.phase === "architecture-evaluate" ? {...child(key), ok: false, error: "Terminal failed evaluation"}
@@ -2987,28 +3681,53 @@ test("every save-point component fits the derived maximal skeleton with all comp
     const file = path.join(directory, leaf);
     expect(Buffer.byteLength(JSON.stringify(path.relative(originalsRoot, file)))).toBe(160);
     writeFileSync(file, readFileSync(short));
-    value.results![0]!.savedOutputPath = key === "director-prepare" ? path.join(originalsRoot, String(request.output)) : file;
-    mkdirSync(path.dirname(value.results![0]!.savedOutputPath as string), {recursive: true});
-    writeFileSync(value.results![0]!.savedOutputPath as string, readFileSync(short));
+    const savedPath = key === "director-prepare" ? path.join(originalsRoot, String(request.output)) : file;
+    value.results![0]!.savedOutputPath = savedPath;
+    (value.results![0]!.outputReference as {path: string}).path = savedPath;
+    value.outputReference = savedPath;
+    mkdirSync(path.dirname(savedPath), {recursive: true});
+    writeFileSync(savedPath, readFileSync(short));
     return {...value, raw: true};
-  }, undefined, value => {
+  }, undefined, (value, saved: any) => {
+    if (cutHumanAnswersSave && saved.cursor.control.context?.humanAnswers)
+      throw new Error("Human answers anchor save cut");
     saves++;
     const logical = value as any;
     expect(logical.cursor.dispatches.filter((item: any) => item.controlOutput?.perspectives?.length).length).toBeLessThanOrEqual(1);
     // The skeleton reserves three director control slots (prior after-rN, prepare, current after-rN).
     expect(logical.cursor.dispatches.filter((item: any) => item.controlOutput?.action).length).toBeLessThanOrEqual(3);
     expect(logical.originals.filter((item: any) => item.diagnostic).length).toBeLessThanOrEqual(9);
-    const saved = physical(value);
     const filled = maximize(saved, stateBound.skeleton);
     expect(measure(filled)).toBeLessThanOrEqual(stateBound.bytes);
     expect(measure(saved)).toBeLessThanOrEqual(stateBound.bytes);
+    if (value.rounds === 1 && saved.cursor.dispatches.some((slot: any) => slot.key === "director-after-r1" && slot.terminal === "succeeded")) {
+      expect(saved.cursor.dispatches).toHaveLength(16);
+      expect(saved.cursor.dispatches).toContainEqual(expect.objectContaining({key: "director-doubts-r1-c1", attempt: 2, terminal: "succeeded"}));
+      correctionPeak = measure(saved);
+    }
   });
-  const paused = await host.execute({planning: true, currentDecision: snapshot("Large caller snapshot " + "\\".repeat(7500)), maxRounds: 2});
+  const blocked = await host.execute({planning: true, currentDecision: snapshot("Large caller snapshot " + "\\".repeat(7500)), maxRounds: 2});
+  expect(blocked).toMatchObject({status: "blocked"});
+  const paused = await host.execute({planning: true, continuation: blocked.continuation, validationRetry: {
+    consultation: "decision", revision: 1, originalIds: ["decision.v1.director-doubts-r1-c1.a1"],
+    authorization: {content: "Retry the doubts", provenance: "Actual human"},
+  }});
   expect(paused.status, paused.error).toBe("needs-human");
   expect(paused.frontier!.questions).toHaveLength(64);
   expect(paused.frontier!.questions.every(item => JSON.stringify(item.dependsOn) === JSON.stringify(ids))).toBe(true);
-  expect(await host.execute({planning: true, continuation: paused.continuation, humanAnswers: {consultation: "decision", revision: 1, round: 1,
-    answers: humanIds.map(id => ({id, disposition: "answer", content: "Keep baseline", provenance: "Actual human"}))}})).toMatchObject({status: "completed"});
+  const answerRound = {planning: true, continuation: paused.continuation, humanAnswers: {consultation: "decision", revision: 1, round: 1,
+    answers: humanIds.map(id => ({id, disposition: "answer", content: "Keep baseline", provenance: "Actual human"}))}};
+  const callsBeforeAnswers = host.calls.length;
+  cutHumanAnswersSave = true;
+  expect(await host.execute(answerRound)).toMatchObject({status: "failed", error: expect.stringContaining("Human answers anchor save cut")});
+  expect(host.calls).toHaveLength(callsBeforeAnswers);
+  cutHumanAnswersSave = false;
+  expect(await host.execute(answerRound)).toMatchObject({status: "completed", rounds: 1, validRounds: 1});
+  expect(host.calls.slice(callsBeforeAnswers).map(call => call.key)).toEqual(["director-after-r1"]);
+  expect(ledgerRecords(host.storage).filter(record => record.body.humanAnswers)).toHaveLength(1);
+  expect(correctionPeak).toBeGreaterThan(0);
+  expect(correctionPeak).toBeLessThanOrEqual(16384);
+  console.log(`architecture round-1 correction cursor: 16 slots, ${correctionPeak} bytes`);
   failEvaluation = true;
   const again = await host.execute({planning: true, continuation: paused.continuation, evidence: "Reconsider the same decision"});
   expect(again).toMatchObject({status: "needs-human", rounds: 2});
@@ -3038,7 +3757,8 @@ test.each(["deliberation", "id"])("doubt structural %s bound fails before any fa
     doubts: fault === "deliberation" ? Array.from({length: 9}, (_, i) => ({id: `d${i}`, kind: "deliberation", dependsOn: [], question: "Compare?", decision: "Design"}))
       : [{id: "d".repeat(33), kind: "scout", dependsOn: [], question: "Which seam?", decision: "Reuse"}],
   }} : child(key));
-  expect(await host.execute({planning: true, currentDecision: snapshot("Structural bound")})).toMatchObject({status: "failed"});
+  expect(await host.execute({planning: true, currentDecision: snapshot("Structural bound")}))
+    .toMatchObject({status: fault === "deliberation" ? "blocked" : "failed"});
   expect(host.calls.some(call => call.request.phase === "architecture-factual")).toBe(false);
 });
 

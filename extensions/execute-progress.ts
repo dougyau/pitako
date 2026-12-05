@@ -6,6 +6,8 @@ import { PitakoStore, StoreError, type VerifiedStoreRecord } from "./pitako-stor
 import { baselineHistory, closeInputHistory, closedWorkerHistory, closingArchiveSource, executeProjection, ledgerPath, storedGateEvidence,
   taskReviewContextHistory, taskReviewWorkerHistory } from "../skills/execute/ledger.mjs";
 import { existsSync, readFileSync } from "node:fs";
+import { directorSelectionKey, workerAttemptProducer } from "../skills/execute/halt-evidence.mjs";
+import { executeAnalysisSlot, reviewSlot } from "../skills/agent-names.mjs";
 import { EXECUTE_CONTINUATION_INCOMPATIBLE, EXECUTE_STATE_VERSION, executionStatePath, readContinuation } from "./execute-state.ts";
 
 function savedExecuteCursor(context: { missionPath: string; missionId: string; invocation: string }) {
@@ -45,8 +47,8 @@ export function boundClosingArchiveSource(cwd: string, context: Parameters<typeo
   const { loop, action } = value;
   if (value.invocation !== context.invocation || value.root !== cwd || value.halt || value.hostHalt ||
       !loop || action.kind !== "launched" || action.role !== "reviewer" ||
-      !(action.key.endsWith(".compliance") ||
-        loop.phase === "closing" && action.runId && action.key.endsWith(".director-synthesis"))) return;
+      !(executeAnalysisSlot(action.key)?.role === "compliance" ||
+        loop.phase === "closing" && action.runId && reviewSlot(action.key)?.logicalKey.endsWith(".director-synthesis"))) return;
   const { records, admission } = readExecuteAdmission(cwd, value);
   if (admission.association.missionPath !== context.missionPath || admission.association.missionId !== context.missionId)
     throw new StoreError("execute-continuation-integrity", "Closing archive source mission differs.");
@@ -59,14 +61,18 @@ export function boundClosingArchiveSource(cwd: string, context: Parameters<typeo
 // Replay can enter task review from these saved actions without another host binding.
 function taskReviewGateInput({ action, halt, loop, review, inFlight }: ExecuteCursor) {
   if (action.kind === "pending" && action.op === "gate" && loop?.attempt?.stage === "result" && !halt) {
-    const synthesis = action.opKey.replace(/\.gate$/, ".task-synthesis");
-    if (review?.slots.some(slot => slot.phase === "reviewer" && slot.key === synthesis && slot.runId))
+    const base = action.opKey.replace(/(?:\.g[23])?\.gate$/, "");
+    if (review?.slots.some(slot => {
+      const logical = executeAnalysisSlot(slot.key);
+      return slot.phase === "reviewer" && logical?.base === base && logical.role === "task-synthesis" && slot.runId;
+    }))
       return action.input;
   }
   if (action.kind !== "launched" || action.role !== "reviewer") return;
-  if (!halt && /\.task-(reviewer|synthesis)$/.test(action.key)) return action.input;
-  if (halt?.stage === "sealer-activity" && action.key.endsWith(".task-synthesis")) {
-    const seal = action.key.replace(/\.task-synthesis$/, ".seal");
+  const slot = executeAnalysisSlot(action.key);
+  if ((!halt || halt.stage === "validation-exhausted") && slot?.role.startsWith("task-")) return action.input;
+  if (halt?.stage === "sealer-activity" && slot?.role === "task-synthesis") {
+    const seal = `${slot.base}.seal`;
     if (inFlight.some(ref => ref.role === "checkpoint-sealer" && (ref.key === seal || ref.key.startsWith(`${seal}.r`))))
       return action.input;
   }
@@ -107,9 +113,12 @@ export function boundExecuteBaselineHistory(cwd: string, context: Parameters<typ
     .map(number => `operation:${base}.a${number}.baseline`));
   const sources = tip.filter(row => keys.has(row.opKey)).flatMap(row => baselineHistory(row) ?? []);
   const savedBaseline = () => baselineHistory(records.find(row => row.opKey === `operation:${base}.a${attempt}.baseline`))?.ref;
+  const reportObservation = action.kind === "pending" && action.op === "verifySelection" &&
+    action.opKey.startsWith(`${base}.a${attempt}.report-`) ||
+    action.kind === "launched" && action.role === "worker" && action.key === `${base}.a${attempt}.c1`;
   // Newly bound a1 positions need only standalone sources, not close or task-review evidence.
   if (!laterAttempt && !reviewInput && !pendingGateReplay) {
-    const cursorBaseline = (action.kind === "launched" && action.role === "worker" && action.op === "baseline" ||
+    const cursorBaseline = (reportObservation || action.kind === "launched" && action.role === "worker" && action.op === "baseline" ||
       action.kind === "pending" && action.op === "gate")
       ? savedBaseline() : undefined;
     return sources.length ? { storeId: cursor.storeId, cursorHead: cursor.head, sources,
@@ -125,10 +134,10 @@ export function boundExecuteBaselineHistory(cwd: string, context: Parameters<typ
     records.find(row => row.kind === "receipt" && (row.body as { key: string }).key === `${base}.a${attempt - 1}.close`);
   const closedWorker = predecessor && closedWorkerHistory(predecessor, records);
   const cursorPredecessorBaseline = closedWorker && sources.find(source =>
-    source.key === closedWorker.reference.key && source.ref.seq < closedWorker.ref.seq)?.ref;
+    source.key === workerAttemptProducer(closedWorker.reference).key && source.ref.seq < closedWorker.ref.seq)?.ref;
   const reviewWorker = reviewInput ? taskReviewWorkerHistory(reviewInput, records) : undefined;
   // Pin writing replays to the saved prefix rather than the tip.
-  const cursorBaseline = reviewWorker || pendingGateReplay || workerRecoveryOrGateRenewal
+  const cursorBaseline = reviewWorker || pendingGateReplay || workerRecoveryOrGateRenewal || reportObservation
     ? savedBaseline() ?? null
     : undefined;
   // The review context can commit just before a failed cursor save.
@@ -204,8 +213,8 @@ export function readExecuteSelectionReplay(cwd: string, cursor: ExecuteCursor) {
   if (loop?.phase !== "director" || action.kind !== "launched" || action.role !== "execution-director" ||
       !action.runId || cursor.hostHalt || cursor.halt && cursor.halt.stage !== "recovery") return undefined;
   const base = `invoke-${cursor.invocation}${cursor.epoch ? `.e${cursor.epoch}` : ""}.l${loop.number}`;
-  if (action.key !== `${base}.director` && action.key !== `${base}.director.d1`) return undefined;
-  const key = action.key.replace(/\.director(?=\.d1$|$)/, ".selectionIO");
+  if (!["", ".c1", ".d1", ".c2"].some(suffix => action.key === `${base}.director${suffix}`)) return undefined;
+  const key = directorSelectionKey(action.key);
   const store = new PitakoStore(cwd, undefined, { root: cursor.root, storeId: cursor.storeId });
   const { records } = store.readRecords(`exec:${cursor.invocation}.e${cursor.epoch}`, undefined, true);
   if (records[cursor.head.seq - 1]?.digest !== cursor.head.hash)
@@ -252,10 +261,11 @@ export function readExecuteProgress(cwd: string, value: unknown) {
 
 export function readExecuteAdmission(cwd: string, value: unknown) {
   const progress = readExecuteProgress(cwd, value);
-  return { ...progress, admission: admissionEvidence(progress.cursor, progress.records) };
+  return { ...progress, admission: executeAdmissionEvidence(progress) };
 }
 
-function admissionEvidence(cursor: ExecuteCursor, records: readonly VerifiedStoreRecord[]) {
+/** Validate admission against the already verified cursor prefix. */
+export function executeAdmissionEvidence({ cursor, records }: ReturnType<typeof readExecuteProgress>) {
   const admission = records.find(row => row.kind === "root-admission")?.body as {
     association: CheckpointIntent["association"]; admissionBinding: string; amendments?: unknown[];
   } | undefined;
@@ -275,22 +285,24 @@ function timeoutAction(cursor: ExecuteCursor) {
   if (cursor.action.kind !== "launched" ||
       !(cursor.action.role === "worker" && cursor.action.op === "baseline" ||
         cursor.action.role === "reviewer" &&
-        /(?:\.review\.[^.]+|\.(?:task-(?:reviewer|synthesis)|demand-observation|compliance))$/.test(cursor.action.key)))
+        (executeAnalysisSlot(cursor.action.key) || reviewSlot(cursor.action.key) || /(?:\.review\.[^.]+|\.demand-observation)$/.test(cursor.action.key))))
     return undefined;
   return cursor.action;
 }
 function timeoutEvidence(cursor: ExecuteCursor, action: NonNullable<ReturnType<typeof timeoutAction>>,
-  records: readonly VerifiedStoreRecord[]) {
+  records: readonly VerifiedStoreRecord[], reviewGate?: VerifiedStoreRecord) {
   const row = records.find(row => row.seq === action.input.seq &&
     row.digest === action.input.digest);
   const body = row?.body as { operation?: string; request?: any; admission?: { seq: number; digest: string } } | undefined;
-  if (action.kind === "pending" || action.key.includes(".review.") || action.key.endsWith(".compliance")) {
+  if (action.kind === "pending" || action.key.includes(".review.") || executeAnalysisSlot(action.key)?.role === "compliance") {
     const base = `invoke-${cursor.invocation}${cursor.epoch ? `.e${cursor.epoch}` : ""}.l${cursor.loop?.number}`;
-    const publication = action.kind === "launched" && action.key.endsWith(".compliance") ? records.at(-1) : undefined;
+    const publication = action.kind === "launched" && executeAnalysisSlot(action.key)?.role === "compliance"
+      ? records.find(record => record.opKey === `review-originals:${base}.reviewOriginals`) : undefined;
     const archiveSeed = publication?.kind === "review-originals" &&
       publication.opKey === `review-originals:${base}.reviewOriginals`
       ? (publication.body as { archiveSeed: { input: unknown; body: { finalAttempt: { gate: { record: { seq: number; digest: string } } } } } }).archiveSeed : undefined;
-    if (publication && (!archiveSeed || canonicalDigest(archiveSeed.input) !== canonicalDigest(action.input)))
+    if (action.kind === "launched" && executeAnalysisSlot(action.key)?.role === "compliance" &&
+        (!archiveSeed || canonicalDigest(archiveSeed.input) !== canonicalDigest(action.input)))
       throw new StoreError("store-corrupt", "Compliance timeout lacks its committed review publication.");
     const selection = row;
     const request = (selection?.body as typeof body)?.request;
@@ -300,11 +312,14 @@ function timeoutEvidence(cursor: ExecuteCursor, action: NonNullable<ReturnType<t
       resultDigest: string; requestDigest: string } | undefined);
     const selected = applied?.result.steps.find(step => step.operation === "apply")?.result;
     const gateRef = archiveSeed?.body.finalAttempt.gate.record;
-    const gate = gateRef ? records[gateRef.seq - 1] : records.at(-1);
+    const correcting = action.kind === "launched" && action.key.includes(".review.");
+    const gate = reviewGate ?? (gateRef ? records[gateRef.seq - 1] : correcting
+      ? records.filter(record => !/^review-(?:rejection|validation-retry):/.test(record.opKey)).at(-1)
+      : records.at(-1));
     const final = gate?.body as { receipt: any; receiptDigest: string; producer: string; execDigest: string } | undefined;
     const opKey = action.kind === "pending" ? action.opKey : gate?.opKey?.slice("final-gate:".length);
     if (!selection || body?.operation !== "selection" || !request ||
-        ![`${base}.selection`, `${base}.selection.d1`].includes(request.apply?.key) ||
+        ![`${base}.selection`, `${base}.selection.d1`, `${base}.selection.c2`].includes(request.apply?.key) ||
         canonicalDigest({ operation: "selection", ...request }) !== selection.requestDigest ||
         !receipt || !applied || applied.requestDigest !== selection.requestDigest ||
         canonicalDigest(applied.result) !== applied.resultDigest || selected?.selected !== null ||
@@ -321,7 +336,10 @@ function timeoutEvidence(cursor: ExecuteCursor, action: NonNullable<ReturnType<t
         "loop-io", "receipts", sha256(request.key), "000000.json"), digest: canonicalDigest(applied) },
       selectionHead: { seq: receipt.seq, hash: receipt.digest },
       requestObservation: final.receipt.requestObservation ?? request.requestObservation + 1 },
-      ...(archiveSeed ? { archiveSeed } : {}) };
+      ...(archiveSeed ? { archiveSeed,
+        ...(publication!.seq !== cursor.head.seq ? {
+          archiveSeedHead: { seq: publication!.seq, hash: publication!.digest },
+        } : {}) } : {}) };
   }
   if (action.role === "worker") {
     const ref = cursor.loop?.attempt?.intent;
@@ -370,11 +388,23 @@ function timeoutEvidence(cursor: ExecuteCursor, action: NonNullable<ReturnType<t
       canonicalDigest({ operation: "gate", ...body.request }) !== row.requestDigest)
     throw new StoreError("store-corrupt", "Timeout gate input differs from the cursor.");
   const { head: _head, ...gate } = storedGateEvidence(records, body.request);
-  const base = action.key.replace(/(?:\.g[23])?\.task-(reviewer|synthesis)$/, "");
+  const base = executeAnalysisSlot(action.key)?.base;
   const context = [...records].reverse().find(row => row.kind === "task-review-context" &&
     (row.body as { key?: string }).key === base)?.body;
   if (!context) throw new StoreError("store-corrupt", "Timeout review context unavailable.");
   return { gate, context };
+}
+
+export function readExecuteReviewGate(cwd: string, cursor: ExecuteCursor, gate: VerifiedStoreRecord) {
+  if (cursor.action.kind !== "launched" || cursor.action.role !== "reviewer" || !cursor.action.key.includes(".review."))
+    throw new Error("Invalid integrated review replay action.");
+  const store = new PitakoStore(cwd, executeProjection, {root: cursor.root, storeId: cursor.storeId});
+  const prefix = store.read(`exec:${cursor.invocation}.e${cursor.epoch}`, {seq: gate.seq, hash: gate.digest});
+  const evidence = timeoutEvidence(cursor, cursor.action, prefix.records, gate);
+  const saved = "finalGateTimeout" in evidence && evidence.finalGateTimeout;
+  if (!saved || canonicalDigest(prefix.P.control.operation?.input) !== canonicalDigest(cursor.action.input))
+    throw new Error("Integrated review lacks its committed final acceptance.");
+  return {...saved, P: prefix.P, head: prefix.head, storeId: prefix.identity.storeId};
 }
 
 /** Only timeout renewal may reconstruct P through the existing read-only host call. */
@@ -402,13 +432,13 @@ export function verifyExecuteTimeoutProjection(root: string, value: unknown, sto
   const action = timeoutAction(value);
   if (!action || value.root !== root || scope !== `exec:${value.invocation}.e${value.epoch}`)
     throw new Error("Invalid timeout verification position.");
-  let admission: ReturnType<typeof admissionEvidence> | undefined;
+  let admission: ReturnType<typeof executeAdmissionEvidence> | undefined;
   store.verifyForWrite((name, records) => {
     if (name !== scope) return;
     if (records[value.head.seq - 1]?.digest !== value.head.hash)
       throw new StoreError("cursor-ahead", "Timeout cursor head is missing.");
     const prefix = records.slice(0, value.head.seq);
-    admission = admissionEvidence(value, prefix);
+    admission = executeAdmissionEvidence({ cursor: value, records: prefix });
     executeProjection(prefix);
     timeoutEvidence(value, action, prefix);
   }, { scope, head: value.head });
